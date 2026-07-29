@@ -36,6 +36,8 @@ jobs:
         run: cargo test -p athenas-pallas --test external_strategy_golden -- --ignored
       - name: python SDK tests
         run: python trading/_sdk/python/test_pallas_strategy.py
+      - name: Python SDK protocol conformance
+        run: cargo test -p athenas-pallas --test sdk_protocol_conformance
       - name: build examples
         run: cargo build -p athenas-pallas --examples
 
@@ -61,6 +63,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y cmake g++
       - name: C++ SMA golden
         run: cargo test -p athenas-pallas --test cpp_strategy_golden -- --ignored
+      - name: C++ SDK protocol conformance
+        run: cargo test -p athenas-pallas --test sdk_protocol_conformance -- --ignored
 
   bench-regression:
     runs-on: ubuntu-latest

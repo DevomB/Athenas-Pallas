@@ -7,7 +7,10 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use super::capsule::ReproducibilityCapsule;
+use super::corp_actions::CorpActionSettlement;
 use crate::events::{FillRecord, RejectionRecord};
+use crate::instrument::RollLedger;
 use crate::metrics::{per_strategy_pnl, PerformanceSummary, StrategyPnlRow};
 use crate::types::{
     ClientOrderId, EquityPoint, InstrumentId, OrderId, OrderType, Side, StrategyId,
@@ -31,6 +34,17 @@ pub struct BacktestParameters {
     pub strategy_path: Option<String>,
     pub strategy_parameters: std::collections::HashMap<String, serde_json::Value>,
     pub initial_balances: std::collections::BTreeMap<String, String>,
+    /// Named fee schedule applied to fills.
+    pub fee_schedule: String,
+    /// Maker fee bps when using maker/taker schedule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maker_fee_bps: Option<String>,
+    /// Taker fee bps when using maker/taker schedule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taker_fee_bps: Option<String>,
+    /// Max bar participation fraction when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_bar_participation: Option<String>,
 }
 
 /// One configured historical source.
@@ -92,6 +106,8 @@ pub(crate) struct ReportDetails {
     pub first_fill_event: Option<u64>,
     pub first_fill_ts: Option<time::OffsetDateTime>,
     pub strategy_diagnostics: serde_json::Map<String, serde_json::Value>,
+    pub corp_action_settlements: Vec<CorpActionSettlement>,
+    pub roll_ledger: RollLedger,
 }
 
 /// JSON-serializable run output.
@@ -153,6 +169,15 @@ pub struct BacktestReport {
     /// Latest structured diagnostics reported by an external strategy.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub strategy_diagnostics: serde_json::Map<String, serde_json::Value>,
+    /// Corporate-action cash/position settlements applied during the run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub corp_action_settlements: Vec<CorpActionSettlement>,
+    /// Auditable dated-futures close/open roll ledger.
+    #[serde(skip_serializing_if = "RollLedger::is_empty")]
+    pub roll_ledger: RollLedger,
+    /// Per-run reproducibility capsule (config + input/report hashes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reproducibility: Option<ReproducibilityCapsule>,
 }
 
 pub(crate) fn report_from_summary(
@@ -188,6 +213,9 @@ pub(crate) fn report_from_summary(
         first_fill_event: details.first_fill_event,
         first_fill_ts: details.first_fill_ts,
         strategy_diagnostics: details.strategy_diagnostics,
+        corp_action_settlements: details.corp_action_settlements,
+        roll_ledger: details.roll_ledger,
+        reproducibility: None,
     }
 }
 

@@ -1,13 +1,17 @@
 //! Databento historical OHLCV fetch and CSV cache support.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, BufWriter, IsTerminal, Read, Write};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use databento::{
-    dbn::{OhlcvMsg, SType, Schema},
+    dbn::{
+        decode::DbnMetadata,
+        symbol_map::{SymbolIndex, TsSymbolMap},
+        OhlcvMsg, Record, SType, Schema,
+    },
     historical::{
         metadata::{DatasetRange, GetCostParams},
         timeseries::GetRangeParams,
@@ -17,12 +21,12 @@ use databento::{
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 use time::{Date, OffsetDateTime, PrimitiveDateTime};
 
 use crate::error::{Error, Result};
+use crate::hash::{sha256_bytes, sha256_file};
 
 const PRICE_SCALE: i128 = 1_000_000_000;
 
@@ -86,6 +90,8 @@ pub enum DatabentoOhlcvSchema {
     Mbp1,
     /// Ten-level depth snapshots.
     Mbp10,
+    /// Market-by-order / L3 book updates.
+    Mbo,
     /// Venue trading status.
     Status,
     /// Auction imbalance updates.
@@ -105,11 +111,12 @@ impl DatabentoOhlcvSchema {
             "trades" => Ok(Self::Trades),
             "mbp-1" => Ok(Self::Mbp1),
             "mbp-10" => Ok(Self::Mbp10),
+            "mbo" => Ok(Self::Mbo),
             "status" => Ok(Self::Status),
             "imbalance" => Ok(Self::Imbalance),
             "statistics" => Ok(Self::Statistics),
             other => Err(Error::Invalid(format!(
-                "unsupported databento schema '{other}'; use ohlcv-1s/1m/1h/1d, trades, mbp-1, mbp-10, status, imbalance, or statistics"
+                "unsupported databento schema '{other}'; use ohlcv-1s/1m/1h/1d, trades, mbp-1, mbp-10, mbo, status, imbalance, or statistics"
             ))),
         }
     }
@@ -124,6 +131,7 @@ impl DatabentoOhlcvSchema {
             Self::Trades => Schema::Trades,
             Self::Mbp1 => Schema::Mbp1,
             Self::Mbp10 => Schema::Mbp10,
+            Self::Mbo => Schema::Mbo,
             Self::Status => Schema::Status,
             Self::Imbalance => Schema::Imbalance,
             Self::Statistics => Schema::Statistics,
@@ -140,6 +148,7 @@ impl DatabentoOhlcvSchema {
             Self::Trades => "trades",
             Self::Mbp1 => "mbp-1",
             Self::Mbp10 => "mbp-10",
+            Self::Mbo => "mbo",
             Self::Status => "status",
             Self::Imbalance => "imbalance",
             Self::Statistics => "statistics",
@@ -218,8 +227,8 @@ impl DatabentoSType {
 pub struct DatabentoFetchConfig {
     /// Databento dataset code.
     pub dataset: String,
-    /// Requested symbol.
-    pub symbol: String,
+    /// Requested symbols for one atomic basket (order preserved).
+    pub symbols: Vec<String>,
     /// OHLCV aggregation schema.
     pub schema: DatabentoOhlcvSchema,
     /// Inclusive UTC start.
@@ -244,6 +253,30 @@ pub struct DatabentoFetchConfig {
     pub import_definitions: bool,
 }
 
+/// Parse a comma-separated Databento symbol list into a deduplicated ordered basket.
+pub fn parse_symbol_list(value: &str) -> Result<Vec<String>> {
+    let mut symbols = Vec::new();
+    let mut seen = BTreeSet::new();
+    for part in value.split(',') {
+        let symbol = part.trim();
+        if symbol.is_empty() {
+            continue;
+        }
+        if !seen.insert(symbol.to_string()) {
+            return Err(Error::Invalid(format!(
+                "duplicate databento symbol '{symbol}'"
+            )));
+        }
+        symbols.push(symbol.to_string());
+    }
+    if symbols.is_empty() {
+        return Err(Error::Invalid(
+            "databento basket requires at least one symbol".into(),
+        ));
+    }
+    Ok(symbols)
+}
+
 /// Result of resolving a Databento cache request.
 #[derive(Clone, Debug)]
 pub struct DatabentoCacheResult {
@@ -257,7 +290,28 @@ pub struct DatabentoCacheResult {
     pub definitions_path: Option<PathBuf>,
 }
 
-/// Versioned provenance for a materialized raw Databento CSV.
+/// One resolved instrument observed while materializing a basket.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DatabentoResolvedSymbol {
+    /// Requested input symbol.
+    pub input_symbol: String,
+    /// Vendor-resolved symbol recorded from the stream.
+    pub resolved_symbol: String,
+    /// Distinct publisher ids observed for this symbol.
+    pub publisher_ids: Vec<u16>,
+    /// Distinct numeric instrument ids observed for this symbol.
+    pub instrument_ids: Vec<u32>,
+    /// Rows materialized for this symbol.
+    pub source_row_count: usize,
+    /// Relative path inside a multi-symbol OHLCV basket directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    /// SHA-256 of the per-symbol file when split into a basket directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// Versioned provenance for a materialized raw Databento cache.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DatabentoCacheManifest {
     /// Manifest schema version.
@@ -266,6 +320,8 @@ pub struct DatabentoCacheManifest {
     pub dataset: String,
     /// Requested publisher/raw input symbols.
     pub input_symbols: Vec<String>,
+    /// Every resolved symbol/publisher observed; must cover the full input basket.
+    pub resolved: Vec<DatabentoResolvedSymbol>,
     /// Input symbology.
     pub stype_in: String,
     /// Databento schema.
@@ -276,14 +332,31 @@ pub struct DatabentoCacheManifest {
     pub end: String,
     /// Retrieval timestamp.
     pub retrieved_at: String,
-    /// Materialized row count.
+    /// Materialized row count across the complete basket.
     pub source_row_count: usize,
-    /// SHA-256 of the final raw CSV.
+    /// SHA-256 of the final raw artifact (file hash or basket integrity hash).
     pub raw_sha256: String,
     /// Explicit adjustment policy.
     pub adjustment_mode: String,
     /// Databento Rust client compatibility line.
     pub databento_client: String,
+}
+
+const CACHE_MANIFEST_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, Default)]
+struct SymbolAccum {
+    input_symbol: String,
+    resolved_symbol: String,
+    publishers: BTreeSet<u16>,
+    instrument_ids: BTreeSet<u32>,
+    rows: usize,
+}
+
+#[derive(Clone, Debug)]
+struct BasketFetchResult {
+    source_row_count: usize,
+    resolved: Vec<DatabentoResolvedSymbol>,
 }
 
 /// One persisted adjustment-factor record, including non-applied statuses.
@@ -453,19 +526,43 @@ pub fn cache_path(cfg: &DatabentoFetchConfig) -> PathBuf {
 }
 
 fn raw_cache_path(cfg: &DatabentoFetchConfig) -> PathBuf {
-    cfg.cache_dir.join(format!(
-        "{}_{}_{}_{}_{}.{}",
+    let stem = format!(
+        "{}_{}_{}_{}_{}",
         sanitize_segment(&cfg.dataset),
-        sanitize_segment(&cfg.symbol),
+        symbols_cache_segment(&cfg.symbols),
         cfg.schema.as_str(),
         cache_datetime(cfg.start),
         cache_datetime(cfg.end),
-        if cfg.schema.is_ohlcv() {
-            "csv"
-        } else {
-            "jsonl"
-        }
-    ))
+    );
+    if is_ohlcv_basket(cfg) {
+        cfg.cache_dir.join(format!("{stem}.basket"))
+    } else if cfg.schema.is_ohlcv() {
+        cfg.cache_dir.join(format!("{stem}.csv"))
+    } else {
+        cfg.cache_dir.join(format!("{stem}.jsonl"))
+    }
+}
+
+fn is_ohlcv_basket(cfg: &DatabentoFetchConfig) -> bool {
+    cfg.schema.is_ohlcv() && cfg.symbols.len() > 1
+}
+
+fn symbols_cache_segment(symbols: &[String]) -> String {
+    let joined = symbols
+        .iter()
+        .map(|symbol| sanitize_segment(symbol))
+        .collect::<Vec<_>>()
+        .join("+");
+    if joined.len() <= 120 {
+        joined
+    } else {
+        format!("basket_{}", &sha256_bytes(joined.as_bytes())[..16])
+    }
+}
+
+/// Per-symbol CSV path inside a multi-symbol OHLCV basket directory.
+pub fn basket_symbol_path(basket_dir: &Path, symbol: &str) -> PathBuf {
+    basket_dir.join(format!("{}.csv", sanitize_segment(symbol)))
 }
 
 /// JSON output path for a read-only request inspection.
@@ -540,6 +637,24 @@ pub fn ensure_cached_csv(cfg: &DatabentoFetchConfig) -> Result<DatabentoCacheRes
 }
 
 fn validate_fetch_config(cfg: &DatabentoFetchConfig) -> Result<()> {
+    if cfg.symbols.is_empty() {
+        return Err(Error::Invalid(
+            "databento basket requires at least one symbol".into(),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for symbol in &cfg.symbols {
+        if symbol.trim().is_empty() {
+            return Err(Error::Invalid(
+                "databento basket symbols must be non-empty".into(),
+            ));
+        }
+        if !seen.insert(symbol.clone()) {
+            return Err(Error::Invalid(format!(
+                "duplicate databento symbol '{symbol}'"
+            )));
+        }
+    }
     if cfg.end <= cfg.start {
         return Err(Error::Invalid(
             "invalid databento range: --end must be after --start".to_string(),
@@ -555,12 +670,17 @@ fn validate_fetch_config(cfg: &DatabentoFetchConfig) -> Result<()> {
             "adjustment policies apply only to OHLCV schemas".into(),
         ));
     }
+    if cfg.symbols.len() > 1 && cfg.adjustment_mode != AdjustmentMode::Raw {
+        return Err(Error::Invalid(
+            "multi-symbol Databento baskets only support raw adjustment; request one symbol for adjusted materialization".into(),
+        ));
+    }
     if matches!(
         cfg.stype_in,
         DatabentoSType::Continuous | DatabentoSType::Parent
     ) {
         return Err(Error::Invalid(
-            "continuous/parent symbols require an explicit engine roll policy and ledger; request a dated raw symbol instead".into(),
+            "continuous/parent symbols require a fetch path bound to DatedFuturesRollPolicy + RollLedger; request a dated raw symbol or configure an explicit engine roll instead".into(),
         ));
     }
     Ok(())
@@ -603,8 +723,8 @@ fn ensure_raw_cache(
         }
 
         confirm_cost(cfg, inspection.estimated_cost_usd)?;
-        let source_row_count = rt.block_on(fetch_to_cache(cfg, raw_path))?;
-        let manifest = cache_manifest(cfg, raw_path, source_row_count)?;
+        let materialization = rt.block_on(fetch_to_cache(cfg, raw_path))?;
+        let manifest = cache_manifest(cfg, raw_path, &materialization)?;
         write_json_atomic(&raw_manifest_path(cfg), &manifest)?;
         return Ok(Some(inspection.estimated_cost_usd));
     }
@@ -662,7 +782,7 @@ async fn inspect_request(cfg: &DatabentoFetchConfig) -> Result<DatabentoInspecti
     let schema_range = validate_inspection(cfg, &available_schemas, &range)?;
     let params = GetCostParams::builder()
         .dataset(&cfg.dataset)
-        .symbols(cfg.symbol.as_str())
+        .symbols(cfg.symbols.clone())
         .schema(cfg.schema.as_dbn())
         .date_time_range(cfg.start..cfg.end)
         .stype_in(cfg.stype_in.as_dbn())
@@ -690,7 +810,7 @@ async fn inspect_request(cfg: &DatabentoFetchConfig) -> Result<DatabentoInspecti
         }
         let definition_params = GetCostParams::builder()
             .dataset(&cfg.dataset)
-            .symbols(cfg.symbol.as_str())
+            .symbols(cfg.symbols.clone())
             .schema(Schema::Definition)
             .date_time_range(cfg.start..cfg.end)
             .stype_in(cfg.stype_in.as_dbn())
@@ -783,15 +903,40 @@ fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-async fn fetch_to_cache(cfg: &DatabentoFetchConfig, path: &Path) -> Result<usize> {
+async fn fetch_to_cache(cfg: &DatabentoFetchConfig, path: &Path) -> Result<BasketFetchResult> {
     if cfg.schema.is_ohlcv() {
-        fetch_ohlcv_to_cache(cfg, path).await
+        if is_ohlcv_basket(cfg) {
+            fetch_ohlcv_basket_to_cache(cfg, path).await
+        } else {
+            fetch_ohlcv_to_cache(cfg, path).await
+        }
     } else {
         fetch_events_to_cache(cfg, path).await
     }
 }
 
-async fn fetch_ohlcv_to_cache(cfg: &DatabentoFetchConfig, path: &Path) -> Result<usize> {
+async fn open_range_decoder(
+    cfg: &DatabentoFetchConfig,
+) -> Result<databento::historical::timeseries::AsyncDbnDecoder<impl tokio::io::AsyncReadExt>> {
+    let mut client = client_from_env()?;
+    let params = GetRangeParams::builder()
+        .dataset(&cfg.dataset)
+        .symbols(cfg.symbols.clone())
+        .schema(cfg.schema.as_dbn())
+        .date_time_range(cfg.start..cfg.end)
+        .stype_in(cfg.stype_in.as_dbn())
+        .build();
+    client
+        .timeseries()
+        .get_range(&params)
+        .await
+        .map_err(map_api_error)
+}
+
+async fn fetch_ohlcv_to_cache(
+    cfg: &DatabentoFetchConfig,
+    path: &Path,
+) -> Result<BasketFetchResult> {
     let parent = path.parent().ok_or_else(|| {
         Error::Invalid(format!(
             "invalid databento cache path '{}': missing parent directory",
@@ -806,19 +951,11 @@ async fn fetch_ohlcv_to_cache(cfg: &DatabentoFetchConfig, path: &Path) -> Result
     })?;
 
     let tmp_path = path.with_extension("csv.tmp");
-    let mut client = client_from_env()?;
-    let params = GetRangeParams::builder()
-        .dataset(&cfg.dataset)
-        .symbols(cfg.symbol.as_str())
-        .schema(cfg.schema.as_dbn())
-        .date_time_range(cfg.start..cfg.end)
-        .stype_in(cfg.stype_in.as_dbn())
-        .build();
-    let mut decoder = client
-        .timeseries()
-        .get_range(&params)
-        .await
-        .map_err(map_api_error)?;
+    let mut decoder = open_range_decoder(cfg).await?;
+    let symbol_map = decoder
+        .metadata()
+        .symbol_map()
+        .map_err(|error| Error::Invalid(format!("malformed databento symbology: {error}")))?;
 
     let file = File::create(&tmp_path).map_err(|err| {
         Error::Invalid(format!(
@@ -829,12 +966,21 @@ async fn fetch_ohlcv_to_cache(cfg: &DatabentoFetchConfig, path: &Path) -> Result
     let mut writer = BufWriter::new(file);
     writeln!(writer, "ts,open,high,low,close,volume")?;
 
+    let mut acc = BTreeMap::<String, SymbolAccum>::new();
     let mut rows = 0usize;
     while let Some(bar) = decoder.decode_record::<OhlcvMsg>().await.map_err(|err| {
         Error::Invalid(format!(
             "malformed databento data: failed decoding OHLCV row: {err}"
         ))
     })? {
+        let symbol = resolve_record_symbol(&symbol_map, bar, cfg)?;
+        note_symbol_hit(
+            &mut acc,
+            &cfg.symbols,
+            &symbol,
+            bar.hd.publisher_id,
+            bar.hd.instrument_id,
+        );
         write_bar(&mut writer, bar)?;
         rows += 1;
     }
@@ -847,6 +993,7 @@ async fn fetch_ohlcv_to_cache(cfg: &DatabentoFetchConfig, path: &Path) -> Result
 
     writer.flush()?;
     drop(writer);
+    let resolved = finalize_resolved(cfg, &acc, None)?;
     if path.exists() {
         fs::remove_file(path)?;
     }
@@ -856,11 +1003,126 @@ async fn fetch_ohlcv_to_cache(cfg: &DatabentoFetchConfig, path: &Path) -> Result
             path.display()
         ))
     })?;
-    Ok(rows)
+    Ok(BasketFetchResult {
+        source_row_count: rows,
+        resolved,
+    })
 }
 
-async fn fetch_events_to_cache(cfg: &DatabentoFetchConfig, path: &Path) -> Result<usize> {
-    use databento::dbn::{ImbalanceMsg, Mbp10Msg, Mbp1Msg, StatMsg, StatusMsg, TradeMsg};
+async fn fetch_ohlcv_basket_to_cache(
+    cfg: &DatabentoFetchConfig,
+    path: &Path,
+) -> Result<BasketFetchResult> {
+    let parent = path.parent().ok_or_else(|| {
+        Error::Invalid(format!(
+            "invalid databento cache path '{}': missing parent directory",
+            path.display()
+        ))
+    })?;
+    fs::create_dir_all(parent)?;
+
+    let tmp_dir = path.with_extension("basket.tmp");
+    if tmp_dir.exists() {
+        fs::remove_dir_all(&tmp_dir)?;
+    }
+    fs::create_dir_all(&tmp_dir)?;
+
+    let mut decoder = open_range_decoder(cfg).await?;
+    let symbol_map = decoder
+        .metadata()
+        .symbol_map()
+        .map_err(|error| Error::Invalid(format!("malformed databento symbology: {error}")))?;
+
+    let mut writers = BTreeMap::<String, BufWriter<File>>::new();
+    for symbol in &cfg.symbols {
+        let file_path = basket_symbol_path(&tmp_dir, symbol);
+        let mut writer = BufWriter::new(File::create(&file_path)?);
+        writeln!(writer, "ts,open,high,low,close,volume")?;
+        writers.insert(symbol.clone(), writer);
+    }
+
+    let mut acc = BTreeMap::<String, SymbolAccum>::new();
+    let mut rows = 0usize;
+    let fetch_result = async {
+        while let Some(bar) = decoder.decode_record::<OhlcvMsg>().await.map_err(|err| {
+            Error::Invalid(format!(
+                "malformed databento data: failed decoding OHLCV row: {err}"
+            ))
+        })? {
+            let symbol = resolve_record_symbol(&symbol_map, bar, cfg)?;
+            let input = match_input_symbol(&cfg.symbols, &symbol)?;
+            note_symbol_hit(
+                &mut acc,
+                &cfg.symbols,
+                &symbol,
+                bar.hd.publisher_id,
+                bar.hd.instrument_id,
+            );
+            let writer = writers.get_mut(&input).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "incomplete Databento basket: unexpected symbol '{input}'"
+                ))
+            })?;
+            write_bar(writer, bar)?;
+            rows += 1;
+        }
+        Ok::<(), Error>(())
+    }
+    .await;
+
+    for mut writer in writers.into_values() {
+        writer.flush()?;
+    }
+
+    if let Err(error) = fetch_result {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(error);
+    }
+    if rows == 0 {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(Error::Invalid(
+            "malformed databento data: decoded zero OHLCV rows".to_string(),
+        ));
+    }
+
+    let mut file_meta = BTreeMap::<String, (String, String)>::new();
+    for symbol in &cfg.symbols {
+        let relative = format!("{}.csv", sanitize_segment(symbol));
+        let file_path = tmp_dir.join(&relative);
+        if !file_path.is_file() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(incomplete_basket_error(cfg, &acc));
+        }
+        file_meta.insert(symbol.clone(), (relative, sha256_file(&file_path)?));
+    }
+
+    let resolved = match finalize_resolved(cfg, &acc, Some(&file_meta)) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(error);
+        }
+    };
+
+    if path.exists() {
+        if path.is_dir() {
+            fs::remove_dir_all(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
+    }
+    fs::rename(&tmp_dir, path)?;
+    Ok(BasketFetchResult {
+        source_row_count: rows,
+        resolved,
+    })
+}
+
+async fn fetch_events_to_cache(
+    cfg: &DatabentoFetchConfig,
+    path: &Path,
+) -> Result<BasketFetchResult> {
+    use databento::dbn::{ImbalanceMsg, MboMsg, Mbp10Msg, Mbp1Msg, StatMsg, StatusMsg, TradeMsg};
 
     let parent = path.parent().ok_or_else(|| {
         Error::Invalid(format!(
@@ -870,47 +1132,52 @@ async fn fetch_events_to_cache(cfg: &DatabentoFetchConfig, path: &Path) -> Resul
     })?;
     fs::create_dir_all(parent)?;
     let tmp_path = path.with_extension("jsonl.tmp");
-    let mut client = client_from_env()?;
-    let params = GetRangeParams::builder()
-        .dataset(&cfg.dataset)
-        .symbols(cfg.symbol.as_str())
-        .schema(cfg.schema.as_dbn())
-        .date_time_range(cfg.start..cfg.end)
-        .stype_in(cfg.stype_in.as_dbn())
-        .build();
-    let mut decoder = client
-        .timeseries()
-        .get_range(&params)
-        .await
-        .map_err(map_api_error)?;
+    let mut decoder = open_range_decoder(cfg).await?;
+    let symbol_map = decoder
+        .metadata()
+        .symbol_map()
+        .map_err(|error| Error::Invalid(format!("malformed databento symbology: {error}")))?;
     let mut writer = BufWriter::new(File::create(&tmp_path)?);
-    let instrument = crate::types::InstrumentId::new("databento", cfg.symbol.clone());
+    let mut acc = BTreeMap::<String, SymbolAccum>::new();
     let mut rows = 0usize;
+
     macro_rules! decode {
-        ($record:ty, $convert:expr) => {
+        ($record:ty, $convert:expr) => {{
             while let Some(record) = decoder.decode_record::<$record>().await.map_err(|error| {
                 Error::Invalid(format!(
                     "malformed Databento {} record: {error}",
                     cfg.schema.as_str()
                 ))
             })? {
+                let symbol = resolve_record_symbol(&symbol_map, record, cfg)?;
+                note_symbol_hit(
+                    &mut acc,
+                    &cfg.symbols,
+                    &symbol,
+                    record.hd.publisher_id,
+                    record.hd.instrument_id,
+                );
+                let instrument = crate::types::InstrumentId::new("databento", symbol);
                 if let Some(event) = $convert(record, cfg, &instrument)? {
                     serde_json::to_writer(&mut writer, &event)?;
                     writer.write_all(b"\n")?;
                     rows += 1;
                 }
             }
-        };
+        }};
     }
+
     match cfg.schema {
         DatabentoOhlcvSchema::Trades => decode!(TradeMsg, trade_event),
         DatabentoOhlcvSchema::Mbp1 => decode!(Mbp1Msg, mbp1_event),
         DatabentoOhlcvSchema::Mbp10 => decode!(Mbp10Msg, mbp10_event),
+        DatabentoOhlcvSchema::Mbo => decode!(MboMsg, mbo_event),
         DatabentoOhlcvSchema::Status => decode!(StatusMsg, status_event),
         DatabentoOhlcvSchema::Imbalance => decode!(ImbalanceMsg, imbalance_event),
         DatabentoOhlcvSchema::Statistics => decode!(StatMsg, statistic_event),
         _ => unreachable!("OHLCV handled by fetch_ohlcv_to_cache"),
     }
+
     if rows == 0 {
         let _ = fs::remove_file(&tmp_path);
         return Err(Error::Invalid(format!(
@@ -920,11 +1187,21 @@ async fn fetch_events_to_cache(cfg: &DatabentoFetchConfig, path: &Path) -> Resul
     }
     writer.flush()?;
     drop(writer);
+    let resolved = match finalize_resolved(cfg, &acc, None) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+    };
     if path.exists() {
         fs::remove_file(path)?;
     }
     fs::rename(tmp_path, path)?;
-    Ok(rows)
+    Ok(BasketFetchResult {
+        source_row_count: rows,
+        resolved,
+    })
 }
 
 fn trade_event(
@@ -1007,6 +1284,54 @@ fn mbp10_event(
                 record.ts_recv,
                 Some(u64::from(record.sequence)),
             )?),
+        }),
+    )))
+}
+
+fn mbo_event(
+    record: &databento::dbn::MboMsg,
+    _cfg: &DatabentoFetchConfig,
+    instrument: &crate::types::InstrumentId,
+) -> Result<Option<crate::events::Event>> {
+    use crate::book::{BookSide, MboAction, MboEvent, MboFlags};
+    use databento::dbn::{Action, Side as DbnSide};
+
+    let action = record
+        .action()
+        .map_err(|error| Error::Invalid(format!("malformed Databento mbo action: {error}")))?;
+    let side = record
+        .side()
+        .map_err(|error| Error::Invalid(format!("malformed Databento mbo side: {error}")))?;
+    let action = match action {
+        Action::Add => MboAction::Add,
+        Action::Modify => MboAction::Modify,
+        Action::Cancel => MboAction::Cancel,
+        Action::Clear => MboAction::Clear,
+        Action::Trade => MboAction::Trade,
+        Action::Fill => MboAction::Fill,
+        Action::None => MboAction::None,
+    };
+    let side = match side {
+        DbnSide::Bid => Some(BookSide::Bid),
+        DbnSide::Ask => Some(BookSide::Ask),
+        DbnSide::None => None,
+    };
+    let price = optional_dbn_price(record.price).unwrap_or(Decimal::ZERO);
+    Ok(Some(crate::events::Event::Market(
+        crate::events::MarketEvent::BookMbo(MboEvent {
+            instrument: instrument.clone(),
+            ts: event_timestamp(&record.hd)?,
+            order_id: record.order_id,
+            price,
+            size: Decimal::from(record.size),
+            action,
+            side,
+            sequence: Some(u64::from(record.sequence)),
+            flags: MboFlags {
+                snapshot: record.flags.is_snapshot(),
+                last: record.flags.is_last(),
+                maybe_bad_book: record.flags.is_maybe_bad_book(),
+            },
         }),
     )))
 }
@@ -1129,26 +1454,38 @@ fn dbn_char(value: std::os::raw::c_char) -> Option<String> {
 fn cache_manifest(
     cfg: &DatabentoFetchConfig,
     path: &Path,
-    source_row_count: usize,
+    materialization: &BasketFetchResult,
 ) -> Result<DatabentoCacheManifest> {
+    ensure_basket_complete(cfg, &materialization.resolved)?;
+    let raw_sha256 = if is_ohlcv_basket(cfg) {
+        basket_integrity_hash(&materialization.resolved)
+    } else {
+        sha256_file(path)?
+    };
     Ok(DatabentoCacheManifest {
-        version: 1,
+        version: CACHE_MANIFEST_VERSION,
         dataset: cfg.dataset.clone(),
-        input_symbols: vec![cfg.symbol.clone()],
+        input_symbols: cfg.symbols.clone(),
+        resolved: materialization.resolved.clone(),
         stype_in: cfg.stype_in.as_str().into(),
         schema: cfg.schema.as_str().into(),
         start: format_utc(cfg.start)?,
         end: format_utc(cfg.end)?,
         retrieved_at: format_utc(OffsetDateTime::now_utc())?,
-        source_row_count,
-        raw_sha256: sha256_file(path)?,
+        source_row_count: materialization.source_row_count,
+        raw_sha256,
         adjustment_mode: "raw".into(),
         databento_client: "databento-rs 0.53.x".into(),
     })
 }
 
 fn cached_request_is_valid(cfg: &DatabentoFetchConfig, path: &Path) -> Result<bool> {
-    if !path.is_file() {
+    let artifact_ok = if is_ohlcv_basket(cfg) {
+        path.is_dir()
+    } else {
+        path.is_file()
+    };
+    if !artifact_ok {
         return Ok(false);
     }
     let manifest_path = raw_manifest_path(cfg);
@@ -1160,9 +1497,9 @@ fn cached_request_is_valid(cfg: &DatabentoFetchConfig, path: &Path) -> Result<bo
             Ok(manifest) => manifest,
             Err(_) => return Ok(false),
         };
-    if manifest.version != 1
+    if manifest.version != CACHE_MANIFEST_VERSION
         || manifest.dataset != cfg.dataset
-        || manifest.input_symbols != [cfg.symbol.as_str()]
+        || manifest.input_symbols != cfg.symbols
         || manifest.stype_in != cfg.stype_in.as_str()
         || manifest.schema != cfg.schema.as_str()
         || manifest.start != format_utc(cfg.start)?
@@ -1171,7 +1508,178 @@ fn cached_request_is_valid(cfg: &DatabentoFetchConfig, path: &Path) -> Result<bo
     {
         return Ok(false);
     }
+    if ensure_basket_complete(cfg, &manifest.resolved).is_err() {
+        return Ok(false);
+    }
+    if is_ohlcv_basket(cfg) {
+        for entry in &manifest.resolved {
+            let Some(relative) = entry.relative_path.as_deref() else {
+                return Ok(false);
+            };
+            let Some(expected) = entry.sha256.as_deref() else {
+                return Ok(false);
+            };
+            let file_path = path.join(relative);
+            if !file_path.is_file() || sha256_file(&file_path)? != expected {
+                return Ok(false);
+            }
+        }
+        return Ok(manifest.raw_sha256 == basket_integrity_hash(&manifest.resolved));
+    }
     Ok(manifest.raw_sha256 == sha256_file(path)?)
+}
+
+fn resolve_record_symbol(
+    symbol_map: &TsSymbolMap,
+    record: &impl Record,
+    cfg: &DatabentoFetchConfig,
+) -> Result<String> {
+    if let Some(symbol) = symbol_map.get_for_rec(record) {
+        return Ok(symbol.clone());
+    }
+    if cfg.symbols.len() == 1 {
+        return Ok(cfg.symbols[0].clone());
+    }
+    Err(Error::Invalid(format!(
+        "malformed databento data: unresolved instrument_id {} in multi-symbol basket",
+        record.header().instrument_id
+    )))
+}
+
+fn match_input_symbol(input_symbols: &[String], resolved_symbol: &str) -> Result<String> {
+    input_symbols
+        .iter()
+        .find(|symbol| symbol.as_str() == resolved_symbol)
+        .cloned()
+        .ok_or_else(|| {
+            Error::Invalid(format!(
+                "incomplete Databento basket: unexpected resolved symbol '{resolved_symbol}'"
+            ))
+        })
+}
+
+fn note_symbol_hit(
+    acc: &mut BTreeMap<String, SymbolAccum>,
+    input_symbols: &[String],
+    resolved_symbol: &str,
+    publisher_id: u16,
+    instrument_id: u32,
+) {
+    let input_symbol = input_symbols
+        .iter()
+        .find(|symbol| symbol.as_str() == resolved_symbol)
+        .cloned()
+        .unwrap_or_else(|| resolved_symbol.to_string());
+    let entry = acc
+        .entry(input_symbol.clone())
+        .or_insert_with(|| SymbolAccum {
+            input_symbol,
+            resolved_symbol: resolved_symbol.to_string(),
+            publishers: BTreeSet::new(),
+            instrument_ids: BTreeSet::new(),
+            rows: 0,
+        });
+    entry.publishers.insert(publisher_id);
+    entry.instrument_ids.insert(instrument_id);
+    entry.rows += 1;
+}
+
+fn finalize_resolved(
+    cfg: &DatabentoFetchConfig,
+    acc: &BTreeMap<String, SymbolAccum>,
+    files: Option<&BTreeMap<String, (String, String)>>,
+) -> Result<Vec<DatabentoResolvedSymbol>> {
+    let mut resolved = Vec::with_capacity(cfg.symbols.len());
+    for symbol in &cfg.symbols {
+        let Some(entry) = acc.get(symbol) else {
+            return Err(incomplete_basket_error(cfg, acc));
+        };
+        if entry.rows == 0 || entry.publishers.is_empty() {
+            return Err(incomplete_basket_error(cfg, acc));
+        }
+        let (relative_path, sha256) = match files {
+            Some(map) => {
+                let (relative, hash) = map.get(symbol).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "incomplete Databento basket: missing file for symbol '{symbol}'"
+                    ))
+                })?;
+                (Some(relative.clone()), Some(hash.clone()))
+            }
+            None => (None, None),
+        };
+        resolved.push(DatabentoResolvedSymbol {
+            input_symbol: entry.input_symbol.clone(),
+            resolved_symbol: entry.resolved_symbol.clone(),
+            publisher_ids: entry.publishers.iter().copied().collect(),
+            instrument_ids: entry.instrument_ids.iter().copied().collect(),
+            source_row_count: entry.rows,
+            relative_path,
+            sha256,
+        });
+    }
+    ensure_basket_complete(cfg, &resolved)?;
+    Ok(resolved)
+}
+
+fn ensure_basket_complete(
+    cfg: &DatabentoFetchConfig,
+    resolved: &[DatabentoResolvedSymbol],
+) -> Result<()> {
+    let seen: BTreeSet<&str> = resolved
+        .iter()
+        .filter(|entry| entry.source_row_count > 0 && !entry.publisher_ids.is_empty())
+        .map(|entry| entry.input_symbol.as_str())
+        .collect();
+    let missing: Vec<&str> = cfg
+        .symbols
+        .iter()
+        .map(String::as_str)
+        .filter(|symbol| !seen.contains(symbol))
+        .collect();
+    if !missing.is_empty() {
+        return Err(Error::Invalid(format!(
+            "incomplete Databento basket: missing symbols {}; partial cache rejected",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn incomplete_basket_error(
+    cfg: &DatabentoFetchConfig,
+    acc: &BTreeMap<String, SymbolAccum>,
+) -> Error {
+    let seen: BTreeSet<&str> = acc
+        .iter()
+        .filter(|(_, entry)| entry.rows > 0)
+        .map(|(symbol, _)| symbol.as_str())
+        .collect();
+    let missing: Vec<&str> = cfg
+        .symbols
+        .iter()
+        .map(String::as_str)
+        .filter(|symbol| !seen.contains(symbol))
+        .collect();
+    Error::Invalid(format!(
+        "incomplete Databento basket: missing symbols {}; partial cache rejected",
+        missing.join(", ")
+    ))
+}
+
+fn basket_integrity_hash(resolved: &[DatabentoResolvedSymbol]) -> String {
+    let mut lines: Vec<String> = resolved
+        .iter()
+        .map(|entry| {
+            format!(
+                "{}={}",
+                entry.relative_path.as_deref().unwrap_or(""),
+                entry.sha256.as_deref().unwrap_or("")
+            )
+        })
+        .collect();
+    lines.sort();
+    sha256_bytes(lines.join("\n").as_bytes())
 }
 
 fn adjusted_request_is_valid(
@@ -1207,7 +1715,7 @@ async fn fetch_adjustment_factors(
         .build()
         .map_err(map_api_error)?;
     let params = adjustment::GetRangeParams::builder()
-        .symbols(cfg.symbol.as_str())
+        .symbols(cfg.symbols.clone())
         .stype_in(cfg.stype_in.as_dbn())
         .start(cfg.start)
         .end(cfg.end)
@@ -1245,7 +1753,7 @@ async fn fetch_definitions(
     let mut client = client_from_env()?;
     let params = GetRangeParams::builder()
         .dataset(&cfg.dataset)
-        .symbols(cfg.symbol.as_str())
+        .symbols(cfg.symbols.clone())
         .schema(Schema::Definition)
         .date_time_range(cfg.start..cfg.end)
         .stype_in(cfg.stype_in.as_dbn())
@@ -1268,7 +1776,7 @@ async fn fetch_definitions(
     if definitions.is_empty() {
         return Err(Error::Invalid(format!(
             "databento returned no point-in-time definitions for '{}'",
-            cfg.symbol
+            cfg.symbols.join(",")
         )));
     }
     Ok(definitions)
@@ -1598,20 +2106,6 @@ fn csv_io(error: csv::Error) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
 fn write_bar(writer: &mut BufWriter<File>, bar: &OhlcvMsg) -> Result<()> {
     let ts = bar.hd.ts_event().ok_or_else(|| {
         Error::Invalid("malformed databento data: OHLCV row missing ts_event".to_string())
@@ -1734,7 +2228,7 @@ mod tests {
     fn cfg() -> DatabentoFetchConfig {
         DatabentoFetchConfig {
             dataset: "EQUS.MINI".to_string(),
-            symbol: "AAPL".to_string(),
+            symbols: vec!["AAPL".to_string()],
             schema: DatabentoOhlcvSchema::Ohlcv1D,
             start: parse_datetime("01-01-2025").unwrap(),
             end: parse_datetime("02-01-2025").unwrap(),
@@ -1749,6 +2243,18 @@ mod tests {
         }
     }
 
+    fn resolved_aapl(rows: usize) -> DatabentoResolvedSymbol {
+        DatabentoResolvedSymbol {
+            input_symbol: "AAPL".into(),
+            resolved_symbol: "AAPL".into(),
+            publisher_ids: vec![1],
+            instrument_ids: vec![32],
+            source_row_count: rows,
+            relative_path: None,
+            sha256: None,
+        }
+    }
+
     #[test]
     fn parses_only_ohlcv_schemas() {
         assert_eq!(
@@ -1758,6 +2264,10 @@ mod tests {
         assert_eq!(
             DatabentoOhlcvSchema::parse("trades").unwrap(),
             DatabentoOhlcvSchema::Trades
+        );
+        assert_eq!(
+            DatabentoOhlcvSchema::parse("mbo").unwrap(),
+            DatabentoOhlcvSchema::Mbo
         );
     }
 
@@ -1786,6 +2296,34 @@ mod tests {
                 "data/databento/EQUS_MINI_AAPL_ohlcv-1d_20250101T000000Z_20250201T000000Z.csv"
             )
         );
+    }
+
+    #[test]
+    fn builds_multi_symbol_basket_cache_path() {
+        let mut config = cfg();
+        config.symbols = vec!["AAPL".into(), "MSFT".into()];
+        assert_eq!(
+            cache_path(&config),
+            PathBuf::from(
+                "data/databento/EQUS_MINI_AAPL+MSFT_ohlcv-1d_20250101T000000Z_20250201T000000Z.basket"
+            )
+        );
+    }
+
+    #[test]
+    fn parse_symbol_list_rejects_duplicates_and_empties() {
+        assert_eq!(
+            parse_symbol_list("AAPL, MSFT").unwrap(),
+            vec!["AAPL".to_string(), "MSFT".to_string()]
+        );
+        assert!(parse_symbol_list("AAPL,AAPL")
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate"));
+        assert!(parse_symbol_list(" , ")
+            .unwrap_err()
+            .to_string()
+            .contains("at least one symbol"));
     }
 
     #[test]
@@ -1847,12 +2385,106 @@ mod tests {
         std::fs::write(&csv, "ts,open,high,low,close,volume\n").unwrap();
         assert!(!cached_request_is_valid(&config, &csv).unwrap());
 
-        let manifest = cache_manifest(&config, &csv, 0).unwrap();
+        let materialization = BasketFetchResult {
+            source_row_count: 1,
+            resolved: vec![resolved_aapl(1)],
+        };
+        let manifest = cache_manifest(&config, &csv, &materialization).unwrap();
         write_json_atomic(&manifest_path(&config), &manifest).unwrap();
         assert!(cached_request_is_valid(&config, &csv).unwrap());
 
         std::fs::write(&csv, "tampered").unwrap();
         assert!(!cached_request_is_valid(&config, &csv).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incomplete_basket_manifest_is_rejected() {
+        let mut config = cfg();
+        config.symbols = vec!["AAPL".into(), "MSFT".into()];
+        let error = ensure_basket_complete(&config, &[resolved_aapl(1)]).unwrap_err();
+        assert!(error.to_string().contains("missing symbols MSFT"));
+        assert!(error.to_string().contains("partial cache rejected"));
+    }
+
+    #[test]
+    fn partial_basket_cache_is_not_accepted() {
+        let mut config = cfg();
+        config.symbols = vec!["AAPL".into(), "MSFT".into()];
+        let root = std::env::temp_dir().join(format!("pallas-basket-{}", uuid::Uuid::new_v4()));
+        config.cache_dir = root.clone();
+        let basket = cache_path(&config);
+        std::fs::create_dir_all(&basket).unwrap();
+        let aapl = basket_symbol_path(&basket, "AAPL");
+        std::fs::write(
+            &aapl,
+            "ts,open,high,low,close,volume\n2025-01-01T00:00:00Z,1,1,1,1,1\n",
+        )
+        .unwrap();
+        let aapl_hash = sha256_file(&aapl).unwrap();
+        let mut partial = resolved_aapl(1);
+        partial.relative_path = Some("AAPL.csv".into());
+        partial.sha256 = Some(aapl_hash);
+        let materialization = BasketFetchResult {
+            source_row_count: 1,
+            resolved: vec![partial],
+        };
+        let error = cache_manifest(&config, &basket, &materialization).unwrap_err();
+        assert!(error.to_string().contains("partial cache rejected"));
+        assert!(!cached_request_is_valid(&config, &basket).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn complete_basket_cache_reuses_when_all_symbol_files_match() {
+        let mut config = cfg();
+        config.symbols = vec!["AAPL".into(), "MSFT".into()];
+        let root = std::env::temp_dir().join(format!("pallas-basket-ok-{}", uuid::Uuid::new_v4()));
+        config.cache_dir = root.clone();
+        let basket = cache_path(&config);
+        std::fs::create_dir_all(&basket).unwrap();
+        let aapl = basket_symbol_path(&basket, "AAPL");
+        let msft = basket_symbol_path(&basket, "MSFT");
+        std::fs::write(
+            &aapl,
+            "ts,open,high,low,close,volume\n2025-01-01T00:00:00Z,1,1,1,1,1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &msft,
+            "ts,open,high,low,close,volume\n2025-01-01T00:00:00Z,2,2,2,2,2\n",
+        )
+        .unwrap();
+        let resolved = vec![
+            DatabentoResolvedSymbol {
+                input_symbol: "AAPL".into(),
+                resolved_symbol: "AAPL".into(),
+                publisher_ids: vec![1],
+                instrument_ids: vec![32],
+                source_row_count: 1,
+                relative_path: Some("AAPL.csv".into()),
+                sha256: Some(sha256_file(&aapl).unwrap()),
+            },
+            DatabentoResolvedSymbol {
+                input_symbol: "MSFT".into(),
+                resolved_symbol: "MSFT".into(),
+                publisher_ids: vec![2],
+                instrument_ids: vec![64],
+                source_row_count: 1,
+                relative_path: Some("MSFT.csv".into()),
+                sha256: Some(sha256_file(&msft).unwrap()),
+            },
+        ];
+        let materialization = BasketFetchResult {
+            source_row_count: 2,
+            resolved,
+        };
+        let manifest = cache_manifest(&config, &basket, &materialization).unwrap();
+        write_json_atomic(&manifest_path(&config), &manifest).unwrap();
+        assert!(cached_request_is_valid(&config, &basket).unwrap());
+
+        std::fs::write(&msft, "tampered").unwrap();
+        assert!(!cached_request_is_valid(&config, &basket).unwrap());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2001,6 +2633,6 @@ mod tests {
         let mut config = cfg();
         config.stype_in = DatabentoSType::Continuous;
         let error = ensure_cached_csv(&config).unwrap_err();
-        assert!(error.to_string().contains("explicit engine roll policy"));
+        assert!(error.to_string().contains("DatedFuturesRollPolicy"));
     }
 }

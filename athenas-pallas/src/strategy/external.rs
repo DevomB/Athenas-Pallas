@@ -12,7 +12,7 @@ use crate::events::{Event, OrderIntent};
 use crate::instrument::InstrumentMeta;
 use crate::strategy::protocol::{
     intents_to_orders, snapshot_from, EventMsg, FinishMsg, InitMsg, InstrumentInfo, IntentsMsg,
-    ReadyMsg, ShutdownMsg,
+    ReadyMsg, ShutdownMsg, PROTOCOL_VERSION,
 };
 use crate::strategy::{Strategy, StrategyContext, StrategyControl};
 use crate::types::{ClientOrderId, InstrumentId};
@@ -149,7 +149,7 @@ impl ExternalStrategy {
         });
         let init = InitMsg {
             msg: "init".into(),
-            protocol_version: 2,
+            protocol_version: PROTOCOL_VERSION,
             instruments: instrument_info,
             balances: bal,
             config: [("fee_bps".into(), fee_bps.to_string())]

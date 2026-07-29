@@ -124,7 +124,7 @@ data = "data/EXAMPLE_1d.csv"
 data_format = "ohlcv"
 bar_interval = "1d"
 auto_periods_per_year = true
-session_filter = "none"   # or equity_rth, forex_245
+session_filter = "none"   # or equity_rth, forex_245, cme_equity_index
 
 [[balances]]
 asset = "USD"

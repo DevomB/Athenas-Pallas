@@ -4,6 +4,7 @@ mod asset;
 mod index;
 pub mod pricing;
 mod registry;
+pub mod roll;
 pub mod ticks;
 
 pub use asset::{Asset, ExchangeId, Symbol};
@@ -15,5 +16,10 @@ pub use pricing::{
 pub use registry::{
     AssetClass, InstrumentId, InstrumentMeta, InstrumentRegistry, OptionContractMeta,
     OptionExerciseStyle,
+};
+pub use roll::{
+    apply_due_rolls, apply_scheduled_roll, build_roll_entry, DatedContractLeg,
+    DatedFuturesRollPolicy, RollFillLeg, RollLedger, RollLedgerEntry, RollTransition,
+    FUTURES_ROLL_SIMULATION_MODEL,
 };
 pub use ticks::{notional_decimal, notional_steps, PriceTicks, QtyLots};

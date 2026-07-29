@@ -9,6 +9,7 @@ impl MarketEvent {
             | Self::BookL1 { instrument, .. }
             | Self::Bar { instrument, .. } => instrument,
             Self::BookL2Snapshot(snapshot) => &snapshot.instrument,
+            Self::BookMbo(event) => &event.instrument,
             Self::Status(status) => &status.instrument,
             Self::AuctionImbalance(imbalance) => &imbalance.instrument,
             Self::Statistic(statistic) => &statistic.instrument,
@@ -19,6 +20,7 @@ impl MarketEvent {
         match self {
             Self::Trade { ts, .. } | Self::BookL1 { ts, .. } | Self::Bar { ts, .. } => *ts,
             Self::BookL2Snapshot(snapshot) => snapshot.ts,
+            Self::BookMbo(event) => event.ts,
             Self::Status(status) => status.ts,
             Self::AuctionImbalance(imbalance) => imbalance.ts,
             Self::Statistic(statistic) => statistic.ts,

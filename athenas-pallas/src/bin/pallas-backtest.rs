@@ -18,7 +18,7 @@ struct Args {
     provider: Option<String>,
     #[arg(long)]
     dataset: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Comma-separated Databento symbols for one atomic basket")]
     symbol: Option<String>,
     #[arg(long)]
     schema: Option<String>,
@@ -280,16 +280,25 @@ fn configure_databento(
     if args.estimate_only {
         return Ok(true);
     }
+    if fetch.symbols.len() > 1 {
+        eprintln!(
+            "cached complete Databento basket at {} ({} symbols)",
+            result.cache_path.display(),
+            fetch.symbols.len()
+        );
+        return Ok(true);
+    }
+    let symbol = &fetch.symbols[0];
     cfg.data_path = result.cache_path;
     cfg.data_format = provider_format;
     if let Some(path) = result.definitions_path {
         apply_databento_definition(
             cfg,
-            athenas_pallas::data::databento::load_definition_for_symbol(&path, &fetch.symbol)?,
+            athenas_pallas::data::databento::load_definition_for_symbol(&path, symbol)?,
         )?;
     }
     if args.instrument == "test:EXAMPLE" {
-        cfg.instrument = parse_instrument(&format!("databento:{}", fetch.symbol))?;
+        cfg.instrument = parse_instrument(&format!("databento:{symbol}"))?;
     }
     if cfg.verbose {
         let action = if result.fetched {
@@ -315,7 +324,9 @@ fn databento_config(
 
     Ok(DatabentoFetchConfig {
         dataset: args.dataset.clone().ok_or("missing --dataset")?,
-        symbol: args.symbol.clone().ok_or("missing --symbol")?,
+        symbols: athenas_pallas::data::databento::parse_symbol_list(
+            args.symbol.as_deref().ok_or("missing --symbol")?,
+        )?,
         schema: DatabentoOhlcvSchema::parse(args.schema.as_deref().ok_or("missing --schema")?)?,
         start: parse_datetime(args.start.as_deref().ok_or("missing --start")?)?,
         end: parse_datetime(args.end.as_deref().ok_or("missing --end")?)?,

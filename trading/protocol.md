@@ -2,6 +2,11 @@
 
 Newline-delimited JSON on stdin/stdout between `pallas-backtest` and a strategy process.
 
+SDK drift is caught by `cargo test -p athenas-pallas --test sdk_protocol_conformance`
+(Python always; C++ with `-- --ignored` / cmake). Probes under `trading/_sdk/conformance/`
+must parse engine-authored messages and emit `ready`/`intents` that deserialize into the
+Rust protocol types. Committed wire lock: `athenas-pallas/tests/fixtures/protocol/wire_v2.json`.
+
 ## Engine -> strategy
 
 **init**

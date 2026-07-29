@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "athenas-pallas"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "clap",
  "criterion",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "athenas-pallas-tools"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "athenas-pallas",
  "clap",

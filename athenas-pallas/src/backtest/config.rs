@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::corp_actions::CorpAction;
 use crate::instrument::{
     AssetClass, InstrumentMeta, OptionContractMeta, OptionExerciseStyle, OptionKind,
 };
@@ -144,6 +145,18 @@ pub struct BacktestConfig {
     pub base_asset: Option<String>,
     /// Explicit quote asset when symbol parsing is insufficient.
     pub quote_asset: Option<String>,
+    /// Corporate actions settled against positions/cash during replay (not bar adjustments).
+    pub corp_actions: Vec<CorpAction>,
+    /// Explicit dated-futures roll schedule; applied when replay time reaches each transition.
+    pub roll_policy: Option<crate::instrument::DatedFuturesRollPolicy>,
+    /// Named fee schedule: `flat_bps` (default) or `maker_taker_bps`.
+    pub fee_schedule: String,
+    /// Maker fee in bps when `fee_schedule` is `maker_taker_bps`.
+    pub maker_fee_bps: Option<Decimal>,
+    /// Taker fee in bps when `fee_schedule` is `maker_taker_bps` (defaults to `fee_bps`).
+    pub taker_fee_bps: Option<Decimal>,
+    /// Cap each fill to this fraction of latest bar volume; `None` = unlimited.
+    pub max_bar_participation: Option<Decimal>,
 }
 
 impl std::fmt::Debug for BacktestConfig {
@@ -193,6 +206,12 @@ impl Default for BacktestConfig {
             margin_initial_rate: None,
             max_daily_loss_quote: None,
             extra_instruments: Vec::new(),
+            corp_actions: Vec::new(),
+            roll_policy: None,
+            fee_schedule: "flat_bps".into(),
+            maker_fee_bps: None,
+            taker_fee_bps: None,
+            max_bar_participation: None,
         }
     }
 }

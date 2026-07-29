@@ -12,6 +12,9 @@ use crate::events::{Event, FillRecord, OrderIntent, RejectionRecord};
 
 use crate::types::{ClientOrderId, InstrumentId, OpenOrder, OrderId, StrategyId};
 
+/// Wire protocol version advertised in [`InitMsg`] and required by SDK conformance.
+pub const PROTOCOL_VERSION: u32 = 2;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 
 pub struct InitMsg {
@@ -285,6 +288,7 @@ mod tests {
         .unwrap();
 
         let _: ReadyMsg = serde_json::from_str(&j).unwrap();
+        assert_eq!(PROTOCOL_VERSION, 2);
     }
 
     #[test]

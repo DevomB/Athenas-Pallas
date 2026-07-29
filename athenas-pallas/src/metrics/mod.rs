@@ -43,6 +43,8 @@ mod tests {
             oco_group: None,
             strategy_id: Some(StrategyId::new("z")),
             simulation_model: None,
+            fee_schedule: None,
+            participation_model: None,
         });
 
         let rows = strategy_position_report(&state);

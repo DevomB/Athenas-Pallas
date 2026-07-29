@@ -16,10 +16,10 @@ order = 0
 
 [[layers]]
 name = "engine"
-paths = ["athenas-pallas/src/engine/**", "athenas-pallas/src/execution/**", "athenas-pallas/src/risk.rs", "athenas-pallas/src/state.rs"]
+paths = ["athenas-pallas/src/engine/**", "athenas-pallas/src/execution/**", "athenas-pallas/src/risk.rs", "athenas-pallas/src/state/**"]
 order = 1
 
 [[layers]]
 name = "domain"
-paths = ["athenas-pallas/src/events.rs", "athenas-pallas/src/types.rs", "athenas-pallas/src/instrument/**"]
+paths = ["athenas-pallas/src/events/**", "athenas-pallas/src/types.rs", "athenas-pallas/src/instrument/**"]
 order = 2

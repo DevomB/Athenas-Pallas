@@ -8,6 +8,7 @@ use serde::Deserialize;
 use super::config::{
     parse_asset_class, parse_data_format, parse_option_kind, BacktestConfig, ExtraInstrument,
 };
+use super::corp_actions::{CorpAction, CorpActionKind};
 use crate::types::{Asset, InstrumentId};
 
 #[derive(Default, Deserialize)]
@@ -20,6 +21,8 @@ struct FileConfig {
     strategy_parameters: Option<std::collections::HashMap<String, serde_json::Value>>,
     fee_bps: Option<DecimalValue>,
     slippage_bps: Option<DecimalValue>,
+    corp_actions: Option<Vec<CorpActionConfig>>,
+    roll_policy: Option<crate::instrument::DatedFuturesRollPolicy>,
 }
 
 #[derive(Default, Deserialize)]
@@ -60,6 +63,40 @@ struct RunConfig {
     max_position_abs: Option<DecimalValue>,
     max_daily_loss_quote: Option<DecimalValue>,
     margin_initial_rate: Option<DecimalValue>,
+    fee_schedule: Option<String>,
+    maker_fee_bps: Option<DecimalValue>,
+    taker_fee_bps: Option<DecimalValue>,
+    max_bar_participation: Option<DecimalValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpActionConfig {
+    id: String,
+    /// `exchange:symbol`
+    instrument: String,
+    /// `YYYY-MM-DD`
+    ex_date: String,
+    #[serde(flatten)]
+    kind: CorpActionKindConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum CorpActionKindConfig {
+    CashDividend {
+        amount_per_share: DecimalValue,
+    },
+    Split {
+        numerator: DecimalValue,
+        denominator: DecimalValue,
+    },
+    SpecialCash {
+        amount_per_share: DecimalValue,
+    },
+    StockDividend {
+        shares_per_share: DecimalValue,
+    },
 }
 
 #[derive(Deserialize)]
@@ -188,6 +225,16 @@ impl FileConfig {
         if let Some(parameters) = self.strategy_parameters {
             config.strategy_parameters = parameters;
         }
+        if let Some(rows) = self.corp_actions {
+            config.corp_actions = rows
+                .into_iter()
+                .map(CorpActionConfig::parse)
+                .collect::<crate::Result<_>>()?;
+        }
+        if let Some(policy) = self.roll_policy {
+            policy.validate()?;
+            config.roll_policy = Some(policy);
+        }
         Ok(())
     }
 }
@@ -278,8 +325,66 @@ impl RunConfig {
         if let Some(value) = self.margin_initial_rate {
             config.margin_initial_rate = Some(value.rate("backtest.margin_initial_rate")?);
         }
+        if let Some(value) = self.fee_schedule {
+            config.fee_schedule = value;
+        }
+        if let Some(value) = self.maker_fee_bps {
+            config.maker_fee_bps = Some(value.nonnegative("backtest.maker_fee_bps")?);
+        }
+        if let Some(value) = self.taker_fee_bps {
+            config.taker_fee_bps = Some(value.nonnegative("backtest.taker_fee_bps")?);
+        }
+        if let Some(value) = self.max_bar_participation {
+            config.max_bar_participation = Some(value.positive("backtest.max_bar_participation")?);
+        }
         Ok(())
     }
+}
+
+impl CorpActionConfig {
+    fn parse(self) -> crate::Result<CorpAction> {
+        let instrument =
+            super::config::parse_instrument(&self.instrument).map_err(crate::Error::Invalid)?;
+        let ex_date = parse_ex_date(&self.ex_date)?;
+        let kind = match self.kind {
+            CorpActionKindConfig::CashDividend { amount_per_share } => {
+                CorpActionKind::CashDividend {
+                    amount_per_share: amount_per_share.positive("corp_actions.amount_per_share")?,
+                }
+            }
+            CorpActionKindConfig::Split {
+                numerator,
+                denominator,
+            } => CorpActionKind::Split {
+                numerator: numerator.positive("corp_actions.numerator")?,
+                denominator: denominator.positive("corp_actions.denominator")?,
+            },
+            CorpActionKindConfig::SpecialCash { amount_per_share } => CorpActionKind::SpecialCash {
+                amount_per_share: amount_per_share.positive("corp_actions.amount_per_share")?,
+            },
+            CorpActionKindConfig::StockDividend { shares_per_share } => {
+                CorpActionKind::StockDividend {
+                    shares_per_share: shares_per_share.positive("corp_actions.shares_per_share")?,
+                }
+            }
+        };
+        Ok(CorpAction {
+            id: self.id,
+            instrument,
+            ex_date,
+            kind,
+        })
+    }
+}
+
+fn parse_ex_date(value: &str) -> crate::Result<time::Date> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+        .map_err(|error| crate::Error::Invalid(error.to_string()))?;
+    time::Date::parse(value.trim(), &format).map_err(|error| {
+        crate::Error::Invalid(format!(
+            "corp_actions.ex_date must be YYYY-MM-DD (got `{value}`): {error}"
+        ))
+    })
 }
 
 impl ExtraInstrumentConfig {

@@ -66,6 +66,8 @@ impl GlobalState {
             oco_group,
             strategy_id,
             simulation_model,
+            fee_schedule,
+            participation_model,
             ..
         } = event
         else {
@@ -93,6 +95,12 @@ impl GlobalState {
                 .or_insert(Decimal::ZERO) += delta;
         }
         self.fill_count += 1;
+        if simulation_model.as_deref() == Some("l2") {
+            self.consume_displayed_l2(ix, *side, *qty);
+        }
+        if simulation_model.as_deref() == Some(crate::book::VOID_POSITION_SIMULATION_MODEL) {
+            self.consume_displayed_l3(ix, *side, *qty);
+        }
         if let Some(ts) = self.last_event_ts {
             let contract_multiplier = self
                 .registry
@@ -109,10 +117,68 @@ impl GlobalState {
                 fee: fee.to_string(),
                 contract_multiplier,
                 simulation_model: simulation_model.clone(),
+                fee_schedule: fee_schedule.clone(),
+                participation_model: participation_model.clone(),
                 client_order_id: client_order_id.clone(),
                 oco_group: oco_group.clone(),
                 strategy_id: strategy_id.clone(),
             });
+        }
+    }
+
+    /// Subtract filled size from the resting MBP-10/L2 snapshot until the next book event.
+    ///
+    /// Buy fills consume asks; sell fills consume bids. Empty levels are dropped and L1 is
+    /// refreshed from residual tops when both sides remain.
+    fn consume_displayed_l2(&mut self, ix: usize, side: Side, qty: Decimal) {
+        let Some(book) = self.l2.get_mut(ix).and_then(Option::as_mut) else {
+            return;
+        };
+        let levels = match side {
+            Side::Buy => &mut book.asks,
+            Side::Sell => &mut book.bids,
+        };
+        let mut remaining = qty;
+        let mut i = 0;
+        while !remaining.is_zero() && i < levels.len() {
+            let take = remaining.min(levels[i].1);
+            levels[i].1 -= take;
+            remaining -= take;
+            if levels[i].1.is_zero() {
+                levels.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if let (Some((bid, _)), Some((ask, _))) = (book.bids.first(), book.asks.first()) {
+            let ts = self
+                .l1
+                .get(ix)
+                .and_then(|cell| cell.map(|(ts, _, _)| ts))
+                .or(self.last_event_ts)
+                .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+            self.l1[ix] = Some((ts, *bid, *ask));
+        }
+    }
+
+    /// Consume reconstructed L3 resting size after a `void_position` fill.
+    fn consume_displayed_l3(&mut self, ix: usize, side: Side, qty: Decimal) {
+        let Some(book) = self.l3.get_mut(ix).and_then(Option::as_mut) else {
+            return;
+        };
+        let book_side = match side {
+            Side::Buy => crate::book::BookSide::Ask,
+            Side::Sell => crate::book::BookSide::Bid,
+        };
+        book.consume(book_side, qty);
+        if let Some((bid, ask)) = book.best_bid_ask() {
+            let ts = self
+                .l1
+                .get(ix)
+                .and_then(|cell| cell.map(|(ts, _, _)| ts))
+                .or(self.last_event_ts)
+                .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+            self.l1[ix] = Some((ts, bid, ask));
         }
     }
 
@@ -176,6 +242,8 @@ mod tests {
             oco_group: None,
             strategy_id: Some(strategy_a.clone()),
             simulation_model: None,
+            fee_schedule: None,
+            participation_model: None,
         });
         state.apply_account(&AccountEvent::Fill {
             order_id: OrderId::new_v4(),
@@ -189,6 +257,8 @@ mod tests {
             oco_group: None,
             strategy_id: Some(strategy_b.clone()),
             simulation_model: None,
+            fee_schedule: None,
+            participation_model: None,
         });
 
         assert_eq!(state.position_qty(&instrument), Decimal::new(5, 2));

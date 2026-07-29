@@ -1,5 +1,6 @@
 # Rust / Cargo
 /target/
+/target-*/
 **/*.rs.bk
 *.pdb
 
@@ -36,6 +37,7 @@ perf.data*
 *.tmp
 *.temp
 .cache/
+/.tectonix/session-baseline.json
 
 # Local style notes (not versioned)
 STYLE.md

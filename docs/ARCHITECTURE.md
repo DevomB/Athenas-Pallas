@@ -70,5 +70,6 @@ The resolver detects CMake C++ directories, Python directories/files, and compil
 | `pallas-backtest` | `athenas-pallas` | Run backtest from TOML/flags |
 | `pallas-resample` | `athenas-pallas-tools` | Offline bar aggregation |
 | `pallas-sweep` | `athenas-pallas-tools` | Grid search over TOML parameters |
+| `pallas-walkforward` | `athenas-pallas-tools` | Locked train/test parameter evaluation |
 
 See [PERFORMANCE.md](PERFORMANCE.md) for hot-path details and benchmark commands.

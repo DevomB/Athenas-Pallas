@@ -5,23 +5,17 @@ removed rather than retained as a historical checklist. Git history records the 
 
 ## Databento acquisition
 
-### DB-2: Atomic multi-symbol requests
+### DB-5: Continuous/parent symbology wiring
 
-The replay engine supports timestamp-merged local multi-instrument sources, but one Databento
-provider request still materializes one requested symbol. The cache manifest is versioned and
-checksum-bound, but it is not yet an atomic aligned-basket manifest with per-record resolved
-symbols and publishers.
+Dated futures roll policies and an auditable close/open roll ledger exist
+(`DatedFuturesRollPolicy` / `RollLedger`) and are applied during replay when
+`BacktestConfig.roll_policy` / TOML `[roll_policy]` is set. Continuous and parent Databento
+symbology remain rejected at fetch until a path binds vendor continuous symbols to an explicit
+engine policy and materializes dated legs through that ledger.
 
-**Done when:** one paid request can materialize a symbol-aware basket atomically, partial output
-cannot be accepted as complete, and every resolved symbol and publisher is recorded.
-
-### DB-5: Futures rolls
-
-Dated futures and official statistics are supported. Continuous and parent symbology are rejected
-because there is no configured roll rule or auditable close/open ledger.
-
-**Done when:** a configured two-contract fixture produces exactly one explicit roll transition,
-preserves multiplier PnL, and identifies the active dated contract at each fill.
+**Done when:** a continuous/parent request with a configured policy materializes dated legs, emits
+the same close/open ledger as the two-contract fixture, and never presents a vendor-implied roll as
+an ordinary price series.
 
 ### DB-6: Listed options beyond European cash settlement
 
@@ -39,14 +33,18 @@ option suite.
 ### DB-8: MBO/L3 reconstruction
 
 Trades, BBO/MBP-1, and MBP-10 are normalized replay inputs. MBP-10 market fills are bounded by the
-displayed snapshot and labeled as L2 simulation. Snapshot liquidity is not persistently depleted
-between orders.
+displayed snapshot, labeled as L2 simulation, and deplete residual displayed size until the next
+book event. Queue position and market impact remain unsupported on the L2 path.
 
-MBO/L3 remains unsupported because reset/reconnect handling, sequence-complete reconstruction,
-and an explicit queue-position model do not exist.
+MBO/L3 reconstruction is available via `MarketEvent::BookMbo` and `book::MboBook`. Clear,
+snapshot batches, sequence gaps, and `maybe_bad_book` wipe the book and void simulated queue
+claims. Aggressive L3 fills stamp `simulation_model = "void_position"` and never claim FIFO
+rank for simulated resting orders.
 
-**Done when:** reconstruction survives checked snapshot/reset/reconnect fixtures and the selected
-queue model is named in every L3-simulated fill.
+Databento `--schema mbo` fetch/cache materializes normalized `BookMbo` JSONL (same atomic
+manifest rules as other event schemas). Reconstructing a trustworthy book still requires a
+complete ordered MBO stream from a clear or snapshot boundary; partial day slices without a
+reset remain unsafe to treat as a live book.
 
 ## Research workflow
 

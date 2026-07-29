@@ -5,6 +5,7 @@ mod market;
 
 pub use crate::instrument::{InstrumentIndex, InstrumentMeta, InstrumentRegistry};
 
+use crate::book::MboBook;
 use crate::events::{BookL2Snapshot, FillRecord, RejectionRecord};
 use crate::oms::OrderStore;
 use crate::types::{Asset, InstrumentId, StrategyId};
@@ -36,6 +37,8 @@ pub struct GlobalState {
     pub strategy_positions: FxHashMap<(usize, StrategyId), Decimal>,
     /// Latest shallow L2 snapshot per row (if subscribed).
     pub l2: Vec<Option<BookL2Snapshot>>,
+    /// Reset-aware MBO/L3 reconstruction per row (void-position queue model).
+    pub l3: Vec<Option<MboBook>>,
     /// Mark-to-market equity anchor for UTC calendar daily loss (quote asset must match risk rule).
     pub risk_day_anchor: Option<(Date, Decimal)>,
     /// When set, [`Self::refresh_daily_risk_anchor`] uses this quote for equity day rollover (UTC date).
@@ -50,6 +53,8 @@ pub struct GlobalState {
     pub bar_high: Vec<Option<Decimal>>,
     /// Last bar low per row (intrabar fill checks).
     pub bar_low: Vec<Option<Decimal>>,
+    /// Latest completed bar volume per row (participation caps).
+    pub bar_volume: Vec<Option<Decimal>>,
     /// Fill count for reporting.
     pub fill_count: u64,
     /// Timestamp of the last market event applied.
@@ -80,6 +85,7 @@ impl GlobalState {
             average_entry_price: vec![None; n],
             strategy_positions: FxHashMap::default(),
             l2: vec![None; n],
+            l3: vec![None; n],
             risk_day_anchor: None,
             daily_risk_quote: None,
             paused: false,
@@ -87,6 +93,7 @@ impl GlobalState {
             bar_close: vec![None; n],
             bar_high: vec![None; n],
             bar_low: vec![None; n],
+            bar_volume: vec![None; n],
             fill_count: 0,
             last_event_ts: None,
             fill_log: Vec::new(),
@@ -335,6 +342,8 @@ mod tests {
             oco_group: None,
             strategy_id: Some(sid_a.clone()),
             simulation_model: None,
+            fee_schedule: None,
+            participation_model: None,
         });
         st.apply_account(&AccountEvent::Fill {
             order_id: OrderId::new_v4(),
@@ -348,6 +357,8 @@ mod tests {
             oco_group: None,
             strategy_id: Some(sid_b.clone()),
             simulation_model: None,
+            fee_schedule: None,
+            participation_model: None,
         });
         assert_eq!(st.position_qty(&i), Decimal::new(5, 2));
         assert_eq!(st.strategy_position_qty(&i, &sid_a), Decimal::new(1, 1));

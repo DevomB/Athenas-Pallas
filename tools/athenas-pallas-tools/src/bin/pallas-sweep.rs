@@ -1,14 +1,11 @@
 //! Parameter sweep and strategy catalog runner.
 
-use athenas_pallas::backtest::{
-    run_backtest, run_external_backtest, BacktestConfig, BacktestReport,
-};
+use athenas_pallas::backtest::{BacktestConfig, BacktestReport};
+use athenas_pallas_tools::run_parallel;
 use clap::Parser;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -59,13 +56,11 @@ struct CatalogRow {
 }
 
 struct Job {
-    index: usize,
     name: String,
     config: BacktestConfig,
 }
 
 struct JobResult {
-    index: usize,
     name: String,
     report: Result<BacktestReport, String>,
 }
@@ -102,8 +97,7 @@ fn build_sweep_jobs(
     sweep_file
         .sweep
         .into_iter()
-        .enumerate()
-        .map(|(index, row)| {
+        .map(|row| {
             let mut table = base.clone();
             for (key, value) in row.overrides {
                 table.insert(key, value);
@@ -111,7 +105,6 @@ fn build_sweep_jobs(
             let text = toml::to_string(&table)?;
             let config = BacktestConfig::load_toml_text(&text, base_dir)?;
             Ok(Job {
-                index,
                 name: row.name,
                 config,
             })
@@ -129,8 +122,7 @@ fn build_catalog_jobs(
     catalog
         .strategy
         .into_iter()
-        .enumerate()
-        .map(|(index, row)| {
+        .map(|row| {
             let mut config = BacktestConfig::load_toml_text(base_text, base_dir)?;
             config.strategy_path = Some(if row.path.is_absolute() {
                 row.path
@@ -139,7 +131,6 @@ fn build_catalog_jobs(
             });
             config.strategy_parameters.extend(row.parameters);
             Ok(Job {
-                index,
                 name: row.name,
                 config,
             })
@@ -148,45 +139,13 @@ fn build_catalog_jobs(
 }
 
 fn run_jobs(jobs: &[Job], requested_workers: usize) -> Vec<JobResult> {
-    let worker_count = requested_workers.min(jobs.len());
-    let next = AtomicUsize::new(0);
-    let (sender, receiver) = mpsc::channel();
-
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            let sender = sender.clone();
-            let next = &next;
-            scope.spawn(move || loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(job) = jobs.get(index) else {
-                    break;
-                };
-                let report = run_configured(&job.config).map_err(|error| error.to_string());
-                if sender
-                    .send(JobResult {
-                        index: job.index,
-                        name: job.name.clone(),
-                        report,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            });
-        }
-    });
-    drop(sender);
-
-    let mut results: Vec<_> = receiver.into_iter().collect();
-    results.sort_by_key(|result| result.index);
-    results
-}
-
-fn run_configured(config: &BacktestConfig) -> athenas_pallas::Result<BacktestReport> {
-    match config.strategy_path.as_deref() {
-        Some(path) => run_external_backtest(config, path),
-        None => run_backtest(config),
-    }
+    jobs.iter()
+        .zip(run_parallel(jobs, requested_workers, |job| &job.config))
+        .map(|(job, report)| JobResult {
+            name: job.name.clone(),
+            report,
+        })
+        .collect()
 }
 
 fn write_results(output: &Path, results: Vec<JobResult>) -> Result<(), Box<dyn std::error::Error>> {

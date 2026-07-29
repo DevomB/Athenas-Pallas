@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 4.0.0
+
+### Features / correctness
+
+- Python/C++ strategy-protocol conformance suite: Rust-authored wire fixtures plus SDK probes
+  under `trading/_sdk/conformance/`, locked by `sdk_protocol_conformance` (C++ gated on cmake).
 
 ### Breaking cleanup
 

@@ -44,6 +44,8 @@ pub enum MarketEvent {
     },
     /// Shallow L2 snapshot (bounded depth; venue-specific limit).
     BookL2Snapshot(BookL2Snapshot),
+    /// Single MBO/L3 order-book event (add/modify/cancel/clear/trade).
+    BookMbo(crate::book::MboEvent),
     /// Venue trading/quoting state.
     Status(MarketStatusEvent),
     /// Venue auction imbalance state.
@@ -250,9 +252,15 @@ pub enum AccountEvent {
         /// Sub-strategy attribution when known (paper/sim propagate from working order).
         #[serde(default)]
         strategy_id: Option<StrategyId>,
-        /// Execution simulation surface (`bar`, `bbo`, `l2`, or `last`).
+        /// Execution simulation surface (`bar`, `bbo`, `l2`, `void_position`, or `last`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         simulation_model: Option<String>,
+        /// Named fee schedule applied to this fill (e.g. `flat_bps`, `maker_taker_bps`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fee_schedule: Option<String>,
+        /// Named participation model applied to this fill (e.g. `unlimited`, `max_bar_participation`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        participation_model: Option<String>,
     },
     /// Risk or execution rejection retained for strategy feedback and reporting.
     Rejection(RejectionRecord),
@@ -336,6 +344,12 @@ pub struct FillRecord {
     /// Execution simulation surface used for this fill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulation_model: Option<String>,
+    /// Named fee schedule applied to this fill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_schedule: Option<String>,
+    /// Named participation model applied to this fill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participation_model: Option<String>,
     /// Client correlation id, if supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_order_id: Option<ClientOrderId>,

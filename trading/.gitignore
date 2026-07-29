@@ -1,6 +1,10 @@
 # Keep Git focused on the supported strategy examples and SDK folders.
 */
 !_sdk/
+!_sdk/**/
+!_sdk/**
+_sdk/**/__pycache__/
+_sdk/**/*.pyc
 !_template/
 !simple_sma/
 !simple_sma_cpp/

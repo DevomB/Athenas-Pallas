@@ -34,10 +34,14 @@ the persisted point-in-time definition rather than inferring contract economics 
 Use `--schema trades`, `mbp-1`, `mbp-10`, `status`, or `imbalance` to cache normalized JSONL instead
 of OHLCV. Trade and top-of-book files are executable replay inputs; depth/status/auction events are
 delivered to strategies with source provenance. No queue-position or market-impact claim is made.
-When an MBP-10 snapshot is current, each market order uses displayed-level VWAP and rejects size
-beyond that snapshot; this is a per-order depth bound, not persistent queue/depletion simulation.
-`--schema statistics` stores official venue statistics separately. Continuous and parent symbols
-are rejected until the engine has a configured roll rule and auditable close/open ledger.
+When an MBP-10 snapshot is current, each market order uses displayed-level VWAP against residual
+size and rejects beyond what remains; size depletes across orders until the next book event. This
+is still not a queue-position or market-impact model.
+Normalized `BookMbo` events drive reset-aware L3 reconstruction (`void_position`); Databento
+`--schema mbo` fetch/cache materializes the same JSONL event stream.
+`--schema statistics` stores official venue statistics separately. Continuous and parent Databento
+symbols remain rejected at fetch; dated raw symbols plus an explicit `[roll_policy]` drive the
+auditable close/open roll ledger during replay.
 Local option replay is limited to explicit European cash settlement and sends that exercise style
 in the v2 strategy handshake. Databento option definitions are rejected because their normalized
 definition record does not establish exercise style.
@@ -92,25 +96,31 @@ cargo run --release -p athenas-pallas --bin pallas-backtest -- \
 ## 4. TOML config
 
 ```bash
-cp backtest.toml.example backtest.toml
+cp examples/backtest.toml backtest.toml
 # edit [backtest].data to your CSV
 cargo run --release -p athenas-pallas --bin pallas-backtest -- --config backtest.toml
 ```
 
-## 5. Sweep and resample
+## 5. Sweep, walk-forward evaluation, and resample
 
 These live in the separate tools crate:
 
 ```bash
 cargo build --release -p athenas-pallas-tools
 
-# Parameter grid from TOML (see sweep.toml.example)
+# Parameter grid from TOML (see examples/sweep.toml)
 cargo run --release -p athenas-pallas-tools --bin pallas-sweep -- \
-  --config backtest.toml --sweep sweep.toml.example -o target/sweep.csv
+  --config backtest.toml --sweep examples/sweep.toml -o target/sweep.csv
 
-# Strategy catalog (see catalog.toml.example), with bounded parallel workers
+# Strategy catalog (see examples/catalog.toml), with bounded parallel workers
 cargo run --release -p athenas-pallas-tools --bin pallas-sweep -- \
-  --config backtest.toml --catalog catalog.toml.example --jobs 4 -o target/catalog.csv
+  --config backtest.toml --catalog examples/catalog.toml --jobs 4 -o target/catalog.csv
+
+# Lock the best training parameters before evaluating each held-out window
+cargo run --release -p athenas-pallas-tools --bin pallas-walkforward -- \
+  --config backtest.toml --sweep examples/sweep.toml \
+  --schedule examples/walkforward.toml -o target/walkforward.csv \
+  --provenance target/walkforward.json
 
 # Resample bars offline
 cargo run --release -p athenas-pallas-tools --bin pallas-resample -- \
@@ -124,6 +134,9 @@ cargo run --release -p athenas-pallas-tools --bin pallas-resample -- \
 Catalog paths are resolved relative to the catalog file. Each `parameters` table is merged over
 the base config's `[strategy_parameters]`. The CSV retains one row per strategy in manifest order,
 including failures; the command exits nonzero after all rows finish if any backtest failed.
+
+Walk-forward folds use half-open train/test windows, validate any requested embargo, and record the
+locked parameters and source-window paths in the optional provenance report.
 
 Use `pallas-resample` to materialize a coarser immutable input before sweeping computationally
 heavy research estimators. A generic engine feature cache is intentionally not provided: external
@@ -143,8 +156,12 @@ Replay an existing JSONL recording via `read_events_jsonl` and `replay_events_sy
 
 ```bash
 cargo test -p athenas-pallas
+cargo test -p athenas-pallas --test sdk_protocol_conformance
 cargo test -p athenas-pallas --test external_strategy_golden -- --ignored
 cargo test -p athenas-pallas --test cpp_strategy_golden -- --ignored
+cargo test -p athenas-pallas --test sdk_protocol_conformance -- --ignored
 ```
 
-Fixtures: `athenas-pallas/tests/fixtures/`.
+Fixtures: `athenas-pallas/tests/fixtures/`. Protocol wire lock:
+`athenas-pallas/tests/fixtures/protocol/wire_v2.json`. SDK probes live under
+`trading/_sdk/conformance/`.

@@ -1,9 +1,10 @@
 # Verification audit
 
-## Current installed surface check (2026-07-19)
+## Current installed surface check (2026-07-29)
 
 This repo is currently CLI/Rust-only. Installed workspace crates are `athenas-pallas` and
-`athenas-pallas-tools`; binaries are `pallas-backtest`, `pallas-resample`, and `pallas-sweep`.
+`athenas-pallas-tools`; binaries are `pallas-backtest`, `pallas-resample`, `pallas-sweep`, and
+`pallas-walkforward`.
 `athenas-pallas` currently exposes `default`, `databento`, and `tracing-full`
 features.
 
@@ -126,7 +127,7 @@ sections above supersede stale pass-1 status rows where they conflict.
 | Item | Status | Evidence / gap |
 |------|--------|----------------|
 | `pallas-merge` CLI | **removed** | Output was not replayable by the engine; multi-source runs stream internally. |
-| Multi-instrument TOML `[[instruments]]` | **DONE** | `session.rs`, `runner.rs`, `backtest.toml.example` |
+| Multi-instrument TOML `[[instruments]]` | **DONE** | `session.rs`, `runner.rs`, `examples/backtest.toml` |
 | FX CSV template + free sources | **DONE** | `data/README.md`, `FxCsvSource`, `fx_l1_backtest.rs` |
 | Forex 24/5 + pip/lot defaults | **DONE** | `calendar/mod.rs`, forex meta in `config.rs` |
 | Per-strategy PnL attribution | **DONE** | `BacktestReport.per_strategy` is built from tagged fills |
@@ -138,7 +139,7 @@ sections above supersede stale pass-1 status rows where they conflict.
 |------|--------|----------------|
 | Option + Perpetual in registry | **DONE** | `registry.rs`, `config.rs`, `index.rs` (fixed strike parse) |
 | Margin engine (initial/maintenance, liquidation) | **PARTIAL** | Initial/maintenance helpers and liquidation hooks exist; broader derivative smoke coverage is still open |
-| Futures roll / continuous contract | **NOT DONE** | No roll tooling |
+| Futures roll / continuous contract | **PARTIAL** | Roll policy/ledger is wired; continuous/parent-provider fetch still rejects |
 | Perp funding rate schedule | **DONE** | Funding settles on 00:00/08:00/16:00 UTC boundaries |
 | European options exercise at expiry | **PARTIAL** | `lifecycle.rs` hook; strike from meta `face_value`; limited tests |
 | Futures CSV convention documented | **DONE** | `data/README.md` Futures section |
@@ -157,6 +158,7 @@ sections above supersede stale pass-1 status rows where they conflict.
 | Item | Status | Evidence / gap |
 |------|--------|----------------|
 | `pallas-sweep` CLI | **DONE** | `bin/pallas-sweep.rs` |
+| `pallas-walkforward` CLI | **DONE** | `bin/pallas-walkforward.rs` |
 | Desktop equity curve >50k bars | **REMOVED** | Desktop app removed; CLI reports keep full engine output |
 | Protocol strategy_id / client order id | **DONE** | `strategy/protocol.rs`, `trading/protocol.md` |
 | Sharpe/Sortino minus risk-free | **DONE** | `summarize_with_fills_and_rf` |
@@ -197,7 +199,7 @@ sections above supersede stale pass-1 status rows where they conflict.
 2. Fixed option TOML meta: strike vs tick increment in `config.rs`
 3. Corrected `docs/PERFORMANCE.md` (removed false CI regression claim)
 4. Updated `data/README.md` (canonical bars, FX, bonds)
-5. Added `[[instruments]]` comment to `backtest.toml.example`
+5. Added `[[instruments]]` comment to `examples/backtest.toml`
 6. Re-ran full test suite - pass
 7. Reset session todos to honest statuses
 

@@ -8,18 +8,25 @@ pub enum SessionFilter {
     /// No filtering (crypto 24/7 default).
     #[default]
     None,
-    /// US equity regular trading hours (Mon–Fri 09:30–16:00 America/New_York, NYSE holidays closed).
+    /// US equity regular trading hours (Mon–Fri 09:30–16:00 America/New_York, NYSE holidays
+    /// closed; early closes end at 13:00 ET).
     EquityRth,
     /// FX 24/5 (Sun 17:00 ET open through Fri 17:00 ET close, simplified).
     Forex245,
+    /// CME Globex equity-index futures (ES/NQ-style): Sun 18:00–Fri 17:00 ET with a daily
+    /// 17:00–18:00 ET maintenance break; major US full closures; early-close days halt 13:00–18:00.
+    CmeEquityIndex,
 }
 
 impl SessionFilter {
-    /// Parse from config string (`none`, `equity_rth`, `forex_245`).
+    /// Parse from config string (`none`, `equity_rth`, `forex_245`, `cme_equity_index`).
     pub fn parse(s: &str) -> Self {
         match s.trim().to_lowercase().as_str() {
             "equity" | "equity_rth" | "rth" | "nyse" => Self::EquityRth,
             "forex" | "forex_245" | "fx" | "24_5" => Self::Forex245,
+            "cme" | "cme_equity" | "cme_equity_index" | "globex_equity" | "es" | "nq" => {
+                Self::CmeEquityIndex
+            }
             _ => Self::None,
         }
     }
@@ -31,12 +38,17 @@ pub fn is_session_open(filter: SessionFilter, ts: OffsetDateTime) -> bool {
         SessionFilter::None => true,
         SessionFilter::EquityRth => equity_rth_open(ts),
         SessionFilter::Forex245 => forex_245_open(ts),
+        SessionFilter::CmeEquityIndex => cme_equity_index_open(ts),
     }
 }
 
 /// Filter helper for iterators of timestamped rows.
 pub fn filter_bar_timestamp(filter: SessionFilter, ts: OffsetDateTime) -> bool {
     is_session_open(filter, ts)
+}
+
+fn et_secs(local: OffsetDateTime) -> u32 {
+    local.hour() as u32 * 3_600 + local.minute() as u32 * 60 + local.second() as u32
 }
 
 fn equity_rth_open(ts: OffsetDateTime) -> bool {
@@ -48,9 +60,13 @@ fn equity_rth_open(ts: OffsetDateTime) -> bool {
     if is_us_market_holiday(local.date()) {
         return false;
     }
-    let secs = local.hour() as u32 * 3_600 + local.minute() as u32 * 60 + local.second() as u32;
+    let secs = et_secs(local);
     let open = 9 * 3_600 + 30 * 60;
-    let close = 16 * 3_600;
+    let close = if is_us_equity_early_close(local.date()) {
+        13 * 3_600
+    } else {
+        16 * 3_600
+    };
     secs >= open && secs < close
 }
 
@@ -97,6 +113,117 @@ pub fn is_us_market_holiday(date: Date) -> bool {
         good_friday(year),
     ];
     floating.into_iter().flatten().any(|h| h == date)
+}
+
+/// True when NYSE ends the cash equity session at 13:00 ET instead of 16:00 ET.
+///
+/// Recurring early closes: day before Independence Day (with weekend adjacency rules),
+/// Black Friday (day after Thanksgiving), and Christmas Eve when it is a weekday session.
+pub fn is_us_equity_early_close(date: Date) -> bool {
+    if is_us_market_holiday(date) {
+        return false;
+    }
+    match date.weekday() {
+        Weekday::Saturday | Weekday::Sunday => return false,
+        _ => {}
+    }
+    let year = date.year();
+    if independence_day_early_close(year) == Some(date) {
+        return true;
+    }
+    if let Some(tg) = nth_weekday(year, Month::November, Weekday::Thursday, 4) {
+        if shift_days(tg, 1) == date {
+            return true;
+        }
+    }
+    if date.month() == Month::December && date.day() == 24 {
+        return true;
+    }
+    false
+}
+
+/// Independence Day early-close date for `year`, if any.
+fn independence_day_early_close(year: i32) -> Option<Date> {
+    let july3 = Date::from_calendar_date(year, Month::July, 3).ok()?;
+    let july4 = Date::from_calendar_date(year, Month::July, 4).ok()?;
+
+    if !matches!(july3.weekday(), Weekday::Saturday | Weekday::Sunday)
+        && !is_us_market_holiday(july3)
+    {
+        return Some(july3);
+    }
+    // July 4 on Monday → Friday July 1 early close (July 3 is Sunday).
+    if july4.weekday() == Weekday::Monday {
+        let july1 = Date::from_calendar_date(year, Month::July, 1).ok()?;
+        if !is_us_market_holiday(july1) {
+            return Some(july1);
+        }
+    }
+    // July 4 on Sunday → Friday July 2 early close (July 3 is Saturday).
+    if july4.weekday() == Weekday::Sunday {
+        let july2 = Date::from_calendar_date(year, Month::July, 2).ok()?;
+        if !matches!(july2.weekday(), Weekday::Saturday | Weekday::Sunday)
+            && !is_us_market_holiday(july2)
+        {
+            return Some(july2);
+        }
+    }
+    None
+}
+
+/// CME Globex equity-index products are fully closed on these US dates (observed).
+fn is_cme_equity_index_holiday(date: Date) -> bool {
+    let year = date.year();
+    let closures = [
+        Date::from_calendar_date(year, Month::January, 1)
+            .ok()
+            .map(observed),
+        good_friday(year),
+        Date::from_calendar_date(year, Month::December, 25)
+            .ok()
+            .map(observed),
+    ];
+    closures.into_iter().flatten().any(|h| h == date)
+}
+
+fn cme_equity_index_open(ts: OffsetDateTime) -> bool {
+    let local = ts.to_offset(time::macros::offset!(-5));
+    let date = local.date();
+    let secs = et_secs(local);
+    let maintain_start = 17 * 3_600;
+    let maintain_end = 18 * 3_600;
+
+    match local.weekday() {
+        Weekday::Saturday => return false,
+        Weekday::Sunday => {
+            // Weekend open Sunday 18:00 ET.
+            return secs >= maintain_end;
+        }
+        Weekday::Friday => {
+            if is_cme_equity_index_holiday(date) {
+                return false;
+            }
+            if is_us_equity_early_close(date) {
+                // Early-close days: trade until 13:00, then closed through weekend.
+                return secs < 13 * 3_600;
+            }
+            // Friday closes for the week at 17:00 ET.
+            return secs < maintain_start;
+        }
+        _ => {}
+    }
+
+    if is_cme_equity_index_holiday(date) {
+        return false;
+    }
+
+    if is_us_equity_early_close(date) {
+        // Halt from 13:00 until the 18:00 re-open (skip afternoon + maintenance).
+        return secs < 13 * 3_600 || secs >= maintain_end;
+    }
+
+    // Mon–Thu: open except daily 17:00–18:00 maintenance.
+    secs < maintain_start || secs >= maintain_end
 }
 
 /// Shift a holiday landing on a weekend to the observed weekday (Sat -> Fri, Sun -> Mon).
@@ -222,5 +349,81 @@ mod tests {
         let tue = datetime!(2024-07-02 11:00:00 -05:00);
         assert!(equity_rth_open(tue));
         assert!(!is_us_market_holiday(tue.date()));
+    }
+
+    #[test]
+    fn black_friday_2024_early_close() {
+        // Thanksgiving 2024-11-28 → Black Friday 2024-11-29 early close at 13:00.
+        let am = datetime!(2024-11-29 11:00:00 -05:00);
+        let pm = datetime!(2024-11-29 14:00:00 -05:00);
+        assert!(is_us_equity_early_close(am.date()));
+        assert!(equity_rth_open(am));
+        assert!(!equity_rth_open(pm));
+    }
+
+    #[test]
+    fn christmas_eve_2024_early_close() {
+        let am = datetime!(2024-12-24 11:00:00 -05:00);
+        let pm = datetime!(2024-12-24 14:00:00 -05:00);
+        assert!(is_us_equity_early_close(am.date()));
+        assert!(equity_rth_open(am));
+        assert!(!equity_rth_open(pm));
+    }
+
+    #[test]
+    fn july3_2024_independence_early_close() {
+        let am = datetime!(2024-07-03 11:00:00 -05:00);
+        let pm = datetime!(2024-07-03 14:00:00 -05:00);
+        assert!(is_us_equity_early_close(am.date()));
+        assert!(equity_rth_open(am));
+        assert!(!equity_rth_open(pm));
+    }
+
+    #[test]
+    fn cme_open_sunday_evening() {
+        let sun = datetime!(2024-01-07 18:30:00 -05:00);
+        assert!(cme_equity_index_open(sun));
+        assert!(is_session_open(SessionFilter::CmeEquityIndex, sun));
+    }
+
+    #[test]
+    fn cme_closed_during_maintenance() {
+        let tue = datetime!(2024-01-02 17:30:00 -05:00);
+        assert!(!cme_equity_index_open(tue));
+    }
+
+    #[test]
+    fn cme_closed_christmas() {
+        let xmas = datetime!(2024-12-25 12:00:00 -05:00);
+        assert!(!cme_equity_index_open(xmas));
+    }
+
+    #[test]
+    fn cme_early_close_afternoon_halt() {
+        // 2024-07-03 Wednesday early close: halt 13:00, Globex re-open 18:00.
+        let am = datetime!(2024-07-03 11:00:00 -05:00);
+        let aft = datetime!(2024-07-03 14:00:00 -05:00);
+        let eve = datetime!(2024-07-03 18:30:00 -05:00);
+        assert!(cme_equity_index_open(am));
+        assert!(!cme_equity_index_open(aft));
+        assert!(cme_equity_index_open(eve));
+    }
+
+    #[test]
+    fn cme_friday_early_close_ends_week() {
+        // Black Friday: no evening re-open; week already ended at 13:00.
+        let aft = datetime!(2024-11-29 14:00:00 -05:00);
+        let eve = datetime!(2024-11-29 18:30:00 -05:00);
+        assert!(!cme_equity_index_open(aft));
+        assert!(!cme_equity_index_open(eve));
+    }
+
+    #[test]
+    fn parse_cme_aliases() {
+        assert_eq!(
+            SessionFilter::parse("cme_equity_index"),
+            SessionFilter::CmeEquityIndex
+        );
+        assert_eq!(SessionFilter::parse("es"), SessionFilter::CmeEquityIndex);
     }
 }

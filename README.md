@@ -14,7 +14,7 @@ Event-driven algorithmic **backtesting** in Rust. Replay CSV or pbar history, ru
 Current installed surface:
 
 - Workspace crates: `athenas-pallas` and `athenas-pallas-tools`
-- Rust binaries: `pallas-backtest`, `pallas-resample`, and `pallas-sweep`
+- Rust binaries: `pallas-backtest`, `pallas-resample`, `pallas-sweep`, and `pallas-walkforward`
 - Cargo features on `athenas-pallas`: `default`, `databento`, and `tracing-full`
 - Market data ingestion: local CSV/pbar/JSONL files by default, plus optional Databento OHLCV,
   trades, MBP-1, MBP-10, status, imbalance, and statistics caches behind `--features databento`.
@@ -131,7 +131,7 @@ Put local CSV exports into `data/` (gitignored local workspace), then point the 
 cargo run --release -p athenas-pallas --bin pallas-backtest -- --data data/AAPL_live.csv --data-format ohlcv --instrument csv:AAPL --asset-class equity --initial-balance USD:10000
 ```
 
-Copy [`backtest.toml.example`](backtest.toml.example) to `backtest.toml` and point `[backtest].data` at your file.
+Copy [`examples/backtest.toml`](examples/backtest.toml) to `backtest.toml` and point `[backtest].data` at your file.
 
 The core backtest path remains provider-neutral: `pallas-backtest` replays documented local CSV/pbar files. With the optional `databento` feature, the CLI can fetch Databento OHLCV data into `data/databento/*.csv` and then run the same CSV replay path:
 
@@ -179,15 +179,20 @@ Non-bar Databento schemas are persisted as replayable JSONL. Trade and MBP-1 eve
 existing trade/quote execution state; every event retains dataset, publisher id, instrument id,
 receive time, and sequence where the schema supplies it. MBP-10 is exposed as a ten-level snapshot,
 and status/imbalance records are first-class strategy events. Market orders against an MBP-10
-snapshot use displayed-level VWAP and reject quantities larger than the displayed side; fills label
-their `simulation_model`. Snapshot liquidity is not depleted across multiple orders and no queue
-position is claimed. MBO remains unsupported until reset-aware reconstruction and a queue model are
-implemented.
+snapshot use displayed-level VWAP and reject quantities larger than the residual displayed side;
+fills label their `simulation_model`. Displayed size is depleted across orders until the next
+book snapshot; no queue position is claimed on the L2 path. MBO/L3 reconstruction is available for
+normalized `BookMbo` events (including Databento `--schema mbo` JSONL caches): clears, snapshot
+batches, sequence gaps, and bad-book flags reset the book and void simulated queue claims.
+Aggressive L3 fills stamp `void_position` and do not claim FIFO rank. Start MBO replay from a
+clear or snapshot boundary.
 
 `--schema statistics` retains official settlement, open-interest, volume, and other statistic
 records separately from trade-built bars. The engine rejects `continuous` and `parent` input
-symbology for replay because it does not yet have an explicit roll rule/ledger; request the dated
-contract by raw symbol so no hidden roll is presented as an ordinary price series.
+symbology for Databento fetch because vendor continuous symbols are not yet bound to an explicit
+`DatedFuturesRollPolicy` / `RollLedger` materialization path. Request dated raw symbols and
+configure `[roll_policy]` in TOML (or `BacktestConfig.roll_policy`) so close/open rolls are
+engine-owned and auditable—not a hidden vendor price series.
 
 The local listed-option lifecycle is cash-settled European exercise against a separately replayed
 underlying. Databento option definitions are rejected because the definition schema does not
@@ -198,7 +203,7 @@ identify exercise style; OPRA/American-option replay is not advertised as suppor
 | Path | Purpose |
 |------|---------|
 | `athenas-pallas/` | Rust backtest engine and `pallas-backtest` CLI |
-| `tools/athenas-pallas-tools/` | Optional utilities: sweep and resample |
+| `tools/athenas-pallas-tools/` | Optional utilities: sweep, walk-forward evaluation, and resample |
 | `trading/` | Direct Python/C++ strategy folders plus shared SDKs in `_sdk/` |
 | `data/` | Your local CSVs (empty in git) |
 | `athenas-pallas/tests/fixtures/` | CI / golden test data only |
@@ -211,11 +216,12 @@ cargo run -p athenas-pallas --example backtest_csv
 
 ## CLI Tools
 
-Parameter sweeps and CSV utilities live in a separate workspace crate:
+Parameter sweeps, walk-forward evaluation, and CSV utilities live in a separate workspace crate:
 
 ```bash
 cargo build --release -p athenas-pallas-tools
 cargo run --release -p athenas-pallas-tools --bin pallas-sweep -- --help
+cargo run --release -p athenas-pallas-tools --bin pallas-walkforward -- --help
 cargo run --release -p athenas-pallas-tools --bin pallas-resample -- --help
 ```
 

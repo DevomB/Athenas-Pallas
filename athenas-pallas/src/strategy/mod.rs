@@ -12,6 +12,7 @@ use rust_decimal::Decimal;
 use time::OffsetDateTime;
 
 pub use external::ExternalStrategy;
+pub use protocol::PROTOCOL_VERSION;
 pub use sizing::position_size_pct_equity;
 
 /// Read-only context passed to strategies.

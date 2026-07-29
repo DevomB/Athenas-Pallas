@@ -1,7 +1,9 @@
 //! Historical replay, configuration, and reporting.
 
+pub mod capsule;
 pub mod config;
 mod config_file;
+pub mod corp_actions;
 pub mod cpp_build;
 pub mod lifecycle;
 pub mod merge;
@@ -19,10 +21,15 @@ pub use crate::interval::{
     default_periods_per_year, infer_periods_per_year_from_spacing, periods_per_year_from_interval,
     periods_per_year_from_interval_for_class,
 };
+pub use capsule::{
+    engine_version, ManifestHashEntry, ReproducibilityCapsule, ResolvedExtraInstrument,
+    ResolvedRunConfig,
+};
 pub use config::{
     parse_asset_class, parse_base_quote, parse_data_format, parse_instrument, BacktestConfig,
     DataFormat, ExtraInstrument,
 };
+pub use corp_actions::{CorpAction, CorpActionKind, CorpActionLedger, CorpActionSettlement};
 pub use cpp_build::build_cpp_strategy;
 pub use merge::{merge_sources_iter, MergedSources};
 pub use pbar::{is_pbar_path, read_pbar, write_pbar};

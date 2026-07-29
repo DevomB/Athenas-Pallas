@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::capsule::ReproducibilityCapsule;
 use super::config::{
     instrument_meta_from_config, instrument_meta_from_extra, validate_instruments, BacktestConfig,
     DataFormat,
 };
+use super::corp_actions::{CorpActionLedger, CorpActionSettlement};
 use super::lifecycle::apply_bar_lifecycle;
 use super::merge::merge_sources_iter;
 use super::report::{
@@ -25,7 +27,8 @@ use crate::engine::{
     process_pending_intents_for_instrument_sync,
 };
 use crate::events::{Event, FillRecord, MarketEvent, OrderIntent};
-use crate::execution::{PaperConfig, PaperExecution};
+use crate::execution::{FeeSchedule, PaperConfig, PaperExecution, ParticipationModel};
+use crate::instrument::{apply_due_rolls, DatedFuturesRollPolicy, RollLedger};
 use crate::interval::periods_per_year_from_interval_for_class;
 use crate::metrics::{summarize_with_fills_and_rf, RollingMetrics};
 use crate::risk::{MaxDailyLossQuote, MaxPositionSize, RiskEngine};
@@ -193,6 +196,10 @@ struct ReplayRun<'a> {
     first_fill_event: Option<u64>,
     first_fill_ts: Option<time::OffsetDateTime>,
     started: Instant,
+    corp_actions: CorpActionLedger,
+    roll_policy: Option<DatedFuturesRollPolicy>,
+    roll_ledger: RollLedger,
+    rolls_applied_through: usize,
 }
 
 impl<'a> ReplayRun<'a> {
@@ -224,6 +231,19 @@ impl<'a> ReplayRun<'a> {
         let series = load_bar_series(cfg, format)?;
         let periods_per_year = resolve_periods_per_year(cfg, series.as_ref());
         let capacity = series.as_ref().map_or(1, BarSeries::len);
+        let mut corp_actions = CorpActionLedger::new();
+        corp_actions.schedule(cfg.corp_actions.iter().cloned());
+        if let Some(policy) = &cfg.roll_policy {
+            policy.validate()?;
+            for leg in &policy.legs {
+                if state.registry.index_of(&leg.instrument).is_none() {
+                    return Err(crate::Error::Invalid(format!(
+                        "dated futures roll '{}': leg {} is not registered; add it via --instrument / [[instruments]]",
+                        policy.root, leg.instrument
+                    )));
+                }
+            }
+        }
         Ok(Self {
             cfg,
             session: cfg
@@ -233,11 +253,7 @@ impl<'a> ReplayRun<'a> {
                 .unwrap_or_default(),
             state,
             risk,
-            execution: PaperExecution::new(PaperConfig {
-                fee_bps: cfg.fee_bps,
-                market_slippage_bps: cfg.slippage_bps,
-                ..PaperConfig::default()
-            }),
+            execution: PaperExecution::new(paper_config_from_backtest(cfg)?),
             exchange: ExchangeId::new(cfg.instrument.exchange.as_str()),
             symbol: Symbol::new(cfg.instrument.symbol.as_str()),
             format,
@@ -260,6 +276,10 @@ impl<'a> ReplayRun<'a> {
             first_fill_event: None,
             first_fill_ts: None,
             started: Instant::now(),
+            corp_actions,
+            roll_policy: cfg.roll_policy.clone(),
+            roll_ledger: RollLedger::default(),
+            rolls_applied_through: 0,
         })
     }
 
@@ -309,6 +329,8 @@ impl<'a> ReplayRun<'a> {
                 &mut self.intents,
                 &mut self.pending_bar_intents,
             )?;
+            self.corp_actions.apply_due(&mut self.state, ts);
+            self.apply_due_rolls(ts)?;
             apply_bar_lifecycle(&mut self.state, ts);
             self.record_equity(ts);
         }
@@ -355,6 +377,8 @@ impl<'a> ReplayRun<'a> {
                     &mut self.intents,
                     &mut self.pending_bar_intents,
                 )?;
+                self.corp_actions.apply_due(&mut self.state, ts);
+                self.apply_due_rolls(ts)?;
                 apply_bar_lifecycle(&mut self.state, ts);
                 self.record_equity(ts);
                 continue;
@@ -381,8 +405,34 @@ impl<'a> ReplayRun<'a> {
                 event,
                 &mut self.intents,
             )?;
+            self.apply_due_rolls(ts)?;
             self.record_equity(ts);
         }
+        Ok(())
+    }
+
+    fn apply_due_rolls(&mut self, ts: time::OffsetDateTime) -> crate::Result<()> {
+        let Some(policy) = self.roll_policy.clone() else {
+            return Ok(());
+        };
+        let marks: HashMap<_, _> = policy
+            .legs
+            .iter()
+            .map(|leg| {
+                (
+                    leg.instrument.clone(),
+                    self.state.mid_or_last(&leg.instrument),
+                )
+            })
+            .collect();
+        apply_due_rolls(
+            &mut self.state,
+            &mut self.roll_ledger,
+            &policy,
+            &mut self.rolls_applied_through,
+            ts,
+            |id| marks.get(id).copied().flatten(),
+        )?;
         Ok(())
     }
 
@@ -455,6 +505,8 @@ impl<'a> ReplayRun<'a> {
         strategy_diagnostics: serde_json::Map<String, serde_json::Value>,
     ) -> BacktestReport {
         let fills = self.state.take_fill_log();
+        let corp_settlements = self.corp_actions.settlements().to_vec();
+        let roll_ledger = self.roll_ledger.clone();
         let details = build_report_details(
             self.cfg,
             self.format,
@@ -467,6 +519,8 @@ impl<'a> ReplayRun<'a> {
             self.first_fill_event,
             self.first_fill_ts,
             strategy_diagnostics,
+            corp_settlements,
+            roll_ledger,
         );
         finalize_report(
             self.cfg,
@@ -477,6 +531,33 @@ impl<'a> ReplayRun<'a> {
             self.started,
         )
     }
+}
+
+fn paper_config_from_backtest(cfg: &BacktestConfig) -> crate::Result<PaperConfig> {
+    let fee_schedule = match cfg.fee_schedule.trim().to_ascii_lowercase().as_str() {
+        "" | "flat_bps" | "flat" => FeeSchedule::flat_bps(cfg.fee_bps),
+        "maker_taker_bps" | "maker_taker" => {
+            let maker = cfg.maker_fee_bps.unwrap_or(Decimal::ZERO);
+            let taker = cfg.taker_fee_bps.unwrap_or(cfg.fee_bps);
+            FeeSchedule::maker_taker_bps(maker, taker)
+        }
+        other => {
+            return Err(crate::Error::Invalid(format!(
+                "unsupported fee_schedule '{other}'; use flat_bps or maker_taker_bps"
+            )))
+        }
+    };
+    let participation = match cfg.max_bar_participation {
+        Some(fraction) => ParticipationModel::max_bar(fraction)?,
+        None => ParticipationModel::Unlimited,
+    };
+    Ok(PaperConfig {
+        fee_bps: cfg.fee_bps,
+        market_slippage_bps: cfg.slippage_bps,
+        fee_schedule: Some(fee_schedule),
+        participation,
+        ..PaperConfig::default()
+    })
 }
 
 fn configure_risk(
@@ -532,6 +613,7 @@ fn finalize_report(
     if report.max_drawdown == 0.0 {
         report.max_drawdown = metrics.max_drawdown();
     }
+    report.reproducibility = Some(ReproducibilityCapsule::from_run(cfg, &report));
     report
 }
 
@@ -548,6 +630,8 @@ fn build_report_details(
     first_fill_event: Option<u64>,
     first_fill_ts: Option<time::OffsetDateTime>,
     strategy_diagnostics: serde_json::Map<String, serde_json::Value>,
+    corp_action_settlements: Vec<CorpActionSettlement>,
+    roll_ledger: RollLedger,
 ) -> ReportDetails {
     let (total_fees, turnover) = report_costs(&fills, state);
     ReportDetails {
@@ -564,6 +648,8 @@ fn build_report_details(
         first_fill_event,
         first_fill_ts,
         strategy_diagnostics,
+        corp_action_settlements,
+        roll_ledger,
     }
 }
 
@@ -595,6 +681,10 @@ fn report_parameters(cfg: &BacktestConfig) -> BacktestParameters {
             .into_iter()
             .map(|(asset, amount)| (asset.to_string(), amount.to_string()))
             .collect(),
+        fee_schedule: cfg.fee_schedule.clone(),
+        maker_fee_bps: cfg.maker_fee_bps.map(|value| value.to_string()),
+        taker_fee_bps: cfg.taker_fee_bps.map(|value| value.to_string()),
+        max_bar_participation: cfg.max_bar_participation.map(|value| value.to_string()),
     }
 }
 

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::{apply_slippage, AccountEvents};
-use super::{FillModel, TouchCrossFillModel};
+use super::{FeeSchedule, FillModel, LiquidityRole, ParticipationModel, TouchCrossFillModel};
 use crate::error::{Error, Result};
 use crate::events::{AccountEvent, OrderIntent, RejectionKind, RejectionRecord};
 use crate::instrument::pricing::margin_required;
@@ -18,12 +18,16 @@ use smallvec::smallvec;
 /// Paper trading gateway configuration.
 #[derive(Clone)]
 pub struct PaperConfig {
-    /// Taker fee in basis points.
+    /// Fee in basis points when [`Self::fee_schedule`] is `None`.
     pub fee_bps: Decimal,
     /// Market order slippage in bps applied to mid/last.
     pub market_slippage_bps: Decimal,
     /// Limit crossing model.
     pub fill_model: Arc<dyn FillModel>,
+    /// Named deterministic fee schedule reported on every fill.
+    pub fee_schedule: Option<FeeSchedule>,
+    /// Named volume/participation cap reported on every fill.
+    pub participation: ParticipationModel,
 }
 
 impl std::fmt::Debug for PaperConfig {
@@ -32,16 +36,27 @@ impl std::fmt::Debug for PaperConfig {
             .field("fee_bps", &self.fee_bps)
             .field("market_slippage_bps", &self.market_slippage_bps)
             .field("fill_model", &self.fill_model.name())
+            .field(
+                "fee_schedule",
+                &self
+                    .fee_schedule
+                    .as_ref()
+                    .map_or("flat_bps", FeeSchedule::name),
+            )
+            .field("participation", &self.participation.name())
             .finish()
     }
 }
 
 impl Default for PaperConfig {
     fn default() -> Self {
+        let fee_bps = Decimal::from(10u64);
         Self {
-            fee_bps: Decimal::from(10u64),
+            fee_bps,
             market_slippage_bps: Decimal::from(5u64),
             fill_model: Arc::new(TouchCrossFillModel),
+            fee_schedule: None,
+            participation: ParticipationModel::Unlimited,
         }
     }
 }
@@ -50,12 +65,17 @@ impl Default for PaperConfig {
 #[derive(Clone)]
 pub struct FillEngine {
     cfg: PaperConfig,
+    fee_schedule: FeeSchedule,
 }
 
 impl FillEngine {
     /// New paper gateway.
     pub fn new(cfg: PaperConfig) -> Self {
-        Self { cfg }
+        let fee_schedule = cfg
+            .fee_schedule
+            .clone()
+            .unwrap_or_else(|| FeeSchedule::flat_bps(cfg.fee_bps));
+        Self { cfg, fee_schedule }
     }
 
     fn meta<'a>(
@@ -68,8 +88,34 @@ impl FillEngine {
             .ok_or_else(|| Error::Invalid("unknown instrument".into()))
     }
 
-    fn fee_notional(notional: Decimal, bps: Decimal) -> Decimal {
-        notional * bps / Decimal::from(10_000u64)
+    fn bar_volume(state: &GlobalState, inst: &crate::types::InstrumentId) -> Option<Decimal> {
+        state
+            .registry
+            .index_of(inst)
+            .and_then(|ix| state.bar_volume.get(ix.0).copied().flatten())
+    }
+
+    fn apply_participation(
+        &self,
+        state: &GlobalState,
+        inst: &crate::types::InstrumentId,
+        meta: &InstrumentMeta,
+        qty: Decimal,
+    ) -> Result<Decimal> {
+        let capped = self
+            .cfg
+            .participation
+            .capped_qty(qty, Self::bar_volume(state, inst))?;
+        let rounded = meta
+            .lot_size
+            .map(|lot| Self::round_qty_to_lot(capped, lot))
+            .unwrap_or(capped);
+        if rounded <= Decimal::ZERO {
+            return Err(Error::ExecutionRejected(
+                "participation cap reduced fill qty to zero".into(),
+            ));
+        }
+        Ok(rounded)
     }
 
     fn notional(meta: &InstrumentMeta, price: Decimal, qty: Decimal) -> Decimal {
@@ -343,8 +389,9 @@ impl FillEngine {
         meta: &InstrumentMeta,
         px: Decimal,
         qty: Decimal,
+        role: LiquidityRole,
     ) -> Result<AccountEvents> {
-        self.emit_fill_events_with_model(state, order, meta, px, qty, None)
+        self.emit_fill_events_with_model(state, order, meta, px, qty, (None, role))
     }
 
     fn emit_fill_events_with_model(
@@ -354,9 +401,11 @@ impl FillEngine {
         meta: &InstrumentMeta,
         px: Decimal,
         qty: Decimal,
-        simulation_model: Option<&str>,
+        execution: (Option<&str>, LiquidityRole),
     ) -> Result<AccountEvents> {
-        let fee = Self::fee_notional(Self::notional(meta, px, qty), self.cfg.fee_bps);
+        let (simulation_model, role) = execution;
+        let qty = self.apply_participation(state, &order.instrument, meta, qty)?;
+        let fee = self.fee_schedule.fee(Self::notional(meta, px, qty), role);
         Self::check_balance_for_fill(state, &order.instrument, meta, order.side, px, qty, fee)?;
         let mut filled = order.clone();
         filled.remaining_qty = Decimal::ZERO;
@@ -374,6 +423,8 @@ impl FillEngine {
             oco_group: filled.oco_group.clone(),
             strategy_id: filled.strategy_id.clone(),
             simulation_model: simulation_model.map(str::to_owned),
+            fee_schedule: Some(self.fee_schedule.name().to_owned()),
+            participation_model: Some(self.cfg.participation.name().to_owned()),
         });
         self.push_oco_cancellations(state, &filled, &mut evs);
         Self::push_balance_updates_after_fill(state, &filled, meta, px, qty, fee, &mut evs);
@@ -479,6 +530,29 @@ impl FillEngine {
         )))
     }
 
+    fn l3_market_reference(
+        state: &GlobalState,
+        inst: &crate::types::InstrumentId,
+        side: Side,
+        qty: Decimal,
+    ) -> Result<Option<(Decimal, &'static str)>> {
+        let Some(ix) = state.registry.index_of(inst).map(|index| index.0) else {
+            return Ok(None);
+        };
+        let Some(book) = state.l3.get(ix).and_then(Option::as_ref) else {
+            return Ok(None);
+        };
+        if !book.is_valid() {
+            return Ok(None);
+        }
+        let book_side = match side {
+            Side::Buy => crate::book::BookSide::Ask,
+            Side::Sell => crate::book::BookSide::Bid,
+        };
+        let (vwap, model) = book.aggressive_vwap(book_side, qty)?;
+        Ok(Some((vwap, model)))
+    }
+
     /// Sync limit placement (backtest hot path).
     pub(crate) fn place_limit_sync(
         &self,
@@ -499,7 +573,7 @@ impl FillEngine {
             if let Some(px) =
                 Self::crossing_limit(self.cfg.fill_model.as_ref(), intent.side, price, bid, ask)
             {
-                return self.emit_fill_events(state, &o, meta, px, qty);
+                return self.emit_fill_events(state, &o, meta, px, qty, LiquidityRole::Taker);
             }
         }
 
@@ -514,7 +588,11 @@ impl FillEngine {
     ) -> Result<AccountEvents> {
         let meta = Self::meta(state, &intent.instrument)?;
         let (qty, _, _) = Self::normalize_order(meta, intent.qty, intent.price, intent.stop_price)?;
-        let (reference, simulation_model) = if let Some(reference) =
+        let (reference, simulation_model) = if let Some((reference, model)) =
+            Self::l3_market_reference(state, &intent.instrument, intent.side, qty)?
+        {
+            (reference, model)
+        } else if let Some(reference) =
             Self::l2_market_reference(state, &intent.instrument, intent.side, qty)?
         {
             (reference, "l2")
@@ -532,7 +610,14 @@ impl FillEngine {
         let px = apply_slippage(intent.side, reference, self.cfg.market_slippage_bps);
         let id = OrderId::new_v4();
         let o = Self::build_open(id, intent, qty, None, None, OrderType::Market);
-        self.emit_fill_events_with_model(state, &o, meta, px, qty, Some(simulation_model))
+        self.emit_fill_events_with_model(
+            state,
+            &o,
+            meta,
+            px,
+            qty,
+            (Some(simulation_model), LiquidityRole::Taker),
+        )
     }
 
     /// Sync cancel.
@@ -598,7 +683,7 @@ impl FillEngine {
                 let reference = Self::market_reference(state, &intent.instrument, intent.side)
                     .ok_or_else(|| Error::Invalid("no mid for stop market fill".into()))?;
                 let px = apply_slippage(intent.side, reference, self.cfg.market_slippage_bps);
-                return self.emit_fill_events(state, &o, meta, px, qty);
+                return self.emit_fill_events(state, &o, meta, px, qty, LiquidityRole::Taker);
             }
         }
 
@@ -645,7 +730,14 @@ impl FillEngine {
                         bid,
                         ask,
                     ) {
-                        return self.emit_fill_events(state, &o, meta, px, qty);
+                        return self.emit_fill_events(
+                            state,
+                            &o,
+                            meta,
+                            px,
+                            qty,
+                            LiquidityRole::Taker,
+                        );
                     }
                 }
             }
@@ -669,7 +761,13 @@ impl FillEngine {
         let (Ok(meta), Some(price)) = (Self::meta(state, &o.instrument), price) else {
             return;
         };
-        match self.emit_fill_events(state, o, meta, price, o.remaining_qty) {
+        let role = match o.order_type {
+            OrderType::Limit => LiquidityRole::Maker,
+            OrderType::Market | OrderType::StopMarket | OrderType::StopLimit => {
+                LiquidityRole::Taker
+            }
+        };
+        match self.emit_fill_events(state, o, meta, price, o.remaining_qty, role) {
             Ok(events) => out.extend(events),
             Err(error) => Self::reject_resting_order(state, o, &error, out),
         }
@@ -787,6 +885,7 @@ mod tests {
     use super::*;
     use crate::events::AccountEvent;
     use crate::events::MarketEvent;
+    use crate::execution::{FeeSchedule, ParticipationModel};
     use crate::instrument::InstrumentRegistry;
     use crate::state::GlobalState;
     use crate::types::{Asset, InstrumentId};
@@ -982,6 +1081,67 @@ mod tests {
     }
 
     #[test]
+    fn l2_liquidity_persists_across_market_orders() {
+        let (mut state, inst) = setup_l1(Decimal::from(100), Decimal::from(101));
+        state.apply_market(&MarketEvent::BookL2Snapshot(
+            crate::events::BookL2Snapshot {
+                instrument: inst.clone(),
+                ts: OffsetDateTime::now_utc(),
+                bids: vec![(Decimal::from(100), Decimal::from(3))],
+                asks: vec![
+                    (Decimal::from(101), Decimal::ONE),
+                    (Decimal::from(102), Decimal::from(2)),
+                ],
+                provenance: None,
+            },
+        ));
+        let gateway = FillEngine::new(PaperConfig {
+            fee_bps: Decimal::ZERO,
+            market_slippage_bps: Decimal::ZERO,
+            ..PaperConfig::default()
+        });
+        let intent = |qty| OrderIntent {
+            instrument: inst.clone(),
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            price: None,
+            stop_price: None,
+            qty,
+            client_order_id: None,
+            oco_group: None,
+            source: crate::events::OrderIntentSource::User,
+            strategy_id: None,
+        };
+
+        for event in gateway
+            .place_market_sync(&state, &intent(Decimal::from(2)))
+            .unwrap()
+        {
+            state.apply_account(&event);
+        }
+        let residual_asks = state.l2[0].as_ref().unwrap().asks.clone();
+        assert_eq!(residual_asks, vec![(Decimal::from(102), Decimal::ONE)]);
+
+        let oversize = gateway
+            .place_market_sync(&state, &intent(Decimal::from(2)))
+            .unwrap_err();
+        assert!(oversize.to_string().contains("displayed L2 liquidity"));
+
+        for event in gateway
+            .place_market_sync(&state, &intent(Decimal::ONE))
+            .unwrap()
+        {
+            state.apply_account(&event);
+        }
+        assert!(state.l2[0].as_ref().unwrap().asks.is_empty());
+
+        let rejected = gateway
+            .place_market_sync(&state, &intent(Decimal::ONE))
+            .unwrap_err();
+        assert!(rejected.to_string().contains("displayed L2 liquidity"));
+    }
+
+    #[test]
     fn buy_limit_below_bid_does_not_fill() {
         let (state, inst) = setup_l1(Decimal::new(100, 0), Decimal::new(101, 0));
         let gw = FillEngine::new(PaperConfig::default());
@@ -1088,5 +1248,161 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn maker_taker_fee_schedule_reported_on_fill() {
+        let (state, inst) = setup_l1(Decimal::new(100, 0), Decimal::new(101, 0));
+        let gw = FillEngine::new(PaperConfig {
+            fee_bps: Decimal::ZERO,
+            market_slippage_bps: Decimal::ZERO,
+            fee_schedule: Some(FeeSchedule::maker_taker_bps(
+                Decimal::from(5u64),
+                Decimal::from(25u64),
+            )),
+            ..PaperConfig::default()
+        });
+        let intent = OrderIntent {
+            instrument: inst,
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            price: None,
+            stop_price: None,
+            qty: Decimal::ONE,
+            client_order_id: None,
+            oco_group: None,
+            source: crate::events::OrderIntentSource::User,
+            strategy_id: None,
+        };
+        let fill = gw
+            .place_market_sync(&state, &intent)
+            .unwrap()
+            .into_iter()
+            .find_map(|event| match event {
+                AccountEvent::Fill {
+                    fee,
+                    fee_schedule,
+                    participation_model,
+                    ..
+                } => Some((fee, fee_schedule, participation_model)),
+                _ => None,
+            })
+            .unwrap();
+        // taker 25 bps on ~101 notional
+        assert_eq!(fill.0, Decimal::new(2525, 4));
+        assert_eq!(fill.1.as_deref(), Some("maker_taker_bps"));
+        assert_eq!(fill.2.as_deref(), Some("unlimited"));
+    }
+
+    #[test]
+    fn participation_cap_reduces_qty_and_is_reported() {
+        let (mut state, inst) = setup_l1(Decimal::new(100, 0), Decimal::new(100, 0));
+        state.apply_market(&MarketEvent::Bar {
+            instrument: inst.clone(),
+            ts: OffsetDateTime::now_utc(),
+            open: Decimal::from(100),
+            high: Decimal::from(101),
+            low: Decimal::from(99),
+            close: Decimal::from(100),
+            volume: Decimal::from(100u64),
+        });
+        let gw = FillEngine::new(PaperConfig {
+            fee_bps: Decimal::ZERO,
+            market_slippage_bps: Decimal::ZERO,
+            participation: ParticipationModel::max_bar(Decimal::new(1, 1)).unwrap(),
+            ..PaperConfig::default()
+        });
+        let intent = OrderIntent {
+            instrument: inst,
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            price: None,
+            stop_price: None,
+            qty: Decimal::from(50u64),
+            client_order_id: None,
+            oco_group: None,
+            source: crate::events::OrderIntentSource::User,
+            strategy_id: None,
+        };
+        let fill = gw
+            .place_market_sync(&state, &intent)
+            .unwrap()
+            .into_iter()
+            .find_map(|event| match event {
+                AccountEvent::Fill {
+                    qty,
+                    fee_schedule,
+                    participation_model,
+                    ..
+                } => Some((qty, fee_schedule, participation_model)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(fill.0, Decimal::from(10u64));
+        assert_eq!(fill.1.as_deref(), Some("flat_bps"));
+        assert_eq!(fill.2.as_deref(), Some("max_bar_participation"));
+    }
+
+    #[test]
+    fn l3_market_order_stamps_void_position() {
+        let (mut state, inst) = setup_l1(Decimal::from(100), Decimal::from(101));
+        let ts = OffsetDateTime::UNIX_EPOCH;
+        state.apply_market(&MarketEvent::BookMbo(crate::book::MboEvent {
+            instrument: inst.clone(),
+            ts,
+            order_id: 0,
+            price: Decimal::ZERO,
+            size: Decimal::ZERO,
+            action: crate::book::MboAction::Clear,
+            side: None,
+            sequence: Some(1),
+            flags: crate::book::MboFlags::default(),
+        }));
+        state.apply_market(&MarketEvent::BookMbo(crate::book::MboEvent {
+            instrument: inst.clone(),
+            ts: ts + time::Duration::seconds(1),
+            order_id: 10,
+            price: Decimal::from(101),
+            size: Decimal::from(3),
+            action: crate::book::MboAction::Add,
+            side: Some(crate::book::BookSide::Ask),
+            sequence: Some(2),
+            flags: crate::book::MboFlags::default(),
+        }));
+        let gateway = FillEngine::new(PaperConfig {
+            fee_bps: Decimal::ZERO,
+            market_slippage_bps: Decimal::ZERO,
+            ..PaperConfig::default()
+        });
+        let intent = OrderIntent {
+            instrument: inst,
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            price: None,
+            stop_price: None,
+            qty: Decimal::from(2),
+            client_order_id: None,
+            oco_group: None,
+            source: crate::events::OrderIntentSource::User,
+            strategy_id: None,
+        };
+        let fill = gateway
+            .place_market_sync(&state, &intent)
+            .unwrap()
+            .into_iter()
+            .find_map(|event| match event {
+                AccountEvent::Fill {
+                    price,
+                    simulation_model,
+                    ..
+                } => Some((price, simulation_model)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(fill.0, Decimal::from(101));
+        assert_eq!(
+            fill.1.as_deref(),
+            Some(crate::book::VOID_POSITION_SIMULATION_MODEL)
+        );
     }
 }

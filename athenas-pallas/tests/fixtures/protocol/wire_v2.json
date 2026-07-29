@@ -1,0 +1,103 @@
+{
+  "protocol_version": 2,
+  "init": {
+    "msg": "init",
+    "protocol_version": 2,
+    "instruments": [
+      {
+        "exchange": "binance",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "asset_class": "crypto",
+        "lot_size": "0.001",
+        "tick_size": "0.01",
+        "contract_multiplier": null,
+        "expiry": null,
+        "margin_initial_rate": null,
+        "option_kind": null,
+        "option_exercise_style": null,
+        "option_strike": null,
+        "option_underlying": null
+      }
+    ],
+    "balances": {
+      "USDT": "10000"
+    },
+    "config": {
+      "fee_bps": "10"
+    },
+    "parameters": {
+      "window": 20
+    }
+  },
+  "event": {
+    "msg": "event",
+    "seq": 1,
+    "event": {
+      "Market": {
+        "Bar": {
+          "instrument": {
+            "exchange": "binance",
+            "symbol": "BTCUSDT"
+          },
+          "ts": "2025-01-02T14:30:00Z",
+          "open": "40000",
+          "high": "40100",
+          "low": "39900",
+          "close": "40050",
+          "volume": "125"
+        }
+      }
+    },
+    "ctx": {
+      "position_qty": "0",
+      "mid": "40000",
+      "equity": "10000",
+      "balances": {
+        "USDT": "10000"
+      },
+      "instruments": [
+        {
+          "instrument": {
+            "exchange": "binance",
+            "symbol": "BTCUSDT"
+          },
+          "position_qty": "0",
+          "mid": "40000"
+        }
+      ],
+      "pending_orders": [],
+      "fills": [],
+      "rejections": []
+    }
+  },
+  "finish": {
+    "msg": "finish",
+    "seq": 2,
+    "ctx": {
+      "position_qty": "0",
+      "mid": "40000",
+      "equity": "10000",
+      "balances": {
+        "USDT": "10000"
+      },
+      "instruments": [
+        {
+          "instrument": {
+            "exchange": "binance",
+            "symbol": "BTCUSDT"
+          },
+          "position_qty": "0",
+          "mid": "40000"
+        }
+      ],
+      "pending_orders": [],
+      "fills": [],
+      "rejections": []
+    }
+  },
+  "shutdown": {
+    "msg": "shutdown"
+  }
+}

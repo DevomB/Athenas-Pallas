@@ -208,6 +208,8 @@ mod tests {
             fee: fee.into(),
             contract_multiplier: None,
             simulation_model: None,
+            fee_schedule: None,
+            participation_model: None,
             client_order_id: None,
             oco_group: None,
             strategy_id: None,

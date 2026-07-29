@@ -1,0 +1,24 @@
+# Walk-forward schedule for pallas-walkforward.
+# Windows are half-open [start, end). Training never overlaps test.
+# Usage:
+#   cargo run -p athenas-pallas-tools --bin pallas-walkforward -- \
+#     --config backtest.toml --sweep examples/sweep.toml \
+#     --schedule examples/walkforward.toml -o target/walkforward.csv
+
+metric = "sharpe"
+
+[[fold]]
+name = "fold_2020"
+train_start = "2020-01-01"
+train_end = "2020-10-01"
+test_start = "2020-10-01"
+test_end = "2021-01-01"
+embargo_days = 0
+
+[[fold]]
+name = "fold_2021"
+train_start = "2020-04-01"
+train_end = "2021-01-01"
+test_start = "2021-01-06"
+test_end = "2021-04-01"
+embargo_days = 5

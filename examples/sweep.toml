@@ -1,7 +1,7 @@
 # Example sweep grid for pallas-sweep.
 # Usage:
 #   cargo run -p athenas-pallas-tools --bin pallas-sweep -- \
-#     --config backtest.toml --sweep sweep.toml.example -o target/sweep.csv
+#     --config backtest.toml --sweep examples/sweep.toml -o target/sweep.csv
 
 [[sweep]]
 name = "fee_5"

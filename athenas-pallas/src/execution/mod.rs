@@ -1,9 +1,11 @@
 //! Sync execution backends for backtest replay.
 
 mod fills;
+mod models;
 mod sync_paper;
 
 pub use fills::{FillEngine, PaperConfig};
+pub use models::{FeeSchedule, LiquidityRole, ParticipationModel};
 pub use sync_paper::{PaperExecution, SyncExecutionGateway};
 
 use crate::types::Side;

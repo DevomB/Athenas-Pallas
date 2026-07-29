@@ -46,16 +46,16 @@ impl GlobalState {
         &mut self,
         ix: usize,
         ts: OffsetDateTime,
-        high: Decimal,
-        low: Decimal,
-        close: Decimal,
+        hlcv: (Decimal, Decimal, Decimal, Decimal),
         half_spread_bps: Decimal,
     ) {
+        let (high, low, close, volume) = hlcv;
         let (bid, ask) = Self::synthetic_bid_ask(close, half_spread_bps);
         self.last_trade[ix] = Some((ts, close));
         self.bar_close[ix] = Some(close);
         self.bar_high[ix] = Some(high);
         self.bar_low[ix] = Some(low);
+        self.bar_volume[ix] = Some(volume);
         self.l1[ix] = Some((ts, bid, ask));
         self.last_event_ts = Some(ts);
     }
@@ -106,9 +106,12 @@ impl GlobalState {
         self.apply_completed_bar(
             ix,
             ts,
-            ticks_to_decimal(bar.high_ticks, tick_size),
-            ticks_to_decimal(bar.low_ticks, tick_size),
-            ticks_to_decimal(bar.close_ticks, tick_size),
+            (
+                ticks_to_decimal(bar.high_ticks, tick_size),
+                ticks_to_decimal(bar.low_ticks, tick_size),
+                ticks_to_decimal(bar.close_ticks, tick_size),
+                bar.volume_decimal(tick_size),
+            ),
             half_spread_bps,
         );
     }
@@ -151,6 +154,25 @@ impl GlobalState {
                     self.l2[ix] = Some(snapshot.clone());
                 }
             }
+            MarketEvent::BookMbo(event) => {
+                if let Some(ix) = self
+                    .registry
+                    .index_of(&event.instrument)
+                    .map(|index| index.0)
+                {
+                    if let Some(slot) = self.l3.get_mut(ix) {
+                        let _ = crate::book::apply_mbo_event(slot, event);
+                        if let Some(book) = slot.as_ref() {
+                            if let Some((bid, ask)) = book.best_bid_ask() {
+                                self.apply_quote(ix, event.ts, bid, ask);
+                            } else {
+                                self.clear_completed_bar_range(ix);
+                                self.last_event_ts = Some(event.ts);
+                            }
+                        }
+                    }
+                }
+            }
             MarketEvent::Status(_)
             | MarketEvent::AuctionImbalance(_)
             | MarketEvent::Statistic(_) => {}
@@ -160,15 +182,14 @@ impl GlobalState {
                 high,
                 low,
                 close,
+                volume,
                 ..
             } => {
                 if let Some(ix) = self.registry.index_of(instrument).map(|index| index.0) {
                     self.apply_completed_bar(
                         ix,
                         *ts,
-                        *high,
-                        *low,
-                        *close,
+                        (*high, *low, *close, *volume),
                         self.synthetic_half_spread_bps,
                     );
                 }

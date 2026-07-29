@@ -97,7 +97,8 @@ mod tests {
     fn load_toml_example_fields() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
-            .join("backtest.toml.example");
+            .join("examples")
+            .join("backtest.toml");
         let cfg = BacktestConfig::load_toml(&path).unwrap();
         assert_eq!(cfg.instrument.symbol, "EXAMPLE");
         assert_eq!(cfg.data_format, DataFormat::Ohlcv);
