@@ -5,7 +5,7 @@ use std::collections::BinaryHeap;
 
 use crate::events::Event;
 
-use crate::source::HistoricalSource;
+use crate::series::source::HistoricalSource;
 
 fn event_ts(ev: &Event) -> time::OffsetDateTime {
     // Non-timestamped events sort to the front of the merge rather than reading wall-clock time.
@@ -90,8 +90,8 @@ pub fn merge_sources_iter(sources: &mut [Box<dyn HistoricalSource>]) -> MergedSo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bar::{default_tick_size, BarSeries, BarSeriesSource};
     use crate::events::MarketEvent;
+    use crate::series::bar::{default_tick_size, BarSeries, BarSeriesSource};
     use crate::types::{ExchangeId, Symbol};
     use std::path::{Path, PathBuf};
 

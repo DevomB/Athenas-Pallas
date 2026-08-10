@@ -5,9 +5,9 @@ use std::path::Path;
 use super::config::{BacktestConfig, DataFormat};
 use super::pbar::is_pbar_path;
 use super::sources::FxCsvSource;
-use crate::bar::{default_tick_size, BarSeries, BarSeriesSource};
 use crate::events::Event;
-use crate::source::HistoricalSource;
+use crate::series::bar::{default_tick_size, BarSeries, BarSeriesSource};
+use crate::series::source::HistoricalSource;
 use crate::types::{ExchangeId, Symbol};
 
 pub(crate) fn load_all_sources(

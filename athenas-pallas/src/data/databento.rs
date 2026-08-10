@@ -25,8 +25,8 @@ use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 use time::{Date, OffsetDateTime, PrimitiveDateTime};
 
+use crate::data::hash::{sha256_bytes, sha256_file};
 use crate::error::{Error, Result};
-use crate::hash::{sha256_bytes, sha256_file};
 
 const PRICE_SCALE: i128 = 1_000_000_000;
 

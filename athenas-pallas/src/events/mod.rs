@@ -473,7 +473,7 @@ pub struct OrderIntent {
     /// One-cancels-other group shared by sibling orders.
     #[serde(default)]
     pub oco_group: Option<String>,
-    /// Source for risk rules (e.g. flatten bypasses [`crate::risk::PauseCheck`]).
+    /// Source for risk rules (e.g. flatten bypasses [`crate::engine::risk::PauseCheck`]).
     #[serde(default)]
     pub source: OrderIntentSource,
     /// Optional sub-strategy label for attributed position tracking (see [`crate::state::GlobalState::strategy_position_qty`] and [`crate::metrics::strategy_position_report`]).

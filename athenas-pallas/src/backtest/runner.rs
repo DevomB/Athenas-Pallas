@@ -19,8 +19,7 @@ use super::report::{
     FinalPosition, PendingOrder, ReportDetails,
 };
 use super::source_loader::{data_format_name, load_all_sources, load_source, resolve_format};
-use crate::bar::{default_tick_size, BarSeries, BarSeriesSource};
-use crate::calendar::{is_session_open, SessionFilter};
+use crate::engine::risk::{MaxDailyLossQuote, MaxPositionSize, RiskEngine};
 use crate::engine::{
     collect_replay_bar_intents_sync, collect_replay_event_intents_sync, dispatch_replay_sync,
     finalize_strategy_sync, poll_replay_market_instrument_sync,
@@ -28,10 +27,11 @@ use crate::engine::{
 };
 use crate::events::{Event, FillRecord, MarketEvent, OrderIntent};
 use crate::execution::{FeeSchedule, PaperConfig, PaperExecution, ParticipationModel};
+use crate::instrument::calendar::{is_session_open, SessionFilter};
 use crate::instrument::{apply_due_rolls, DatedFuturesRollPolicy, RollLedger};
-use crate::interval::periods_per_year_from_interval_for_class;
 use crate::metrics::{summarize_with_fills_and_rf, RollingMetrics};
-use crate::risk::{MaxDailyLossQuote, MaxPositionSize, RiskEngine};
+use crate::series::bar::{default_tick_size, BarSeries, BarSeriesSource};
+use crate::series::interval::periods_per_year_from_interval_for_class;
 use crate::state::{GlobalState, InstrumentRegistry};
 use crate::strategy::{Strategy, StrategyContext};
 use crate::types::{EquityPoint, ExchangeId, InstrumentId, OrderType, Side, Symbol};

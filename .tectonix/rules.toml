@@ -11,15 +11,15 @@ max_upward_violations = 0
 
 [[layers]]
 name = "application"
-paths = ["athenas-pallas/src/backtest/**", "athenas-pallas/src/bin/**", "tools/**"]
+paths = ["athenas-pallas/src/backtest/**", "athenas-pallas/src/bin/**", "athenas-pallas/src/data/**", "tools/**"]
 order = 0
 
 [[layers]]
 name = "engine"
-paths = ["athenas-pallas/src/engine/**", "athenas-pallas/src/execution/**", "athenas-pallas/src/risk.rs", "athenas-pallas/src/state/**"]
+paths = ["athenas-pallas/src/engine/**", "athenas-pallas/src/execution/**", "athenas-pallas/src/state/**", "athenas-pallas/src/strategy/**", "athenas-pallas/src/metrics/**"]
 order = 1
 
 [[layers]]
 name = "domain"
-paths = ["athenas-pallas/src/events/**", "athenas-pallas/src/types.rs", "athenas-pallas/src/instrument/**"]
+paths = ["athenas-pallas/src/events/**", "athenas-pallas/src/types.rs", "athenas-pallas/src/error.rs", "athenas-pallas/src/instrument/**", "athenas-pallas/src/series/**", "athenas-pallas/src/book/**"]
 order = 2

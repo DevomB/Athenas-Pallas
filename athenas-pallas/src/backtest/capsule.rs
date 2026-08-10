@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use super::config::BacktestConfig;
 use super::report::{BacktestParameters, BacktestReport, DataSourceMetadata};
 use super::source_loader::data_format_name;
-use crate::hash::{sha256_bytes, sha256_file};
+use crate::data::hash::{sha256_bytes, sha256_file};
 use crate::instrument::AssetClass;
 use crate::types::InstrumentId;
 

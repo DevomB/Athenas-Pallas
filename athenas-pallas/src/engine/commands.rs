@@ -1,11 +1,11 @@
 //! Order intents and strategy controls applied by synchronous dispatch.
 
+use crate::engine::risk::RiskEngine;
 use crate::error::Result;
 use crate::events::{
     AccountEvent, ControlEvent, OrderIntent, OrderIntentSource, RejectionKind, RejectionRecord,
 };
 use crate::execution::{AccountEvents, SyncExecutionGateway};
-use crate::risk::RiskEngine;
 use crate::state::{GlobalState, InstrumentIndex};
 use crate::strategy::StrategyControl;
 use crate::types::{ClientOrderId, InstrumentId, OrderId, OrderType, Side, TradingState};

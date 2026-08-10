@@ -4,10 +4,10 @@ use super::commands::{
     apply_account_events, apply_control_sync, process_controls_sync, process_intents_sync,
     record_rejection,
 };
+use crate::engine::risk::RiskEngine;
 use crate::error::Result;
 use crate::events::{Event, MarketEvent, OrderIntent, RejectionKind};
 use crate::execution::SyncExecutionGateway;
-use crate::risk::RiskEngine;
 use crate::state::GlobalState;
 use crate::strategy::{Strategy, StrategyContext, StrategyControl};
 use crate::types::{InstrumentId, TradingState};

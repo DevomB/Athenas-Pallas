@@ -9,7 +9,7 @@ use std::path::Path;
 
 use crate::backtest::{parse_ts, parse_ts_required_err};
 use crate::events::{Event, MarketEvent};
-use crate::source::HistoricalSource;
+use crate::series::source::HistoricalSource;
 use crate::types::{ExchangeId, InstrumentId, Symbol};
 
 #[derive(Clone, Debug, Deserialize)]

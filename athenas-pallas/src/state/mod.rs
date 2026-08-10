@@ -2,12 +2,13 @@
 
 mod account;
 mod market;
+pub mod oms;
 
 pub use crate::instrument::{InstrumentIndex, InstrumentMeta, InstrumentRegistry};
 
+use self::oms::OrderStore;
 use crate::book::MboBook;
 use crate::events::{BookL2Snapshot, FillRecord, RejectionRecord};
-use crate::oms::OrderStore;
 use crate::types::{Asset, InstrumentId, StrategyId};
 use rust_decimal::Decimal;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -23,7 +24,7 @@ pub struct GlobalState {
     pub last_trade: Vec<Option<(OffsetDateTime, Decimal)>>,
     /// Best bid/ask per row.
     pub l1: Vec<Option<(OffsetDateTime, Decimal, Decimal)>>,
-    /// Open orders by id (OMS surface, see [`crate::oms::OrderStore`]).
+    /// Open orders by id (OMS surface, see [`OrderStore`]).
     pub open_orders: OrderStore,
     /// Free balances.
     pub balances: HashMap<Asset, Decimal>,
@@ -109,7 +110,7 @@ impl GlobalState {
         std::mem::take(&mut self.fill_log)
     }
 
-    /// Refresh UTC-day equity anchor for [`crate::risk::MaxDailyLossQuote`] after rollover or first tick.
+    /// Refresh UTC-day equity anchor for [`crate::engine::risk::MaxDailyLossQuote`] after rollover or first tick.
     pub fn refresh_daily_risk_anchor(&mut self, now: OffsetDateTime) {
         let Some(ref quote) = self.daily_risk_quote else {
             return;
@@ -283,8 +284,8 @@ mod tests {
         );
         let reg = InstrumentRegistry::from_instruments(inst);
         let mut state = GlobalState::new(reg, HashMap::new());
-        let tick = crate::bar::default_tick_size();
-        let bar = crate::bar::Bar {
+        let tick = crate::series::bar::default_tick_size();
+        let bar = crate::series::bar::Bar {
             ts_unix_nanos: time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
             open_ticks: 9_900_000_000,
             high_ticks: 10_200_000_000,

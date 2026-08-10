@@ -1,6 +1,7 @@
 //! Instrument identifiers, metadata, and dense indexing.
 
 mod asset;
+pub mod calendar;
 mod index;
 pub mod pricing;
 mod registry;

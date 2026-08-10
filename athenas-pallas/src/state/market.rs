@@ -1,6 +1,6 @@
 use super::GlobalState;
-use crate::bar::{ticks_to_decimal, Bar};
 use crate::events::MarketEvent;
+use crate::series::bar::{ticks_to_decimal, Bar};
 use crate::types::InstrumentId;
 use rust_decimal::Decimal;
 use time::OffsetDateTime;
@@ -220,7 +220,7 @@ mod tests {
     fn apply_bar_uses_configured_synthetic_spread() {
         let instrument = InstrumentId::new("test", "BTCUSDT");
         let mut state = state(&instrument);
-        let tick = crate::bar::default_tick_size();
+        let tick = crate::series::bar::default_tick_size();
         let bar = Bar {
             ts_unix_nanos: OffsetDateTime::UNIX_EPOCH.unix_timestamp_nanos() as i64,
             open_ticks: 9_900_000_000,

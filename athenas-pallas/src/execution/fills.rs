@@ -847,7 +847,7 @@ impl FillEngine {
         // Bar limits are eligible on an intrabar touch even when the completed close is elsewhere.
         bid = high.or(bid);
         ask = low.or(ask);
-        let mut candidate_ids = crate::oms::OrderIdBuffer::new();
+        let mut candidate_ids = crate::state::oms::OrderIdBuffer::new();
         state
             .open_orders
             .pollable_ids_into(instrument, bid, ask, high, low, &mut candidate_ids);
