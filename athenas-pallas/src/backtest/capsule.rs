@@ -106,11 +106,6 @@ impl ReproducibilityCapsule {
 
 impl ResolvedRunConfig {
     fn from_run(cfg: &BacktestConfig, parameters: &BacktestParameters) -> Self {
-        let balances = if cfg.balances.is_empty() {
-            cfg.default_balances()
-        } else {
-            cfg.balances.clone()
-        };
         Self {
             instrument: cfg.instrument.clone(),
             asset_class: asset_class_name(cfg.asset_class).into(),
@@ -131,10 +126,7 @@ impl ResolvedRunConfig {
             record_equity_curve: parameters.record_equity_curve,
             strategy_path: parameters.strategy_path.clone(),
             strategy_parameters: parameters.strategy_parameters.clone(),
-            initial_balances: balances
-                .into_iter()
-                .map(|(asset, amount)| (asset.to_string(), amount.to_string()))
-                .collect(),
+            initial_balances: parameters.initial_balances.clone(),
             extra_instruments: cfg
                 .extra_instruments
                 .iter()
@@ -148,10 +140,10 @@ impl ResolvedRunConfig {
                     data_format: extra.data_format.map(data_format_name).map(str::to_owned),
                 })
                 .collect(),
-            fee_schedule: cfg.fee_schedule.clone(),
-            maker_fee_bps: cfg.maker_fee_bps.map(|value| value.to_string()),
-            taker_fee_bps: cfg.taker_fee_bps.map(|value| value.to_string()),
-            max_bar_participation: cfg.max_bar_participation.map(|value| value.to_string()),
+            fee_schedule: parameters.fee_schedule.clone(),
+            maker_fee_bps: parameters.maker_fee_bps.clone(),
+            taker_fee_bps: parameters.taker_fee_bps.clone(),
+            max_bar_participation: parameters.max_bar_participation.clone(),
         }
     }
 }
@@ -452,7 +444,7 @@ mod tests {
         let parameters = BacktestParameters {
             fee_bps: "10".into(),
             periods_per_year: 252.0,
-            ..BacktestParameters::default()
+            ..BacktestParameters::from_config(&cfg)
         };
         let resolved = ResolvedRunConfig::from_run(&cfg, &parameters);
         assert_eq!(resolved.periods_per_year, 252.0);

@@ -1,6 +1,7 @@
 //! Pluggable strategy interface.
 #![allow(missing_docs)]
 
+mod buy_and_hold;
 pub mod external;
 pub mod protocol;
 pub mod sizing;
@@ -11,6 +12,7 @@ use crate::types::{ClientOrderId, InstrumentId, OrderId};
 use rust_decimal::Decimal;
 use time::OffsetDateTime;
 
+pub use buy_and_hold::BuyAndHold;
 pub use external::ExternalStrategy;
 pub use protocol::PROTOCOL_VERSION;
 pub use sizing::position_size_pct_equity;

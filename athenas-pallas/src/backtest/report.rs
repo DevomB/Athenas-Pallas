@@ -4,14 +4,22 @@
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
+use std::time::Instant;
 
+use rust_decimal::Decimal;
 use serde::Serialize;
 
 use super::capsule::ReproducibilityCapsule;
+use super::config::{BacktestConfig, DataFormat};
 use super::corp_actions::CorpActionSettlement;
-use crate::events::{FillRecord, RejectionRecord};
+use super::source_loader::{data_format_name, resolve_format};
+use crate::events::{FillRecord, OrderIntent, RejectionRecord};
 use crate::instrument::RollLedger;
-use crate::metrics::{per_strategy_pnl, PerformanceSummary, StrategyPnlRow};
+use crate::metrics::{
+    per_strategy_pnl, summarize_with_fills_and_rf, PerformanceSummary, RollingMetrics,
+    StrategyPnlRow,
+};
+use crate::state::GlobalState;
 use crate::types::{
     ClientOrderId, EquityPoint, InstrumentId, OrderId, OrderType, Side, StrategyId,
 };
@@ -45,6 +53,40 @@ pub struct BacktestParameters {
     /// Max bar participation fraction when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_bar_participation: Option<String>,
+}
+
+impl BacktestParameters {
+    /// Effective run settings serialized with every report, resolved from `cfg`.
+    pub(crate) fn from_config(cfg: &BacktestConfig) -> Self {
+        Self {
+            fee_bps: cfg.fee_bps.to_string(),
+            slippage_bps: cfg.slippage_bps.to_string(),
+            half_spread_bps: cfg.half_spread_bps.to_string(),
+            buy_and_hold_qty: cfg.buy_and_hold_qty.map(|value| value.to_string()),
+            periods_per_year: cfg.periods_per_year,
+            bar_interval: cfg.bar_interval.clone(),
+            session_filter: cfg.session_filter.clone(),
+            risk_free_annual: cfg.risk_free_annual,
+            max_position_abs: cfg.max_position_abs.map(|value| value.to_string()),
+            max_daily_loss_quote: cfg.max_daily_loss_quote.map(|value| value.to_string()),
+            margin_initial_rate: cfg.margin_initial_rate.map(|value| value.to_string()),
+            record_equity_curve: cfg.record_equity_curve,
+            strategy_path: cfg
+                .strategy_path
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            strategy_parameters: cfg.strategy_parameters.clone(),
+            initial_balances: cfg
+                .opening_balances()
+                .into_iter()
+                .map(|(asset, amount)| (asset.to_string(), amount.to_string()))
+                .collect(),
+            fee_schedule: cfg.fee_schedule.clone(),
+            maker_fee_bps: cfg.maker_fee_bps.map(|value| value.to_string()),
+            taker_fee_bps: cfg.taker_fee_bps.map(|value| value.to_string()),
+            max_bar_participation: cfg.max_bar_participation.map(|value| value.to_string()),
+        }
+    }
 }
 
 /// One configured historical source.
@@ -227,4 +269,162 @@ impl BacktestReport {
         f.write_all(json.as_bytes())?;
         Ok(())
     }
+}
+
+/// Build the report from either the recorded equity curve or streamed [`RollingMetrics`].
+///
+/// When `record_equity_curve` is false, `equity` is empty and metrics come from the O(1)
+/// streaming accumulator instead of a materialized `Vec<EquityPoint>`.
+pub(crate) fn finalize_report(
+    cfg: &BacktestConfig,
+    equity: Vec<EquityPoint>,
+    metrics: &RollingMetrics,
+    periods_per_year: f64,
+    mut details: ReportDetails,
+    started: Instant,
+) -> BacktestReport {
+    details.parameters.periods_per_year = periods_per_year;
+    let fills = &details.fills;
+    let summary = if cfg.record_equity_curve {
+        summarize_with_fills_and_rf(equity, periods_per_year, fills, cfg.risk_free_annual)
+    } else {
+        metrics.streaming_summary(periods_per_year, fills, cfg.risk_free_annual)
+    };
+    let mut report = report_from_summary(summary, started.elapsed().as_millis() as u64, details);
+    if report.max_drawdown == 0.0 {
+        report.max_drawdown = metrics.max_drawdown();
+    }
+    report.reproducibility = Some(ReproducibilityCapsule::from_run(cfg, &report));
+    report
+}
+
+/// Input source and observed replay-range metadata for every configured instrument.
+pub(crate) fn report_data(
+    cfg: &BacktestConfig,
+    format: DataFormat,
+    processed_events: u64,
+    start: Option<time::OffsetDateTime>,
+    end: Option<time::OffsetDateTime>,
+) -> DataMetadata {
+    let mut sources = vec![DataSourceMetadata {
+        instrument: cfg.instrument.clone(),
+        path: Some(cfg.data_path.display().to_string()),
+        manifest_path: adjacent_manifest(&cfg.data_path),
+        adjustment_mode: adjacent_adjustment_mode(&cfg.data_path),
+        format: data_format_name(format).into(),
+    }];
+    sources.extend(cfg.extra_instruments.iter().map(|extra| {
+        let configured = extra.data_format.unwrap_or(DataFormat::Auto);
+        let format = extra
+            .data_path
+            .as_deref()
+            .and_then(|path| resolve_format(path, configured).ok())
+            .unwrap_or(configured);
+        DataSourceMetadata {
+            instrument: extra.instrument.clone(),
+            path: extra
+                .data_path
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            manifest_path: extra.data_path.as_deref().and_then(adjacent_manifest),
+            adjustment_mode: extra
+                .data_path
+                .as_deref()
+                .and_then(adjacent_adjustment_mode),
+            format: data_format_name(format).into(),
+        }
+    }));
+    DataMetadata {
+        sources,
+        processed_events,
+        start,
+        end,
+    }
+}
+
+fn adjacent_manifest(path: &Path) -> Option<String> {
+    let manifest = path.with_extension("manifest.json");
+    manifest.is_file().then(|| manifest.display().to_string())
+}
+
+fn adjacent_adjustment_mode(path: &Path) -> Option<String> {
+    let manifest = path.with_extension("manifest.json");
+    let value: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(manifest).ok()?).ok()?;
+    value
+        .get("adjustment_mode")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Total fees and gross traded notional across all fills.
+pub(crate) fn report_costs(fills: &[FillRecord], state: &GlobalState) -> (Decimal, Decimal) {
+    let total_fees = fills
+        .iter()
+        .filter_map(|fill| fill.fee.parse::<Decimal>().ok())
+        .sum::<Decimal>();
+    let turnover = fills
+        .iter()
+        .filter_map(|fill| {
+            let price = fill.price.parse::<Decimal>().ok()?;
+            let qty = fill.qty.parse::<Decimal>().ok()?;
+            let multiplier = state
+                .registry
+                .meta_by_id(&fill.instrument)
+                .and_then(|meta| meta.contract_multiplier)
+                .unwrap_or(Decimal::ONE);
+            Some(price.abs() * qty.abs() * multiplier)
+        })
+        .sum::<Decimal>();
+    (total_fees, turnover)
+}
+
+/// Working venue orders plus accepted bar orders still awaiting their next market update.
+pub(crate) fn report_pending_orders(
+    state: &GlobalState,
+    deferred: &[OrderIntent],
+) -> Vec<PendingOrder> {
+    let mut pending_orders: Vec<_> = state
+        .open_orders
+        .values()
+        .map(|order| PendingOrder {
+            order_id: Some(order.id.clone()),
+            instrument: order.instrument.clone(),
+            side: order.side,
+            order_type: order.order_type,
+            qty: order.remaining_qty.to_string(),
+            price: order.price.map(|value| value.to_string()),
+            stop_price: order.stop_price.map(|value| value.to_string()),
+            client_order_id: order.client_order_id.clone(),
+            oco_group: order.oco_group.clone(),
+            strategy_id: order.strategy_id.clone(),
+            state: "working".into(),
+        })
+        .collect();
+    pending_orders.extend(deferred.iter().map(|intent| PendingOrder {
+        order_id: None,
+        instrument: intent.instrument.clone(),
+        side: intent.side,
+        order_type: intent.order_type,
+        qty: intent.qty.to_string(),
+        price: intent.price.map(|value| value.to_string()),
+        stop_price: intent.stop_price.map(|value| value.to_string()),
+        client_order_id: intent.client_order_id.clone(),
+        oco_group: intent.oco_group.clone(),
+        strategy_id: intent.strategy_id.clone(),
+        state: "awaiting_next_market".into(),
+    }));
+    pending_orders
+}
+
+/// Final net positions for every registered instrument, in registry order.
+pub(crate) fn report_final_positions(state: &GlobalState) -> Vec<FinalPosition> {
+    state
+        .registry
+        .iter()
+        .map(|(index, instrument, _)| FinalPosition {
+            instrument: instrument.clone(),
+            qty: state.positions[index.0].to_string(),
+        })
+        .collect()
 }

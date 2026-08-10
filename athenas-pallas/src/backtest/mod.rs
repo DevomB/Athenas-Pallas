@@ -21,6 +21,7 @@ pub use crate::series::interval::{
     default_periods_per_year, infer_periods_per_year_from_spacing, periods_per_year_from_interval,
     periods_per_year_from_interval_for_class,
 };
+pub use crate::strategy::BuyAndHold;
 pub use capsule::{
     engine_version, ManifestHashEntry, ReproducibilityCapsule, ResolvedExtraInstrument,
     ResolvedRunConfig,
@@ -38,7 +39,7 @@ pub use report::{
     BacktestParameters, BacktestReport, DataMetadata, DataSourceMetadata, FinalPosition,
     PendingOrder,
 };
-pub use runner::{BacktestRunner, BuyAndHold};
+pub use runner::BacktestRunner;
 pub use session::{
     run_backtest, run_backtest_with_cancel, run_external_backtest,
     run_external_backtest_with_cancel,

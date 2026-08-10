@@ -232,6 +232,15 @@ impl BacktestConfig {
         balances.insert(Asset::new(quote), Decimal::new(10_000, 0));
         balances
     }
+
+    /// Configured opening balances, falling back to [`Self::default_balances`] when unset.
+    pub(crate) fn opening_balances(&self) -> HashMap<Asset, Decimal> {
+        if self.balances.is_empty() {
+            self.default_balances()
+        } else {
+            self.balances.clone()
+        }
+    }
 }
 
 /// Split `exchange:symbol`.
@@ -274,6 +283,18 @@ pub fn instrument_meta_from_config(cfg: &BacktestConfig) -> InstrumentMeta {
         option_strike: cfg.option_strike,
         option_underlying: cfg.option_underlying.clone(),
     })
+}
+
+/// Registry metadata for the primary instrument plus every extra instrument.
+pub(crate) fn instrument_metas(cfg: &BacktestConfig) -> HashMap<InstrumentId, InstrumentMeta> {
+    let mut instruments = HashMap::new();
+    instruments.insert(cfg.instrument.clone(), instrument_meta_from_config(cfg));
+    instruments.extend(
+        cfg.extra_instruments
+            .iter()
+            .map(|extra| (extra.instrument.clone(), instrument_meta_from_extra(extra))),
+    );
+    instruments
 }
 
 /// Build metadata for an extra registered instrument.
