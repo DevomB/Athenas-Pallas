@@ -201,7 +201,7 @@ impl GlobalState {
 
     /// Mid price or last trade fallback.
     pub fn mid_or_last(&self, inst: &InstrumentId) -> Option<Decimal> {
-        let ix = self.registry.index_of(inst)?.0;
+        let ix = self.ix_of(inst)?;
         if let Some(Some((_, bid, ask))) = self.l1.get(ix) {
             Some((*bid + *ask) / Decimal::from(2u64))
         } else if let Some(Some((_, p))) = self.last_trade.get(ix) {
@@ -213,15 +213,14 @@ impl GlobalState {
 
     /// Net base position for an instrument (zero if unregistered).
     pub fn position_qty(&self, inst: &InstrumentId) -> Decimal {
-        self.registry
-            .index_of(inst)
-            .and_then(|ix| self.positions.get(ix.0).copied())
+        self.ix_of(inst)
+            .and_then(|ix| self.positions.get(ix).copied())
             .unwrap_or(Decimal::ZERO)
     }
 
     /// Attributed net base position for a sub-strategy on an instrument.
     pub fn strategy_position_qty(&self, inst: &InstrumentId, strategy_id: &StrategyId) -> Decimal {
-        let Some(ix) = self.registry.index_of(inst).map(|i| i.0) else {
+        let Some(ix) = self.ix_of(inst) else {
             return Decimal::ZERO;
         };
         self.strategy_positions
@@ -255,7 +254,7 @@ impl GlobalState {
 
     /// Mark-to-market equity in quote using mid or last trade.
     pub fn mark_to_market_equity(&self, inst: &InstrumentId) -> Option<Decimal> {
-        let ix = self.registry.index_of(inst)?.0;
+        let ix = self.ix_of(inst)?;
         self.mark_to_market_equity_ix(ix)
     }
 

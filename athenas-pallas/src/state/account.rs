@@ -73,7 +73,7 @@ impl GlobalState {
         else {
             return;
         };
-        let Some(ix) = self.registry.index_of(instrument).map(|index| index.0) else {
+        let Some(ix) = self.ix_of(instrument) else {
             return;
         };
         let delta = if *side == Side::Buy { *qty } else { -*qty };

@@ -1,11 +1,17 @@
 use super::GlobalState;
-use crate::events::MarketEvent;
+use crate::book::MboEvent;
+use crate::events::{BookL2Snapshot, MarketEvent};
 use crate::series::bar::{ticks_to_decimal, Bar};
 use crate::types::InstrumentId;
 use rust_decimal::Decimal;
 use time::OffsetDateTime;
 
 impl GlobalState {
+    /// Dense state row index for an instrument, if registered.
+    pub(super) fn ix_of(&self, instrument: &InstrumentId) -> Option<usize> {
+        self.registry.index_of(instrument).map(|index| index.0)
+    }
+
     fn synthetic_bid_ask(mid: Decimal, half_spread_bps: Decimal) -> (Decimal, Decimal) {
         let half_spread = mid * half_spread_bps / Decimal::from(10_000u64);
         (mid - half_spread, mid + half_spread)
@@ -86,7 +92,7 @@ impl GlobalState {
         ts: OffsetDateTime,
         open: Decimal,
     ) {
-        let Some(ix) = self.registry.index_of(instrument).map(|index| index.0) else {
+        let Some(ix) = self.ix_of(instrument) else {
             return;
         };
         self.apply_open_market(ix, ts, open, self.synthetic_half_spread_bps);
@@ -125,7 +131,7 @@ impl GlobalState {
                 price,
                 ..
             } => {
-                if let Some(ix) = self.registry.index_of(instrument).map(|index| index.0) {
+                if let Some(ix) = self.ix_of(instrument) {
                     self.apply_trade_price(ix, *ts, *price);
                 }
             }
@@ -136,41 +142,18 @@ impl GlobalState {
                 ask,
                 ..
             } => {
-                if let Some(ix) = self.registry.index_of(instrument).map(|index| index.0) {
+                if let Some(ix) = self.ix_of(instrument) {
                     self.apply_quote(ix, *ts, *bid, *ask);
                 }
             }
             MarketEvent::BookL2Snapshot(snapshot) => {
-                if let Some(ix) = self
-                    .registry
-                    .index_of(&snapshot.instrument)
-                    .map(|index| index.0)
-                {
-                    if let (Some((bid, _)), Some((ask, _))) =
-                        (snapshot.bids.first(), snapshot.asks.first())
-                    {
-                        self.apply_quote(ix, snapshot.ts, *bid, *ask);
-                    }
-                    self.l2[ix] = Some(snapshot.clone());
+                if let Some(ix) = self.ix_of(&snapshot.instrument) {
+                    self.apply_l2_snapshot(ix, snapshot);
                 }
             }
             MarketEvent::BookMbo(event) => {
-                if let Some(ix) = self
-                    .registry
-                    .index_of(&event.instrument)
-                    .map(|index| index.0)
-                {
-                    if let Some(slot) = self.l3.get_mut(ix) {
-                        let _ = crate::book::apply_mbo_event(slot, event);
-                        if let Some(book) = slot.as_ref() {
-                            if let Some((bid, ask)) = book.best_bid_ask() {
-                                self.apply_quote(ix, event.ts, bid, ask);
-                            } else {
-                                self.clear_completed_bar_range(ix);
-                                self.last_event_ts = Some(event.ts);
-                            }
-                        }
-                    }
+                if let Some(ix) = self.ix_of(&event.instrument) {
+                    self.apply_l3_event(ix, event);
                 }
             }
             MarketEvent::Status(_)
@@ -185,13 +168,36 @@ impl GlobalState {
                 volume,
                 ..
             } => {
-                if let Some(ix) = self.registry.index_of(instrument).map(|index| index.0) {
+                if let Some(ix) = self.ix_of(instrument) {
                     self.apply_completed_bar(
                         ix,
                         *ts,
                         (*high, *low, *close, *volume),
                         self.synthetic_half_spread_bps,
                     );
+                }
+            }
+        }
+    }
+
+    /// Promote the snapshot's top of book to L1, then store the full snapshot.
+    fn apply_l2_snapshot(&mut self, ix: usize, snapshot: &BookL2Snapshot) {
+        if let (Some((bid, _)), Some((ask, _))) = (snapshot.bids.first(), snapshot.asks.first()) {
+            self.apply_quote(ix, snapshot.ts, *bid, *ask);
+        }
+        self.l2[ix] = Some(snapshot.clone());
+    }
+
+    /// Apply an MBO event to the L3 slot and mirror the resulting top of book into L1.
+    fn apply_l3_event(&mut self, ix: usize, event: &MboEvent) {
+        if let Some(slot) = self.l3.get_mut(ix) {
+            let _ = crate::book::apply_mbo_event(slot, event);
+            if let Some(book) = slot.as_ref() {
+                if let Some((bid, ask)) = book.best_bid_ask() {
+                    self.apply_quote(ix, event.ts, bid, ask);
+                } else {
+                    self.clear_completed_bar_range(ix);
+                    self.last_event_ts = Some(event.ts);
                 }
             }
         }

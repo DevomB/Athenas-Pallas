@@ -6,6 +6,7 @@
 //! [`VOID_POSITION_SIMULATION_MODEL`] — no FIFO priority is claimed for simulated resting orders.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::ControlFlow;
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -153,38 +154,48 @@ impl MboBook {
 
     /// Best bid/ask when both sides have size.
     pub fn best_bid_ask(&self) -> Option<(Decimal, Decimal)> {
-        let bid = self.bids.keys().next_back().copied()?;
-        let ask = self.asks.keys().next().copied()?;
+        let bid = self.best_price(BookSide::Bid)?;
+        let ask = self.best_price(BookSide::Ask)?;
         Some((bid, ask))
+    }
+
+    /// Best displayed price for one side (max bid / min ask).
+    fn best_price(&self, side: BookSide) -> Option<Decimal> {
+        match side {
+            BookSide::Bid => self.bids.keys().next_back().copied(),
+            BookSide::Ask => self.asks.keys().next().copied(),
+        }
+    }
+
+    /// Mutable FIFO queue for one side at one price, if the level exists.
+    fn side_queue_mut(&mut self, side: BookSide, price: Decimal) -> Option<&mut VecDeque<u64>> {
+        match side {
+            BookSide::Bid => self.bids.get_mut(&price),
+            BookSide::Ask => self.asks.get_mut(&price),
+        }
     }
 
     /// Aggregate displayed size per price (best first) for one side.
     pub fn depth(&self, side: BookSide) -> Vec<(Decimal, Decimal)> {
         match side {
-            BookSide::Bid => self
-                .bids
-                .iter()
-                .rev()
-                .filter_map(|(price, ids)| {
-                    let size = ids
-                        .iter()
-                        .filter_map(|id| self.orders.get(id).map(|o| o.size))
-                        .sum::<Decimal>();
-                    (size > Decimal::ZERO).then_some((*price, size))
-                })
-                .collect(),
-            BookSide::Ask => self
-                .asks
-                .iter()
-                .filter_map(|(price, ids)| {
-                    let size = ids
-                        .iter()
-                        .filter_map(|id| self.orders.get(id).map(|o| o.size))
-                        .sum::<Decimal>();
-                    (size > Decimal::ZERO).then_some((*price, size))
-                })
-                .collect(),
+            BookSide::Bid => self.depth_levels(self.bids.iter().rev()),
+            BookSide::Ask => self.depth_levels(self.asks.iter()),
         }
+    }
+
+    fn depth_levels<'a>(
+        &'a self,
+        levels: impl Iterator<Item = (&'a Decimal, &'a VecDeque<u64>)>,
+    ) -> Vec<(Decimal, Decimal)> {
+        levels
+            .filter_map(|(price, ids)| {
+                let size = ids
+                    .iter()
+                    .filter_map(|id| self.orders.get(id).map(|o| o.size))
+                    .sum::<Decimal>();
+                (size > Decimal::ZERO).then_some((*price, size))
+            })
+            .collect()
     }
 
     /// Aggressive VWAP against reconstructed depth. Stamps [`VOID_POSITION_SIMULATION_MODEL`].
@@ -242,18 +253,24 @@ impl MboBook {
     pub fn consume(&mut self, side: BookSide, qty: Decimal) {
         let mut remaining = qty;
         while remaining > Decimal::ZERO {
-            let Some(price) = (match side {
-                BookSide::Bid => self.bids.keys().next_back().copied(),
-                BookSide::Ask => self.asks.keys().next().copied(),
-            }) else {
+            let Some(price) = self.best_price(side) else {
                 break;
             };
-            let ids = match side {
-                BookSide::Bid => self.bids.get_mut(&price),
-                BookSide::Ask => self.asks.get_mut(&price),
-            };
-            let Some(ids) = ids else { break };
-            while remaining > Decimal::ZERO {
+            self.consume_level(side, price, &mut remaining);
+        }
+    }
+
+    /// FIFO-consume displayed size within one price level, pruning the level when emptied.
+    ///
+    /// Always removes an emptied level so the caller's best-price loop advances.
+    fn consume_level(&mut self, side: BookSide, price: Decimal, remaining: &mut Decimal) {
+        // Borrow the level queue by field so `self.orders` stays independently mutable.
+        let ids = match side {
+            BookSide::Bid => self.bids.get_mut(&price),
+            BookSide::Ask => self.asks.get_mut(&price),
+        };
+        if let Some(ids) = ids {
+            while *remaining > Decimal::ZERO {
                 let Some(front) = ids.front().copied() else {
                     break;
                 };
@@ -261,26 +278,26 @@ impl MboBook {
                     ids.pop_front();
                     continue;
                 };
-                let take = remaining.min(order.size);
+                let take = (*remaining).min(order.size);
                 order.size -= take;
-                remaining -= take;
+                *remaining -= take;
                 if order.size.is_zero() {
                     ids.pop_front();
                     self.orders.remove(&front);
                 }
             }
-            let empty = match side {
-                BookSide::Bid => self.bids.get(&price).map(|q| q.is_empty()).unwrap_or(true),
-                BookSide::Ask => self.asks.get(&price).map(|q| q.is_empty()).unwrap_or(true),
-            };
-            if empty {
-                match side {
-                    BookSide::Bid => {
-                        self.bids.remove(&price);
-                    }
-                    BookSide::Ask => {
-                        self.asks.remove(&price);
-                    }
+        }
+        let empty = self
+            .side_queue_mut(side, price)
+            .map(|q| q.is_empty())
+            .unwrap_or(true);
+        if empty {
+            match side {
+                BookSide::Bid => {
+                    self.bids.remove(&price);
+                }
+                BookSide::Ask => {
+                    self.asks.remove(&price);
                 }
             }
         }
@@ -288,38 +305,13 @@ impl MboBook {
 
     /// Apply one MBO event. Handles clear, snapshot framing, and sequence-gap reconnect.
     pub fn apply(&mut self, event: &MboEvent) -> Result<()> {
-        if event.flags.maybe_bad_book {
-            self.invalidate_reconnect("maybe_bad_book");
-            // Gap/bad-book records themselves must not seed incremental state.
-            if !event.flags.snapshot && event.action != MboAction::Clear {
-                if let Some(seq) = event.sequence {
-                    self.last_sequence = Some(seq);
-                }
-                return Ok(());
-            }
+        if self.gate_bad_book(event).is_break() {
+            return Ok(());
         }
-
-        if let Some(seq) = event.sequence {
-            if let Some(prev) = self.last_sequence {
-                if seq > prev.saturating_add(1) && !event.flags.snapshot && !self.in_snapshot {
-                    self.invalidate_reconnect("sequence gap");
-                    // Drop the gapped incremental event; wait for clear or snapshot.
-                    if event.action != MboAction::Clear {
-                        self.last_sequence = Some(seq);
-                        return Ok(());
-                    }
-                }
-            }
-            self.last_sequence = Some(seq);
+        if self.gate_sequence(event).is_break() {
+            return Ok(());
         }
-
-        if event.flags.snapshot && !self.in_snapshot {
-            // Snapshot start: wipe prior state and rebuild from snapshot adds.
-            self.clear_orders();
-            self.in_snapshot = true;
-            self.book_valid = false;
-            self.queue_void = true;
-        }
+        self.begin_snapshot_if_needed(event);
 
         match event.action {
             MboAction::Clear => {
@@ -334,6 +326,60 @@ impl MboBook {
             MboAction::Trade | MboAction::Fill | MboAction::None => {}
         }
 
+        self.finish_snapshot_or_void_queue(event);
+        Ok(())
+    }
+
+    /// Invariant: a bad-book record never seeds incremental state.
+    ///
+    /// Clear and snapshot-flagged records still fall through to rebuild the book.
+    fn gate_bad_book(&mut self, event: &MboEvent) -> ControlFlow<()> {
+        if event.flags.maybe_bad_book {
+            self.invalidate_reconnect("maybe_bad_book");
+            // Gap/bad-book records themselves must not seed incremental state.
+            if !event.flags.snapshot && event.action != MboAction::Clear {
+                if let Some(seq) = event.sequence {
+                    self.last_sequence = Some(seq);
+                }
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Invariant: a gapped incremental stream is dropped until a clear or snapshot.
+    ///
+    /// `last_sequence` advances on both the drop path and fall-through.
+    fn gate_sequence(&mut self, event: &MboEvent) -> ControlFlow<()> {
+        if let Some(seq) = event.sequence {
+            if let Some(prev) = self.last_sequence {
+                if seq > prev.saturating_add(1) && !event.flags.snapshot && !self.in_snapshot {
+                    self.invalidate_reconnect("sequence gap");
+                    // Drop the gapped incremental event; wait for clear or snapshot.
+                    if event.action != MboAction::Clear {
+                        self.last_sequence = Some(seq);
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            self.last_sequence = Some(seq);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Invariant: snapshot start wipes prior book state.
+    fn begin_snapshot_if_needed(&mut self, event: &MboEvent) {
+        if event.flags.snapshot && !self.in_snapshot {
+            // Snapshot start: wipe prior state and rebuild from snapshot adds.
+            self.clear_orders();
+            self.in_snapshot = true;
+            self.book_valid = false;
+            self.queue_void = true;
+        }
+    }
+
+    /// Invariant: queue claims stay void after any rebuild.
+    fn finish_snapshot_or_void_queue(&mut self, event: &MboEvent) {
         if event.flags.snapshot && event.flags.last {
             self.in_snapshot = false;
             self.book_valid = true;
@@ -344,8 +390,6 @@ impl MboBook {
             // (no simulated resting rank is tracked).
             self.queue_void = true;
         }
-
-        Ok(())
     }
 
     fn invalidate_reconnect(&mut self, _reason: &str) {
@@ -466,11 +510,7 @@ impl MboBook {
         let Some(order) = self.orders.remove(&order_id) else {
             return;
         };
-        let queue = match order.side {
-            BookSide::Bid => self.bids.get_mut(&order.price),
-            BookSide::Ask => self.asks.get_mut(&order.price),
-        };
-        if let Some(q) = queue {
+        if let Some(q) = self.side_queue_mut(order.side, order.price) {
             if let Some(pos) = q.iter().position(|id| *id == order_id) {
                 q.remove(pos);
             }
