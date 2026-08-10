@@ -1,7 +1,8 @@
 //! Parameter sweep and strategy catalog runner.
 
-use athenas_pallas::backtest::{BacktestConfig, BacktestReport};
-use athenas_pallas_tools::run_parallel;
+use athenas_pallas::backtest::BacktestConfig;
+use athenas_pallas_tools::jobs::{run_jobs, validate_jobs_flag, Job, JobResult};
+use athenas_pallas_tools::sweep::{build_sweep_jobs, SweepFile};
 use clap::Parser;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -30,18 +31,6 @@ struct Args {
 }
 
 #[derive(Debug, Deserialize)]
-struct SweepFile {
-    sweep: Vec<SweepRow>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SweepRow {
-    name: String,
-    #[serde(flatten)]
-    overrides: toml::Table,
-}
-
-#[derive(Debug, Deserialize)]
 struct CatalogFile {
     strategy: Vec<CatalogRow>,
 }
@@ -55,26 +44,15 @@ struct CatalogRow {
     parameters: HashMap<String, serde_json::Value>,
 }
 
-struct Job {
-    name: String,
-    config: BacktestConfig,
-}
-
-struct JobResult {
-    name: String,
-    report: Result<BacktestReport, String>,
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    if args.jobs == 0 {
-        return Err("--jobs must be at least 1".into());
-    }
+    validate_jobs_flag(args.jobs)?;
     let base_text = std::fs::read_to_string(&args.config)?;
     let base_table: toml::Table = toml::from_str(&base_text)?;
     let base_dir = args.config.parent();
     let jobs = if let Some(path) = &args.sweep {
-        build_sweep_jobs(&base_table, base_dir, path)?
+        let sweep_file: SweepFile = toml::from_str(&std::fs::read_to_string(path)?)?;
+        build_sweep_jobs(&base_table, base_dir, &sweep_file.sweep, None)?
     } else {
         build_catalog_jobs(&base_text, base_dir, args.catalog.as_deref().unwrap())?
     };
@@ -86,30 +64,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     write_results(&args.output, results)?;
     println!("wrote results to {}", args.output.display());
     Ok(())
-}
-
-fn build_sweep_jobs(
-    base: &toml::Table,
-    base_dir: Option<&Path>,
-    path: &Path,
-) -> Result<Vec<Job>, Box<dyn std::error::Error>> {
-    let sweep_file: SweepFile = toml::from_str(&std::fs::read_to_string(path)?)?;
-    sweep_file
-        .sweep
-        .into_iter()
-        .map(|row| {
-            let mut table = base.clone();
-            for (key, value) in row.overrides {
-                table.insert(key, value);
-            }
-            let text = toml::to_string(&table)?;
-            let config = BacktestConfig::load_toml_text(&text, base_dir)?;
-            Ok(Job {
-                name: row.name,
-                config,
-            })
-        })
-        .collect()
 }
 
 fn build_catalog_jobs(
@@ -134,16 +88,6 @@ fn build_catalog_jobs(
                 name: row.name,
                 config,
             })
-        })
-        .collect()
-}
-
-fn run_jobs(jobs: &[Job], requested_workers: usize) -> Vec<JobResult> {
-    jobs.iter()
-        .zip(run_parallel(jobs, requested_workers, |job| &job.config))
-        .map(|(job, report)| JobResult {
-            name: job.name.clone(),
-            report,
         })
         .collect()
 }

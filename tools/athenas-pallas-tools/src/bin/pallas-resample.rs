@@ -2,11 +2,12 @@
 
 use athenas_pallas::events::{Event, MarketEvent};
 use athenas_pallas::OhlcvRow;
+use athenas_pallas_tools::ohlcv_csv::write_ohlcv;
 use clap::{Parser, ValueEnum};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
 
@@ -67,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("empty input".into());
     }
     let aggregated = aggregate_rows(&rows, bucket_secs);
-    write_ohlcv(&args.output, &aggregated)?;
+    write_bars(&args.output, &aggregated)?;
     if let Some(policy) = policy {
         let policy_path = policy_path(&args.output);
         serde_json::to_writer_pretty(BufWriter::new(File::create(&policy_path)?), &policy)?;
@@ -210,24 +211,22 @@ fn aggregate_rows(rows: &[ParsedRow], bucket_secs: i64) -> Vec<ParsedRow> {
     out
 }
 
-fn write_ohlcv(path: &Path, rows: &[ParsedRow]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut w = BufWriter::new(File::create(path)?);
-    writeln!(w, "ts,open,high,low,close,volume")?;
-    for row in rows {
-        writeln!(
-            w,
-            "{},{},{},{},{},{}",
-            row.ts
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_else(|_| row.ts.unix_timestamp().to_string()),
-            row.open,
-            row.high,
-            row.low,
-            row.close,
-            row.volume
-        )?;
-    }
-    Ok(())
+fn write_bars(path: &Path, rows: &[ParsedRow]) -> Result<(), Box<dyn std::error::Error>> {
+    write_ohlcv(
+        path,
+        rows.iter().map(|row| {
+            [
+                row.ts
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_else(|_| row.ts.unix_timestamp().to_string()),
+                row.open.to_string(),
+                row.high.to_string(),
+                row.low.to_string(),
+                row.close.to_string(),
+                row.volume.to_string(),
+            ]
+        }),
+    )
 }
 
 fn interval_to_seconds(interval: &str) -> Option<i64> {
