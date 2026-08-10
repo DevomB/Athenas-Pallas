@@ -72,6 +72,16 @@ pub(crate) fn resolve_format(path: &Path, configured: DataFormat) -> crate::Resu
     }
 }
 
+/// Stable report/capsule label for a data format.
+pub(crate) fn data_format_name(format: DataFormat) -> &'static str {
+    match format {
+        DataFormat::Auto => "auto",
+        DataFormat::Ohlcv => "ohlcv",
+        DataFormat::Fx => "fx",
+        DataFormat::Jsonl => "jsonl",
+    }
+}
+
 pub(crate) fn detect_format(path: &Path) -> crate::Result<DataFormat> {
     if is_pbar_path(path) {
         return Ok(DataFormat::Ohlcv);

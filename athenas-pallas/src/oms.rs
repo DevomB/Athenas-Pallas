@@ -170,22 +170,6 @@ impl OrderStore {
     ///
     /// The caller still runs full fill rules (`FillModel`, balance checks) on each candidate; this
     /// only prunes orders that are provably out of range for the current bar/L1.
-    pub fn pollable_ids(
-        &self,
-        instrument: &InstrumentId,
-        bid: Option<Decimal>,
-        ask: Option<Decimal>,
-        high: Option<Decimal>,
-        low: Option<Decimal>,
-    ) -> Vec<OrderId> {
-        let Some(book) = self.books.get(instrument) else {
-            return Vec::new();
-        };
-        let mut out = OrderIdBuffer::new();
-        book.pollable_ids(bid, ask, high, low, &mut out);
-        out.into_vec()
-    }
-
     pub(crate) fn pollable_ids_into(
         &self,
         instrument: &InstrumentId,
@@ -198,32 +182,6 @@ impl OrderStore {
         out.clear();
         if let Some(book) = self.books.get(instrument) {
             book.pollable_ids(bid, ask, high, low, out);
-        }
-    }
-
-    /// Iterate the working orders resting on one instrument (clones the matching orders).
-    pub fn orders_for_instrument(&self, instrument: &InstrumentId) -> Vec<OpenOrder> {
-        let Some(book) = self.books.get(instrument) else {
-            return Vec::new();
-        };
-        let mut ids = Vec::new();
-        self.collect_all_ids(book, &mut ids);
-        ids.into_iter()
-            .filter_map(|id| self.orders.get(&id).cloned())
-            .collect()
-    }
-
-    fn collect_all_ids(&self, book: &InstrumentBooks, out: &mut Vec<OrderId>) {
-        out.clear();
-        for map in [
-            &book.buy_limits,
-            &book.sell_limits,
-            &book.buy_stops,
-            &book.sell_stops,
-        ] {
-            for ids in map.values() {
-                out.extend(ids.iter().cloned());
-            }
         }
     }
 
@@ -261,6 +219,19 @@ impl OrderStore {
 mod tests {
     use super::*;
     use crate::types::{InstrumentId, OrderType, Side};
+
+    fn pollable_ids(
+        store: &OrderStore,
+        instrument: &InstrumentId,
+        bid: Option<Decimal>,
+        ask: Option<Decimal>,
+        high: Option<Decimal>,
+        low: Option<Decimal>,
+    ) -> Vec<OrderId> {
+        let mut out = OrderIdBuffer::new();
+        store.pollable_ids_into(instrument, bid, ask, high, low, &mut out);
+        out.into_vec()
+    }
 
     fn order(
         id: u64,
@@ -369,7 +340,7 @@ mod tests {
         ));
 
         let ask = Decimal::new(100, 0);
-        let ids = store.pollable_ids(&a, None, Some(ask), None, None);
+        let ids = pollable_ids(&store, &a, None, Some(ask), None, None);
         // Buy limits at 101 and 105 cross when ask=100; 99 does not.
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&OrderId::from_venue_u64(2)));
@@ -402,7 +373,7 @@ mod tests {
 
         let high = Decimal::new(103, 0);
         let low = Decimal::new(97, 0);
-        let ids = store.pollable_ids(&a, None, None, Some(high), Some(low));
+        let ids = pollable_ids(&store, &a, None, None, Some(high), Some(low));
         assert_eq!(ids.len(), 2);
     }
 
@@ -433,7 +404,8 @@ mod tests {
             ));
         }
 
-        let exact = store.pollable_ids(
+        let exact = pollable_ids(
+            &store,
             &instrument,
             Some(price),
             Some(price),
@@ -442,7 +414,8 @@ mod tests {
         );
         assert_eq!(exact.len(), 5);
 
-        let miss = store.pollable_ids(
+        let miss = pollable_ids(
+            &store,
             &instrument,
             Some(price - Decimal::ONE),
             Some(price + Decimal::ONE),
@@ -479,7 +452,7 @@ mod tests {
         assert_eq!(store.instrument_order_count(&a), 0);
         assert_eq!(store.instrument_order_count(&b), 1);
         assert_eq!(
-            store.pollable_ids(&b, None, None, None, Some(Decimal::from(90))),
+            pollable_ids(&store, &b, None, None, None, Some(Decimal::from(90))),
             vec![OrderId::from_venue_u64(1)]
         );
 

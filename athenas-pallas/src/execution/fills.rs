@@ -545,10 +545,7 @@ impl FillEngine {
         if !book.is_valid() {
             return Ok(None);
         }
-        let book_side = match side {
-            Side::Buy => crate::book::BookSide::Ask,
-            Side::Sell => crate::book::BookSide::Bid,
-        };
+        let book_side = crate::book::BookSide::taken_by(side);
         let (vwap, model) = book.aggressive_vwap(book_side, qty)?;
         Ok(Some((vwap, model)))
     }

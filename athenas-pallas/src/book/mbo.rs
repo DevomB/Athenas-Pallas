@@ -31,6 +31,16 @@ pub enum BookSide {
     Ask,
 }
 
+impl BookSide {
+    /// Book side an aggressive `taker` order consumes: buys lift asks, sells hit bids.
+    pub fn taken_by(taker: crate::types::Side) -> Self {
+        match taker {
+            crate::types::Side::Buy => Self::Ask,
+            crate::types::Side::Sell => Self::Bid,
+        }
+    }
+}
+
 /// Normalized MBO action (Databento-compatible letters).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,11 +144,6 @@ impl MboBook {
     /// Whether simulated resting queue positions are void (unknown).
     pub fn queue_is_void(&self) -> bool {
         self.queue_void || !self.book_valid
-    }
-
-    /// Stable name of the queue model this book exposes for fills.
-    pub fn queue_model(&self) -> &'static str {
-        VOID_POSITION_SIMULATION_MODEL
     }
 
     /// Number of resting orders.
@@ -446,9 +451,6 @@ impl MboBook {
 
     fn cancel_order(&mut self, event: &MboEvent) -> Result<()> {
         let Some(existing) = self.orders.get_mut(&event.order_id) else {
-            if !self.book_valid {
-                return Ok(());
-            }
             return Ok(());
         };
         if event.size <= Decimal::ZERO || event.size >= existing.size {
@@ -559,7 +561,6 @@ mod tests {
         assert_eq!(book.order_count(), 0);
         assert!(book.is_valid());
         assert!(book.queue_is_void());
-        assert_eq!(book.queue_model(), VOID_POSITION_SIMULATION_MODEL);
     }
 
     #[test]

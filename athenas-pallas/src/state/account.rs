@@ -166,10 +166,7 @@ impl GlobalState {
         let Some(book) = self.l3.get_mut(ix).and_then(Option::as_mut) else {
             return;
         };
-        let book_side = match side {
-            Side::Buy => crate::book::BookSide::Ask,
-            Side::Sell => crate::book::BookSide::Bid,
-        };
+        let book_side = crate::book::BookSide::taken_by(side);
         book.consume(book_side, qty);
         if let Some((bid, ask)) = book.best_bid_ask() {
             let ts = self

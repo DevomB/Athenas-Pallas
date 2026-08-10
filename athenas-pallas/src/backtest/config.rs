@@ -246,15 +246,13 @@ pub fn parse_instrument(s: &str) -> Result<InstrumentId, String> {
 }
 
 /// Infer base/quote from symbol string.
+///
+/// Forex pairs of at least six characters split as `BASEQUOTE` (e.g. `EURUSD`); every other
+/// asset class treats the whole symbol as the base with a USD quote.
 pub fn parse_base_quote(symbol: &str, class: AssetClass) -> (String, String) {
     match class {
         AssetClass::Forex if symbol.len() >= 6 => {
             (symbol[..3].to_string(), symbol[3..].to_string())
-        }
-        AssetClass::Equity => (symbol.to_string(), "USD".to_string()),
-        AssetClass::Bond => (symbol.to_string(), "USD".to_string()),
-        AssetClass::Option | AssetClass::Perpetual | AssetClass::Hybrid => {
-            (symbol.to_string(), "USD".to_string())
         }
         _ => (symbol.to_string(), "USD".to_string()),
     }

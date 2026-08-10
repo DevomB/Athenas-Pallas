@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::config::{BacktestConfig, DataFormat};
+use super::config::BacktestConfig;
 use super::report::{BacktestParameters, BacktestReport, DataSourceMetadata};
+use super::source_loader::data_format_name;
 use crate::hash::{sha256_bytes, sha256_file};
 use crate::instrument::AssetClass;
 use crate::types::InstrumentId;
@@ -278,15 +279,6 @@ fn asset_class_name(class: AssetClass) -> &'static str {
         AssetClass::Perpetual => "perpetual",
         AssetClass::Bond => "bond",
         AssetClass::Hybrid => "hybrid",
-    }
-}
-
-fn data_format_name(format: DataFormat) -> &'static str {
-    match format {
-        DataFormat::Auto => "auto",
-        DataFormat::Ohlcv => "ohlcv",
-        DataFormat::Fx => "fx",
-        DataFormat::Jsonl => "jsonl",
     }
 }
 

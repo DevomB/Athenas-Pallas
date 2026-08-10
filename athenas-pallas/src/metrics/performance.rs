@@ -172,16 +172,8 @@ pub fn summarize(equity: Vec<EquityPoint>, periods_per_year: f64) -> Performance
     summarize_with_fills_and_rf(equity, periods_per_year, &[], 0.0)
 }
 
-/// Like [`summarize`] but attaches trade ledger stats from fills.
-pub fn summarize_with_fills(
-    equity: Vec<EquityPoint>,
-    periods_per_year: f64,
-    fills: &[FillRecord],
-) -> PerformanceSummary {
-    summarize_with_fills_and_rf(equity, periods_per_year, fills, 0.0)
-}
-
-/// Like [`summarize_with_fills`] but subtracts `risk_free_annual` from Sharpe/Sortino.
+/// Like [`summarize`] but attaches trade ledger stats from `fills` and subtracts
+/// `risk_free_annual` from Sharpe/Sortino.
 pub fn summarize_with_fills_and_rf(
     equity: Vec<EquityPoint>,
     periods_per_year: f64,

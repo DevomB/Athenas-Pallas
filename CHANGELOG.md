@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Removed
+
+- Dead public API with no callers: `risk::TradingDisabledCheck` (the
+  `TradingState::Disabled` gate lives in engine dispatch), `strategy::CompositeStrategy`,
+  `metrics::summarize_with_fills` (use `summarize_with_fills_and_rf`),
+  `OrderStore::{pollable_ids, orders_for_instrument}` (candidate pruning is internal;
+  working-order queries remain via `working_orders`/`instrument_order_count`),
+  `MboBook::queue_model` (use `book::VOID_POSITION_SIMULATION_MODEL`), and
+  `instrument::pricing::position_notional` (internal to margin helpers).
+- `BookSide::taken_by(Side)` is the single owner of the aggressor-to-book-side mapping.
+
 ## 4.0.0
 
 ### Features / correctness

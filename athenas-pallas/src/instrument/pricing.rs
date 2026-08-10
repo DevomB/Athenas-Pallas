@@ -26,7 +26,7 @@ pub fn maintenance_margin_fraction() -> Decimal {
 }
 
 /// Notional exposure of `qty` at `price` (contract-multiplier aware for derivatives).
-pub fn position_notional(meta: &InstrumentMeta, price: Decimal, qty: Decimal) -> Decimal {
+fn position_notional(meta: &InstrumentMeta, price: Decimal, qty: Decimal) -> Decimal {
     match meta.asset_class {
         AssetClass::Future | AssetClass::Perpetual | AssetClass::Option => {
             let mult = meta.contract_multiplier.unwrap_or(Decimal::ONE);

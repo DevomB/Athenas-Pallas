@@ -18,7 +18,7 @@ use super::report::{
     report_from_summary, BacktestParameters, BacktestReport, DataMetadata, DataSourceMetadata,
     FinalPosition, PendingOrder, ReportDetails,
 };
-use super::source_loader::{load_all_sources, load_source, resolve_format};
+use super::source_loader::{data_format_name, load_all_sources, load_source, resolve_format};
 use crate::bar::{default_tick_size, BarSeries, BarSeriesSource};
 use crate::calendar::{is_session_open, SessionFilter};
 use crate::engine::{
@@ -810,15 +810,6 @@ fn report_final_positions(state: &GlobalState) -> Vec<FinalPosition> {
             qty: state.positions[index.0].to_string(),
         })
         .collect()
-}
-
-fn data_format_name(format: DataFormat) -> &'static str {
-    match format {
-        DataFormat::Auto => "auto",
-        DataFormat::Ohlcv => "ohlcv",
-        DataFormat::Fx => "fx",
-        DataFormat::Jsonl => "jsonl",
-    }
 }
 
 fn cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {

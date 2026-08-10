@@ -3,7 +3,7 @@
 use crate::error::Result;
 use crate::events::{OrderIntent, OrderIntentSource};
 use crate::state::GlobalState;
-use crate::types::{Asset, TradingState};
+use crate::types::Asset;
 use rust_decimal::Decimal;
 
 /// Single risk rule.
@@ -53,22 +53,6 @@ impl RiskCheck for PauseCheck {
         }
         if state.paused {
             return Err(crate::error::Error::RiskRejected("engine paused".into()));
-        }
-        Ok(())
-    }
-}
-
-/// Block new orders when [`crate::types::TradingState::Disabled`] (flatten still allowed).
-#[derive(Clone, Debug, Default)]
-pub struct TradingDisabledCheck;
-
-impl RiskCheck for TradingDisabledCheck {
-    fn check(&self, state: &GlobalState, intent: &OrderIntent) -> Result<()> {
-        if intent.source == OrderIntentSource::Flatten {
-            return Ok(());
-        }
-        if state.trading_state == TradingState::Disabled {
-            return Err(crate::error::Error::RiskRejected("trading disabled".into()));
         }
         Ok(())
     }
@@ -245,36 +229,6 @@ mod tests {
         assert!(pause.check(&st, &intent).is_err());
         intent.source = OrderIntentSource::Flatten;
         assert!(pause.check(&st, &intent).is_ok());
-    }
-
-    #[test]
-    fn trading_disabled_blocks_user_not_flatten() {
-        let i = InstrumentId::new("test", "BTCUSDT");
-        let mut inst = HashMap::new();
-        inst.insert(
-            i.clone(),
-            crate::state::InstrumentMeta::spot(Asset("BTC".into()), Asset("USDT".into())),
-        );
-        let mut bal = HashMap::new();
-        bal.insert(Asset("USDT".into()), Decimal::from(10_000u64));
-        let mut st = GlobalState::new(InstrumentRegistry::from_instruments(inst), bal);
-        st.trading_state = crate::types::TradingState::Disabled;
-        let gate = TradingDisabledCheck;
-        let mut intent = OrderIntent {
-            instrument: i.clone(),
-            side: Side::Buy,
-            order_type: OrderType::Market,
-            price: None,
-            stop_price: None,
-            qty: Decimal::ONE,
-            client_order_id: None,
-            oco_group: None,
-            source: OrderIntentSource::User,
-            strategy_id: None,
-        };
-        assert!(gate.check(&st, &intent).is_err());
-        intent.source = OrderIntentSource::Flatten;
-        assert!(gate.check(&st, &intent).is_ok());
     }
 
     #[test]
