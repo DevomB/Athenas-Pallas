@@ -1,0 +1,318 @@
+//! One derivation of how a fill moves cash; the pre-fill balance check and the
+//! post-fill balance events consume the same derivation.
+
+use super::FillEngine;
+use crate::error::{Error, Result};
+use crate::events::AccountEvent;
+use crate::execution::AccountEvents;
+use crate::instrument::pricing::margin_required;
+use crate::instrument::ticks::{notional_decimal, PriceTicks, QtyLots};
+use crate::instrument::AssetClass;
+use crate::state::{GlobalState, InstrumentMeta};
+use crate::types::Side;
+use rust_decimal::prelude::Signed;
+use rust_decimal::Decimal;
+
+/// How one fill moves money. Derived once per fill; consumed by both the
+/// pre-fill balance check and the post-fill balance events.
+pub(super) enum FillSettlement {
+    /// Cash regime: quote cash moves by the signed notional, base inventory by the signed qty.
+    Spot {
+        /// Signed cash delta to the quote balance (negative for Buy, positive for Sell).
+        quote_cash: Decimal,
+        /// Signed inventory delta to the base balance (`+qty` Buy, `-qty` Sell).
+        base_delta: Decimal,
+    },
+    /// Margin regime (futures/perps): only realized PnL and fees move cash; margin is a constraint.
+    Margin {
+        /// PnL realized by the closing portion of the fill.
+        realized_pnl: Decimal,
+        /// Signed position delta (`+qty` Buy, `-qty` Sell).
+        base_delta: Decimal,
+        /// Whether the fill opens or grows exposure (including a flip through zero).
+        opens_exposure: bool,
+        /// Initial margin on the projected position; `None` = no `margin_initial_rate`
+        /// configured (legacy branch).
+        initial_margin: Option<Decimal>,
+    },
+}
+
+impl FillSettlement {
+    /// Derive how one fill at `price` for `qty` moves money under the current state.
+    pub(super) fn of(
+        state: &GlobalState,
+        meta: &InstrumentMeta,
+        instrument: &crate::types::InstrumentId,
+        side: Side,
+        price: Decimal,
+        qty: Decimal,
+    ) -> Self {
+        let base_delta = match side {
+            Side::Buy => qty,
+            Side::Sell => -qty,
+        };
+        if FillEngine::uses_derivative_margin(meta) {
+            let current = state.position_qty(instrument);
+            let projected = current + base_delta;
+            let realized_pnl =
+                FillEngine::realized_derivative_pnl(state, meta, instrument, side, price, qty);
+            let opens_exposure = current.is_zero()
+                || current.signum() == base_delta.signum()
+                || (!projected.is_zero() && projected.signum() != current.signum());
+            let initial_margin = meta
+                .margin_initial_rate
+                .map(|_| margin_required(meta, price, projected));
+            Self::Margin {
+                realized_pnl,
+                base_delta,
+                opens_exposure,
+                initial_margin,
+            }
+        } else {
+            let quote_cash = match side {
+                Side::Buy => -FillEngine::notional(meta, price, qty),
+                Side::Sell => FillEngine::notional(meta, price, qty),
+            };
+            Self::Spot {
+                quote_cash,
+                base_delta,
+            }
+        }
+    }
+}
+
+impl FillEngine {
+    pub(super) fn uses_derivative_margin(meta: &InstrumentMeta) -> bool {
+        matches!(meta.asset_class, AssetClass::Future | AssetClass::Perpetual)
+    }
+
+    pub(super) fn notional(meta: &InstrumentMeta, price: Decimal, qty: Decimal) -> Decimal {
+        let tick = meta.tick_size.unwrap_or(Decimal::new(1, 8));
+        let lot = meta.lot_size.unwrap_or(Decimal::ONE);
+        if PriceTicks::is_exact(price, tick) && QtyLots::is_exact(qty, lot) {
+            if let (Some(pt), Some(ql)) = (
+                PriceTicks::from_decimal(price, tick),
+                QtyLots::from_decimal(qty, lot),
+            ) {
+                let base = notional_decimal(pt, ql, tick, lot);
+                return match meta.asset_class {
+                    AssetClass::Future | AssetClass::Perpetual | AssetClass::Option => {
+                        base * meta.contract_multiplier.unwrap_or(Decimal::ONE)
+                    }
+                    _ => base,
+                };
+            }
+        }
+        match meta.asset_class {
+            AssetClass::Future | AssetClass::Perpetual | AssetClass::Option => {
+                let mult = meta.contract_multiplier.unwrap_or(Decimal::ONE);
+                price * qty * mult
+            }
+            _ => price * qty,
+        }
+    }
+
+    fn realized_derivative_pnl(
+        state: &GlobalState,
+        meta: &InstrumentMeta,
+        instrument: &crate::types::InstrumentId,
+        side: Side,
+        price: Decimal,
+        qty: Decimal,
+    ) -> Decimal {
+        let Some(ix) = state.registry.index_of(instrument).map(|index| index.0) else {
+            return Decimal::ZERO;
+        };
+        let current = state.positions[ix];
+        let delta = if side == Side::Buy { qty } else { -qty };
+        if current.is_zero() || current.signum() == delta.signum() {
+            return Decimal::ZERO;
+        }
+        let close_qty = current.abs().min(qty);
+        let entry = state.average_entry_price[ix].unwrap_or(price);
+        let multiplier = meta.contract_multiplier.unwrap_or(Decimal::ONE);
+        (price - entry) * current.signum() * close_qty * multiplier
+    }
+
+    pub(super) fn check_balance_for_fill(
+        state: &GlobalState,
+        meta: &InstrumentMeta,
+        side: Side,
+        settlement: &FillSettlement,
+        qty: Decimal,
+        fee: Decimal,
+    ) -> Result<()> {
+        let base_free = *state.balances.get(&meta.base).unwrap_or(&Decimal::ZERO);
+        let quote_free = *state.balances.get(&meta.quote).unwrap_or(&Decimal::ZERO);
+        match settlement {
+            FillSettlement::Margin {
+                realized_pnl,
+                initial_margin: None,
+                ..
+            } => {
+                // Ponytail: definitions without a rate keep legacy no-margin behavior; import
+                // point-in-time contract metadata before relying on leverage constraints.
+                (quote_free + *realized_pnl >= fee)
+                    .then_some(())
+                    .ok_or_else(|| {
+                        Error::ExecutionRejected("insufficient quote balance for fee".into())
+                    })
+            }
+            FillSettlement::Margin {
+                realized_pnl,
+                opens_exposure: false,
+                ..
+            } => (quote_free + *realized_pnl >= fee)
+                .then_some(())
+                .ok_or_else(|| {
+                    Error::ExecutionRejected("insufficient quote balance for fee".into())
+                }),
+            FillSettlement::Margin {
+                realized_pnl,
+                initial_margin: Some(required),
+                ..
+            } => (quote_free + *realized_pnl >= *required + fee)
+                .then_some(())
+                .ok_or_else(|| Error::ExecutionRejected("insufficient derivative margin".into())),
+            FillSettlement::Spot { quote_cash, .. } => match side {
+                Side::Buy if quote_free < -*quote_cash + fee => Err(Error::ExecutionRejected(
+                    "insufficient quote balance".into(),
+                )),
+                Side::Sell if base_free < qty => {
+                    Err(Error::ExecutionRejected("insufficient base balance".into()))
+                }
+                _ => Ok(()),
+            },
+        }
+    }
+
+    /// Append balance adjustment events after a fill (quote spent/received, fee).
+    pub(super) fn push_balance_updates_after_fill(
+        state: &GlobalState,
+        meta: &InstrumentMeta,
+        settlement: &FillSettlement,
+        fee: Decimal,
+        evs: &mut AccountEvents,
+    ) {
+        let base_free = *state.balances.get(&meta.base).unwrap_or(&Decimal::ZERO);
+        let quote_free = *state.balances.get(&meta.quote).unwrap_or(&Decimal::ZERO);
+        let (base_delta, quote_delta) = match settlement {
+            FillSettlement::Spot {
+                quote_cash,
+                base_delta,
+            } => (*base_delta, *quote_cash - fee),
+            FillSettlement::Margin {
+                realized_pnl,
+                base_delta,
+                ..
+            } => (*base_delta, *realized_pnl - fee),
+        };
+        evs.push(AccountEvent::Balance {
+            asset: meta.base.clone(),
+            free: base_free + base_delta,
+        });
+        evs.push(AccountEvent::Balance {
+            asset: meta.quote.clone(),
+            free: quote_free + quote_delta,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use rust_decimal::Decimal;
+    use time::OffsetDateTime;
+
+    use crate::error::Error;
+    use crate::events::{MarketEvent, OrderIntent};
+    use crate::execution::{FillEngine, PaperConfig};
+    use crate::instrument::InstrumentRegistry;
+    use crate::state::{GlobalState, InstrumentMeta};
+    use crate::types::{Asset, InstrumentId, OrderType, Side};
+
+    #[test]
+    fn market_fill_updates_balances_and_fee() {
+        let inst = InstrumentId::new("test", "BTCUSDT");
+        let mut instruments = HashMap::new();
+        instruments.insert(
+            inst.clone(),
+            InstrumentMeta::spot(Asset("BTC".into()), Asset("USDT".into())),
+        );
+        let mut balances = HashMap::new();
+        balances.insert(Asset("USDT".into()), Decimal::new(10_000, 0));
+        let mut st = GlobalState::new(InstrumentRegistry::from_instruments(instruments), balances);
+        st.apply_market(&MarketEvent::BookL1 {
+            instrument: inst.clone(),
+            ts: OffsetDateTime::now_utc(),
+            bid: Decimal::new(100, 0),
+            ask: Decimal::new(101, 0),
+            provenance: None,
+        });
+        let gw = FillEngine::new(PaperConfig {
+            fee_bps: Decimal::from(100u64),
+            market_slippage_bps: Decimal::ZERO,
+            ..PaperConfig::default()
+        });
+        let intent = OrderIntent {
+            instrument: inst,
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            price: None,
+            stop_price: None,
+            qty: Decimal::ONE,
+            client_order_id: None,
+            oco_group: None,
+            source: crate::events::OrderIntentSource::User,
+            strategy_id: None,
+        };
+        let evs = gw.place_market_sync(&st, &intent).unwrap();
+        for ev in evs {
+            st.apply_account(&ev);
+        }
+        let quote = *st.balances.get(&Asset("USDT".into())).unwrap();
+        assert!(quote < Decimal::new(10_000, 0));
+        let base = *st
+            .balances
+            .get(&Asset("BTC".into()))
+            .unwrap_or(&Decimal::ZERO);
+        assert_eq!(base, Decimal::ONE);
+    }
+
+    #[test]
+    fn market_buy_rejects_insufficient_quote() {
+        let inst = InstrumentId::new("test", "BTCUSDT");
+        let mut instruments = HashMap::new();
+        instruments.insert(
+            inst.clone(),
+            InstrumentMeta::spot(Asset("BTC".into()), Asset("USDT".into())),
+        );
+        let mut balances = HashMap::new();
+        balances.insert(Asset("USDT".into()), Decimal::ONE);
+        let mut state =
+            GlobalState::new(InstrumentRegistry::from_instruments(instruments), balances);
+        state.apply_market(&MarketEvent::BookL1 {
+            instrument: inst.clone(),
+            ts: OffsetDateTime::now_utc(),
+            bid: Decimal::new(40_000, 0),
+            ask: Decimal::new(40_010, 0),
+            provenance: None,
+        });
+        let gw = FillEngine::new(PaperConfig::default());
+        let intent = OrderIntent {
+            instrument: inst,
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            price: None,
+            stop_price: None,
+            qty: Decimal::ONE,
+            client_order_id: None,
+            oco_group: None,
+            source: crate::events::OrderIntentSource::User,
+            strategy_id: None,
+        };
+        let err = gw.place_market_sync(&state, &intent).unwrap_err();
+        assert!(matches!(err, Error::ExecutionRejected(_)));
+    }
+}
