@@ -7,9 +7,10 @@ This folder is your workspace for local market-history files. Nothing here is co
 Export or copy a CSV into this directory, then point `pallas-backtest --data` or `[backtest].data` in your TOML at that file.
 
 Databento caches contain the raw OHLCV values returned by its market-data schema, converted only
-from fixed-point integers to decimal text. The engine does not apply split or dividend adjustment
-factors; adjustment-factor ingestion is a separate future feature. `raw_symbol` selects input
-symbology and does not imply adjusted prices.
+from fixed-point integers to decimal text. `raw_symbol` selects input symbology and does not
+imply adjusted prices. Split-adjusted or total-return-adjusted series are materialized
+separately with `--adjustment`; the raw cache is never overwritten (see the README's Market
+Data section).
 
 ## Resample offline
 

@@ -1,8 +1,9 @@
 -- Aurora DSQL schema for Backtesting-Engine run history.
 -- Maps Rust types: BacktestReport, FillRecord, EquityPoint (athenas-pallas).
 --
--- Apply with the aurora-dsql MCP `transact` tool - one statement per call.
--- Example: transact(["CREATE TABLE IF NOT EXISTS backtest_runs (...)"])
+-- The engine itself writes JSON reports only; loading them into DSQL is an
+-- external workflow. Apply these statements with any DSQL client, one DDL
+-- statement per transaction.
 --
 -- DSQL rules followed:
 --   - tenant_id on every table (multi-tenant isolation)

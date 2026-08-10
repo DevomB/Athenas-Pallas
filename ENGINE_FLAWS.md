@@ -30,21 +30,15 @@ acquisition, Greeks, and implied-volatility analytics remain unsupported.
 physical-assignment cash flows have deterministic fixtures, and OPRA replay passes the complete
 option suite.
 
-### DB-8: MBO/L3 reconstruction
+### DB-8: Queue position and market impact
 
-Trades, BBO/MBP-1, and MBP-10 are normalized replay inputs. MBP-10 market fills are bounded by the
-displayed snapshot, labeled as L2 simulation, and deplete residual displayed size until the next
-book event. Queue position and market impact remain unsupported on the L2 path.
+L2 (MBP-10) and L3 (`void_position` MBO reconstruction) fill paths exist — see
+`DATABENTO_ENGINE_LIMITS.md` for the supported matrix. What remains unsupported: queue-position
+claims, market impact, and treating a partial-day MBO slice without a clear/snapshot boundary
+as a trustworthy book.
 
-MBO/L3 reconstruction is available via `MarketEvent::BookMbo` and `book::MboBook`. Clear,
-snapshot batches, sequence gaps, and `maybe_bad_book` wipe the book and void simulated queue
-claims. Aggressive L3 fills stamp `simulation_model = "void_position"` and never claim FIFO
-rank for simulated resting orders.
-
-Databento `--schema mbo` fetch/cache materializes normalized `BookMbo` JSONL (same atomic
-manifest rules as other event schemas). Reconstructing a trustworthy book still requires a
-complete ordered MBO stream from a clear or snapshot boundary; partial day slices without a
-reset remain unsafe to treat as a live book.
+**Done when:** a complete ordered MBO stream plus a validated queue model produce fills with an
+auditable queue-rank claim, or the limitation is permanently documented as out of scope.
 
 ## Research workflow
 

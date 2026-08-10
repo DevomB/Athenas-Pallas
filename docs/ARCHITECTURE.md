@@ -27,13 +27,13 @@ flowchart LR
 
 | Layer | Crate path | Role |
 |-------|------------|------|
-| Data | `bar.rs`, `backtest/sources` | Load canonical OHLCV/pbar data and normalize FX L1 quotes |
-| Replay | `backtest/runner`, `backtest/merge`, `engine/replay` | Deterministic historical event stream and streaming k-way source merge |
-| State | `state.rs` | Balances, positions, L1/L2, fills |
+| Data | `bar.rs`, `backtest/sources/`, `backtest/source_loader.rs` | Load canonical OHLCV/pbar data and normalize FX L1 quotes |
+| Replay | `backtest/runner.rs`, `backtest/merge.rs`, `engine/` | Deterministic historical event stream and streaming k-way source merge |
+| State | `state/` | Balances, positions, L1/L2/L3, fills, rejections |
 | Execution | `execution/fills.rs`, `execution/sync_paper.rs` | Simulated fills, fees, margin-aware cash flows |
 | Strategy | `strategy/`, `trading/` | In-process trait or external JSON-line subprocess; strategy folders are auto-detected |
 | Risk | `risk.rs` | Position limits, pause, daily loss checks |
-| Results | `results/mod.rs` | JSON + JSONL persistence |
+| Results | `backtest/report.rs`, `backtest/capsule.rs`, `metrics/` | Performance summary, JSON report, reproducibility capsule |
 
 ## Backtest Flow
 

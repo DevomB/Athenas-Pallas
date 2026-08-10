@@ -12,7 +12,7 @@ This document explains how the backtest hot path is optimized and how to reprodu
 
 ## `repr(C) Bar` Layout
 
-Each OHLCV bar is stored as i64 ticks in `athenas-pallas/src/backtest/bar.rs`.
+Each OHLCV bar is stored as i64 ticks in `athenas-pallas/src/bar.rs`.
 
 | Field | Type | Role |
 |-------|------|------|
@@ -46,7 +46,10 @@ Run Criterion:
 cargo bench -p athenas-pallas --bench backtest_hotpath
 ```
 
-Baseline in `docs/benchmarks.txt`: sub-microsecond/bar amortized for a noop strategy on 100k bars (roughly 0.43–0.60 us/bar depending on host). Re-run on the target host before quoting absolute numbers; use the committed Criterion baseline for regression comparison.
+Per-host measurements live in `docs/benchmarks.txt`; amortized noop replay has ranged from
+~0.4 to ~1.4 us/bar across the hosts recorded there. The numbers are not comparable across
+hosts — re-run on the target host before quoting absolute figures, and use the committed
+Criterion baseline for regression comparison.
 
 CI compares `noop_100k_amortized` against a ceiling in `docs/bench_baseline.json`.
 
@@ -54,11 +57,27 @@ CI compares `noop_100k_amortized` against a ceiling in `docs/bench_baseline.json
 
 Use the Criterion bench above for repeatable numbers. For peak RSS on a long CSV replay, use platform tools such as `/usr/bin/time -v` on Linux while running `pallas-backtest` against a large local file.
 
-## Future Work
+## Open Backlog (benchmark first, then implement)
 
-- i64 tick math through fills and fees (partial: `instrument::ticks` fast path exists).
-- Optional mmap-backed `.pbar` reads if benchmark-backed.
-- Benchmarked alternatives to the current `BTreeMap` resting-order levels if dense order books make it worthwhile.
+Each item is adopted only if a Criterion case on a realistic workload shows a measurable win.
+
+- i64 tick math through fills and fees (partial: `instrument::ticks` fast path exists for
+  on-grid notional; Decimal remains the off-grid and reporting path).
+- Optional mmap or zero-copy `.pbar` reads (checked casts over the `repr(C)` bar layout);
+  only worthwhile if cold-start reads of large caches dominate.
+- Benchmarked alternatives to the `BTreeMap` resting-order levels if dense books warrant it.
+- Dense `AssetIndex` for balances/strategy attribution instead of string-keyed maps,
+  measured on a many-instrument, fill-heavy replay.
+- Faster CSV-to-tick ingestion for very large imports (specialized integer field parsing).
+- Consolidated per-instrument last-bar state (one `Vec<LastBarState>` instead of parallel
+  `Vec<Option<...>>` columns) for cache locality in `mid_or_last_ix`.
+- Enum-backed dispatch for hot built-in strategies if indirect-call overhead is visible in
+  ultra-light replays.
+- 10M-bar stress run with peak-RSS measurement to document large-run behavior.
+
+Two standing constraints: keep the sync dispatch path snapshot-free (gateway traits borrow
+`GlobalState`; never clone it per event), and keep external-strategy JSON serialization out of
+the in-process strategy path (`ReplayEvent<'_>` stays borrowed).
 
 ## Scope
 
