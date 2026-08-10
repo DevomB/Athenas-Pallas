@@ -186,44 +186,49 @@ fn is_cme_equity_index_holiday(date: Date) -> bool {
     closures.into_iter().flatten().any(|h| h == date)
 }
 
+/// Daily Globex maintenance break starts 17:00 ET.
+const CME_MAINTAIN_START_SECS: u32 = 17 * 3_600;
+/// Sessions re-open 18:00 ET (also the Sunday weekend open).
+const CME_MAINTAIN_END_SECS: u32 = 18 * 3_600;
+/// Early-close days halt equity-index futures at 13:00 ET.
+const CME_EARLY_CLOSE_SECS: u32 = 13 * 3_600;
+
 fn cme_equity_index_open(ts: OffsetDateTime) -> bool {
     let local = ts.to_offset(time::macros::offset!(-5));
     let date = local.date();
     let secs = et_secs(local);
-    let maintain_start = 17 * 3_600;
-    let maintain_end = 18 * 3_600;
 
     match local.weekday() {
-        Weekday::Saturday => return false,
-        Weekday::Sunday => {
-            // Weekend open Sunday 18:00 ET.
-            return secs >= maintain_end;
-        }
-        Weekday::Friday => {
-            if is_cme_equity_index_holiday(date) {
-                return false;
-            }
-            if is_us_equity_early_close(date) {
-                // Early-close days: trade until 13:00, then closed through weekend.
-                return secs < 13 * 3_600;
-            }
-            // Friday closes for the week at 17:00 ET.
-            return secs < maintain_start;
-        }
-        _ => {}
+        Weekday::Saturday => false,
+        // Weekend open Sunday 18:00 ET.
+        Weekday::Sunday => secs >= CME_MAINTAIN_END_SECS,
+        Weekday::Friday => cme_friday_open(date, secs),
+        _ => cme_mon_thu_open(date, secs),
     }
+}
 
+/// Friday ends the trading week: no evening re-open after the 17:00 (or early 13:00) close.
+fn cme_friday_open(date: Date, secs: u32) -> bool {
     if is_cme_equity_index_holiday(date) {
         return false;
     }
-
     if is_us_equity_early_close(date) {
-        // Halt from 13:00 until the 18:00 re-open (skip afternoon + maintenance).
-        return secs < 13 * 3_600 || secs >= maintain_end;
+        // Early-close days: trade until 13:00, then closed through weekend.
+        return secs < CME_EARLY_CLOSE_SECS;
     }
+    secs < CME_MAINTAIN_START_SECS
+}
 
-    // Mon–Thu: open except daily 17:00–18:00 maintenance.
-    secs < maintain_start || secs >= maintain_end
+/// Mon–Thu: open except the daily maintenance break; early-close days halt from 13:00 until
+/// the 18:00 re-open (skip afternoon + maintenance).
+fn cme_mon_thu_open(date: Date, secs: u32) -> bool {
+    if is_cme_equity_index_holiday(date) {
+        return false;
+    }
+    if is_us_equity_early_close(date) {
+        return !(CME_EARLY_CLOSE_SECS..CME_MAINTAIN_END_SECS).contains(&secs);
+    }
+    !(CME_MAINTAIN_START_SECS..CME_MAINTAIN_END_SECS).contains(&secs)
 }
 
 /// Shift a holiday landing on a weekend to the observed weekday (Sat -> Fri, Sun -> Mon).

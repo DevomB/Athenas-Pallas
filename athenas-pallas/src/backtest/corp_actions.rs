@@ -196,36 +196,48 @@ fn apply_position_delta(
     }
     state.apply_balance_delta(base, position_delta);
 
-    // Strategy-attributed rows scale with the same factor / additive ratio as aggregate.
-    let keys: Vec<_> = state
-        .strategy_positions
-        .keys()
-        .filter(|(row, _)| *row == ix)
-        .cloned()
-        .collect();
     match kind {
         CorpActionKind::Split {
             numerator,
             denominator,
         } if !denominator.is_zero() => {
-            let factor = *numerator / *denominator;
-            for key in keys {
-                if let Some(qty) = state.strategy_positions.get_mut(&key) {
-                    *qty *= factor;
-                }
-            }
-            if let Some(entry) = state.average_entry_price.get_mut(ix) {
-                *entry = entry.map(|price| price / factor);
-            }
+            apply_split_attribution(state, ix, *numerator / *denominator);
         }
         CorpActionKind::StockDividend { shares_per_share } => {
-            for key in keys {
-                if let Some(qty) = state.strategy_positions.get_mut(&key) {
-                    *qty += *qty * *shares_per_share;
-                }
-            }
+            apply_stock_dividend_attribution(state, ix, *shares_per_share);
         }
         _ => {}
+    }
+}
+
+/// Strategy-attributed rows for instrument `ix` (aggregate and per-strategy stay in ratio).
+fn attributed_keys(state: &GlobalState, ix: usize) -> Vec<(usize, crate::types::StrategyId)> {
+    state
+        .strategy_positions
+        .keys()
+        .filter(|(row, _)| *row == ix)
+        .cloned()
+        .collect()
+}
+
+/// Split: scale per-strategy rows by `factor` and divide the average entry to keep cost basis.
+fn apply_split_attribution(state: &mut GlobalState, ix: usize, factor: Decimal) {
+    for key in attributed_keys(state, ix) {
+        if let Some(qty) = state.strategy_positions.get_mut(&key) {
+            *qty *= factor;
+        }
+    }
+    if let Some(entry) = state.average_entry_price.get_mut(ix) {
+        *entry = entry.map(|price| price / factor);
+    }
+}
+
+/// Stock dividend: add `shares_per_share` per held share to each per-strategy row.
+fn apply_stock_dividend_attribution(state: &mut GlobalState, ix: usize, shares_per_share: Decimal) {
+    for key in attributed_keys(state, ix) {
+        if let Some(qty) = state.strategy_positions.get_mut(&key) {
+            *qty += *qty * shares_per_share;
+        }
     }
 }
 

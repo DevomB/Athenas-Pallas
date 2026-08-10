@@ -66,17 +66,7 @@ impl DataFormat {
 
 /// Parse user-facing asset-class aliases.
 pub fn parse_asset_class(s: &str) -> Result<AssetClass, String> {
-    match s.to_ascii_lowercase().as_str() {
-        "crypto" | "crypto_spot" | "spot" => Ok(AssetClass::Crypto),
-        "equity" | "equities" => Ok(AssetClass::Equity),
-        "forex" | "fx" => Ok(AssetClass::Forex),
-        "future" | "futures" => Ok(AssetClass::Future),
-        "option" | "options" => Ok(AssetClass::Option),
-        "perpetual" | "perp" => Ok(AssetClass::Perpetual),
-        "bond" | "bonds" => Ok(AssetClass::Bond),
-        "hybrid" => Ok(AssetClass::Hybrid),
-        _ => Err(format!("unsupported asset class `{s}`")),
-    }
+    AssetClass::parse(s)
 }
 
 /// Parse an option right.
@@ -330,6 +320,77 @@ struct MetaFields {
 }
 
 fn build_instrument_meta(fields: MetaFields) -> InstrumentMeta {
+    match fields.asset_class {
+        AssetClass::Future => future_meta(fields),
+        AssetClass::Perpetual => perpetual_meta(fields),
+        AssetClass::Option => option_instrument_meta(fields),
+        AssetClass::Bond => bond_meta(fields),
+        _ => spot_meta(fields),
+    }
+}
+
+/// Dated future: multiplier and tick default to exchange-agnostic values (1 point, 0.25 tick).
+fn future_meta(fields: MetaFields) -> InstrumentMeta {
+    let mut meta = InstrumentMeta::future(
+        fields.base,
+        fields.quote,
+        fields.contract_multiplier.unwrap_or(Decimal::ONE),
+        fields.tick_size.unwrap_or(Decimal::new(25, 2)),
+        fields.lot_size,
+        fields.expiry,
+    );
+    meta.margin_initial_rate = fields.margin_initial_rate;
+    meta
+}
+
+/// Perpetual swap: margin defaults to 10% initial when unset.
+fn perpetual_meta(fields: MetaFields) -> InstrumentMeta {
+    InstrumentMeta::perpetual(
+        fields.base,
+        fields.quote,
+        fields.contract_multiplier,
+        fields.margin_initial_rate.or(Some(Decimal::new(1, 1))),
+    )
+}
+
+/// Listed option: incomplete economics default to sentinel values rejected later by
+/// [`validate_instruments`].
+fn option_instrument_meta(fields: MetaFields) -> InstrumentMeta {
+    InstrumentMeta::option_meta(
+        fields.base,
+        fields.quote,
+        OptionContractMeta {
+            contract_multiplier: fields.contract_multiplier.unwrap_or(Decimal::ONE),
+            tick_size: fields.tick_size.unwrap_or(Decimal::new(1, 2)),
+            margin_initial_rate: fields.margin_initial_rate,
+            expiry: fields.expiry.unwrap_or_default(),
+            exercise_style: OptionExerciseStyle::European,
+            kind: fields.option_kind.unwrap_or(OptionKind::Call),
+            strike: fields.option_strike.unwrap_or(Decimal::ZERO),
+            underlying: fields
+                .option_underlying
+                .unwrap_or_else(|| InstrumentId::new("", "")),
+        },
+    )
+}
+
+/// Fixed-income bond: 1000 face, 5% semi-annual coupon defaults.
+fn bond_meta(fields: MetaFields) -> InstrumentMeta {
+    InstrumentMeta::bond(
+        fields.base,
+        fields.quote,
+        fields.contract_multiplier.unwrap_or(Decimal::from(1000u64)),
+        Decimal::new(5, 2),
+        2,
+        fields.expiry,
+    )
+}
+
+/// Spot-style classes (crypto/equity/forex/hybrid): base/quote inventory instruments.
+///
+/// Forex alone defaults a standard 100k lot and one-pip tick; every other class passes the
+/// configured sizes through unchanged.
+fn spot_meta(fields: MetaFields) -> InstrumentMeta {
     let MetaFields {
         base,
         quote,
@@ -339,90 +400,33 @@ fn build_instrument_meta(fields: MetaFields) -> InstrumentMeta {
         contract_multiplier,
         expiry,
         margin_initial_rate,
-        option_kind,
-        option_strike,
-        option_underlying,
+        ..
     } = fields;
-    match asset_class {
-        AssetClass::Future => {
-            let mut meta = InstrumentMeta::future(
-                base,
-                quote,
-                contract_multiplier.unwrap_or(Decimal::ONE),
-                tick_size.unwrap_or(Decimal::new(25, 2)),
-                lot_size,
-                expiry,
-            );
-            meta.margin_initial_rate = margin_initial_rate;
-            meta
-        }
-        AssetClass::Perpetual => InstrumentMeta::perpetual(
-            base,
-            quote,
-            contract_multiplier,
-            margin_initial_rate.or(Some(Decimal::new(1, 1))),
-        ),
-        AssetClass::Option => InstrumentMeta::option_meta(
-            base,
-            quote,
-            OptionContractMeta {
-                contract_multiplier: contract_multiplier.unwrap_or(Decimal::ONE),
-                tick_size: tick_size.unwrap_or(Decimal::new(1, 2)),
-                margin_initial_rate,
-                expiry: expiry.unwrap_or_default(),
-                exercise_style: OptionExerciseStyle::European,
-                kind: option_kind.unwrap_or(OptionKind::Call),
-                strike: option_strike.unwrap_or(Decimal::ZERO),
-                underlying: option_underlying.unwrap_or_else(|| InstrumentId::new("", "")),
-            },
-        ),
-        AssetClass::Bond => InstrumentMeta::bond(
-            base,
-            quote,
-            contract_multiplier.unwrap_or(Decimal::from(1000u64)),
-            Decimal::new(5, 2),
-            2,
-            expiry.clone(),
-        ),
-        AssetClass::Forex => {
-            let lot = lot_size.or(Some(Decimal::from(100_000u64)));
-            InstrumentMeta {
-                base: Asset::new(base),
-                quote: Asset::new(quote),
-                asset_class,
-                lot_size: lot,
-                contract_multiplier,
-                tick_size: tick_size.or(Some(Decimal::new(1, 5))),
-                expiry: expiry.clone(),
-                margin_initial_rate,
-                face_value: None,
-                coupon_rate: None,
-                coupon_payments_per_year: None,
-                maturity: expiry,
-                option_kind: None,
-                option_exercise_style: None,
-                option_strike: None,
-                option_underlying: None,
-            }
-        }
-        _ => InstrumentMeta {
-            base: Asset::new(base),
-            quote: Asset::new(quote),
-            asset_class,
-            lot_size,
-            contract_multiplier,
-            tick_size,
-            expiry: expiry.clone(),
-            margin_initial_rate,
-            face_value: None,
-            coupon_rate: None,
-            coupon_payments_per_year: None,
-            maturity: expiry,
-            option_kind: None,
-            option_exercise_style: None,
-            option_strike: None,
-            option_underlying: None,
-        },
+    let (lot_size, tick_size) = if asset_class == AssetClass::Forex {
+        (
+            lot_size.or(Some(Decimal::from(100_000u64))),
+            tick_size.or(Some(Decimal::new(1, 5))),
+        )
+    } else {
+        (lot_size, tick_size)
+    };
+    InstrumentMeta {
+        base: Asset::new(base),
+        quote: Asset::new(quote),
+        asset_class,
+        lot_size,
+        contract_multiplier,
+        tick_size,
+        expiry: expiry.clone(),
+        margin_initial_rate,
+        face_value: None,
+        coupon_rate: None,
+        coupon_payments_per_year: None,
+        maturity: expiry,
+        option_kind: None,
+        option_exercise_style: None,
+        option_strike: None,
+        option_underlying: None,
     }
 }
 

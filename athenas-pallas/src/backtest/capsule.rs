@@ -12,7 +12,6 @@ use super::config::BacktestConfig;
 use super::report::{BacktestParameters, BacktestReport, DataSourceMetadata};
 use super::source_loader::data_format_name;
 use crate::data::hash::{sha256_bytes, sha256_file};
-use crate::instrument::AssetClass;
 use crate::types::InstrumentId;
 
 /// SHA-256 binding for one data-side `*.manifest.json`.
@@ -108,7 +107,7 @@ impl ResolvedRunConfig {
     fn from_run(cfg: &BacktestConfig, parameters: &BacktestParameters) -> Self {
         Self {
             instrument: cfg.instrument.clone(),
-            asset_class: asset_class_name(cfg.asset_class).into(),
+            asset_class: cfg.asset_class.name().into(),
             data_path: cfg.data_path.display().to_string(),
             data_format: data_format_name(cfg.data_format).into(),
             fee_bps: parameters.fee_bps.clone(),
@@ -132,7 +131,7 @@ impl ResolvedRunConfig {
                 .iter()
                 .map(|extra| ResolvedExtraInstrument {
                     instrument: extra.instrument.clone(),
-                    asset_class: asset_class_name(extra.asset_class).into(),
+                    asset_class: extra.asset_class.name().into(),
                     data_path: extra
                         .data_path
                         .as_ref()
@@ -221,19 +220,29 @@ fn collect_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let file_type = entry.file_type()?;
-            if file_type.is_dir() {
-                if !is_generated_dir(&entry.file_name().to_string_lossy()) {
-                    stack.push(path);
-                }
-            } else if file_type.is_file() && !is_generated_file(&path) {
-                out.push(path);
-            }
+            classify_entry(&entry?, &mut stack, &mut out)?;
         }
     }
     Ok(out)
+}
+
+/// Route one directory entry: descend into source directories, keep source files, skip
+/// generated trees and build artifacts.
+fn classify_entry(
+    entry: &std::fs::DirEntry,
+    stack: &mut Vec<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    let path = entry.path();
+    let file_type = entry.file_type()?;
+    if file_type.is_dir() {
+        if !is_generated_dir(&entry.file_name().to_string_lossy()) {
+            stack.push(path);
+        }
+    } else if file_type.is_file() && !is_generated_file(&path) {
+        out.push(path);
+    }
+    Ok(())
 }
 
 fn is_generated_dir(name: &str) -> bool {
@@ -259,19 +268,6 @@ fn is_generated_file(path: &Path) -> bool {
                     "a" | "dll" | "dylib" | "exe" | "lib" | "o" | "obj" | "pdb" | "pyc" | "so"
                 )
             })
-}
-
-fn asset_class_name(class: AssetClass) -> &'static str {
-    match class {
-        AssetClass::Crypto => "crypto",
-        AssetClass::Equity => "equity",
-        AssetClass::Forex => "forex",
-        AssetClass::Future => "future",
-        AssetClass::Option => "option",
-        AssetClass::Perpetual => "perpetual",
-        AssetClass::Bond => "bond",
-        AssetClass::Hybrid => "hybrid",
-    }
 }
 
 #[cfg(test)]

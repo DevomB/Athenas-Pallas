@@ -128,7 +128,7 @@ impl ExternalStrategy {
                 symbol: instrument.symbol.clone(),
                 base: meta.base.0.to_string(),
                 quote: meta.quote.0.to_string(),
-                asset_class: format!("{:?}", meta.asset_class).to_ascii_lowercase(),
+                asset_class: meta.asset_class.name().to_string(),
                 lot_size: meta.lot_size.map(|value| value.to_string()),
                 tick_size: meta.tick_size.map(|value| value.to_string()),
                 contract_multiplier: meta.contract_multiplier.map(|value| value.to_string()),

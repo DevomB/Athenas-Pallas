@@ -36,6 +36,13 @@ pub fn crypto_fixture_instrument() -> InstrumentId {
     InstrumentId::new("test", "BTCUSDT")
 }
 
+/// Write a throwaway scripted-strategy file under the OS temp dir and return its path.
+pub fn write_temp_script(name: &str, body: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, body).expect("write script");
+    path
+}
+
 /// Spot metadata for [`crypto_fixture_instrument`].
 pub fn crypto_fixture_meta() -> InstrumentMeta {
     InstrumentMeta::spot("BTC", "USDT")

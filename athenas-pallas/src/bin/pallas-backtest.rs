@@ -258,23 +258,7 @@ fn configure_databento(
         return Err("databento manages its cache path; omit --data or --provider".into());
     }
     let fetch = databento_config(args)?;
-    let provider_format = if fetch.schema.is_ohlcv() {
-        DataFormat::Ohlcv
-    } else {
-        DataFormat::Jsonl
-    };
-    if !matches!(data_format, DataFormat::Auto) && data_format != provider_format {
-        return Err(format!(
-            "Databento schema '{}' requires --data-format {} or auto",
-            fetch.schema.as_str(),
-            match provider_format {
-                DataFormat::Ohlcv => "ohlcv",
-                DataFormat::Jsonl => "jsonl",
-                _ => unreachable!(),
-            }
-        )
-        .into());
-    }
+    let provider_format = databento_provider_format(&fetch, data_format)?;
     let planned_path = cache_path(&fetch);
     let result = ensure_cached_csv(&fetch)?;
     if args.estimate_only {
@@ -288,6 +272,49 @@ fn configure_databento(
         );
         return Ok(true);
     }
+    apply_databento_single_symbol(args, cfg, &fetch, result, provider_format)?;
+    if planned_path != cfg.data_path {
+        return Err("internal databento cache path mismatch".into());
+    }
+    Ok(false)
+}
+
+/// Data format implied by the Databento schema; a conflicting explicit `--data-format` errors.
+#[cfg(feature = "databento")]
+fn databento_provider_format(
+    fetch: &athenas_pallas::data::databento::DatabentoFetchConfig,
+    requested: DataFormat,
+) -> Result<DataFormat, Box<dyn std::error::Error>> {
+    let provider_format = if fetch.schema.is_ohlcv() {
+        DataFormat::Ohlcv
+    } else {
+        DataFormat::Jsonl
+    };
+    if !matches!(requested, DataFormat::Auto) && requested != provider_format {
+        return Err(format!(
+            "Databento schema '{}' requires --data-format {} or auto",
+            fetch.schema.as_str(),
+            match provider_format {
+                DataFormat::Ohlcv => "ohlcv",
+                DataFormat::Jsonl => "jsonl",
+                _ => unreachable!(),
+            }
+        )
+        .into());
+    }
+    Ok(provider_format)
+}
+
+/// Point the config at the cached single-symbol data: path, format, optional definitions, and
+/// the `databento:<symbol>` instrument when the user left the default.
+#[cfg(feature = "databento")]
+fn apply_databento_single_symbol(
+    args: &Args,
+    cfg: &mut BacktestConfig,
+    fetch: &athenas_pallas::data::databento::DatabentoFetchConfig,
+    result: athenas_pallas::data::databento::DatabentoCacheResult,
+    provider_format: DataFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
     let symbol = &fetch.symbols[0];
     cfg.data_path = result.cache_path;
     cfg.data_format = provider_format;
@@ -308,10 +335,7 @@ fn configure_databento(
         };
         eprintln!("{action} Databento data at {}", cfg.data_path.display());
     }
-    if planned_path != cfg.data_path {
-        return Err("internal databento cache path mismatch".into());
-    }
-    Ok(false)
+    Ok(())
 }
 
 #[cfg(feature = "databento")]

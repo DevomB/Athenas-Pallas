@@ -28,6 +28,37 @@ pub enum AssetClass {
     Hybrid,
 }
 
+impl AssetClass {
+    /// Canonical lowercase name (wire format for reports and strategy protocol).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Crypto => "crypto",
+            Self::Equity => "equity",
+            Self::Forex => "forex",
+            Self::Future => "future",
+            Self::Option => "option",
+            Self::Perpetual => "perpetual",
+            Self::Bond => "bond",
+            Self::Hybrid => "hybrid",
+        }
+    }
+
+    /// Parse user-facing asset-class aliases.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "crypto" | "crypto_spot" | "spot" => Ok(Self::Crypto),
+            "equity" | "equities" => Ok(Self::Equity),
+            "forex" | "fx" => Ok(Self::Forex),
+            "future" | "futures" => Ok(Self::Future),
+            "option" | "options" => Ok(Self::Option),
+            "perpetual" | "perp" => Ok(Self::Perpetual),
+            "bond" | "bonds" => Ok(Self::Bond),
+            "hybrid" => Ok(Self::Hybrid),
+            _ => Err(format!("unsupported asset class `{s}`")),
+        }
+    }
+}
+
 /// Supported option exercise conventions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptionExerciseStyle {

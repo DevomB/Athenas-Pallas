@@ -268,16 +268,12 @@ impl InstrumentConfig {
         if self.expiry.is_some() {
             config.expiry = self.expiry;
         }
-        if let Some(value) = self.option_kind {
-            config.option_kind = Some(parse_option_kind(&value).map_err(crate::Error::Invalid)?);
-        }
-        if let Some(value) = self.option_strike {
-            config.option_strike = Some(value.positive("instrument.option_strike")?);
-        }
-        if let Some(value) = self.option_underlying {
-            config.option_underlying =
-                Some(super::config::parse_instrument(&value).map_err(crate::Error::Invalid)?);
-        }
+        apply_option_economics(
+            config,
+            self.option_kind,
+            self.option_strike,
+            self.option_underlying,
+        )?;
         if self.base_asset.is_some() {
             config.base_asset = self.base_asset;
         }
@@ -288,53 +284,92 @@ impl InstrumentConfig {
     }
 }
 
+/// Parsed option right/strike/underlying; completeness is enforced later by instrument
+/// validation, not here.
+fn apply_option_economics(
+    config: &mut BacktestConfig,
+    kind: Option<String>,
+    strike: Option<DecimalValue>,
+    underlying: Option<String>,
+) -> crate::Result<()> {
+    if let Some(value) = kind {
+        config.option_kind = Some(parse_option_kind(&value).map_err(crate::Error::Invalid)?);
+    }
+    if let Some(value) = strike {
+        config.option_strike = Some(value.positive("instrument.option_strike")?);
+    }
+    if let Some(value) = underlying {
+        config.option_underlying =
+            Some(super::config::parse_instrument(&value).map_err(crate::Error::Invalid)?);
+    }
+    Ok(())
+}
+
 impl RunConfig {
-    fn apply(self, config: &mut BacktestConfig, base_dir: Option<&Path>) -> crate::Result<()> {
+    fn apply(mut self, config: &mut BacktestConfig, base_dir: Option<&Path>) -> crate::Result<()> {
         apply_timing(config, &self)?;
-        if let Some(path) = self.data {
+        if let Some(path) = self.data.take() {
             config.data_path = resolve_path(base_dir, &path);
         }
-        if let Some(value) = self.data_format {
+        if let Some(value) = self.data_format.take() {
             config.data_format = parse_data_format(&value).map_err(crate::Error::Invalid)?;
         }
         apply_costs(
             config,
-            self.fee_bps,
-            self.slippage_bps,
-            self.half_spread_bps,
+            self.fee_bps.take(),
+            self.slippage_bps.take(),
+            self.half_spread_bps.take(),
         )?;
-        if let Some(value) = self.buy_and_hold_qty {
+        if let Some(value) = self.buy_and_hold_qty.take() {
             config.buy_and_hold_qty = Some(value.positive("backtest.buy_and_hold_qty")?);
         }
-        apply_paths(config, base_dir, self.output, self.strategy, self.python);
+        apply_paths(
+            config,
+            base_dir,
+            self.output.take(),
+            self.strategy.take(),
+            self.python.take(),
+        );
         if let Some(value) = self.record_equity_curve {
             config.record_equity_curve = value;
         }
+        self.apply_risk_limits(config)?;
+        self.apply_fee_schedule(config)?;
+        Ok(())
+    }
+
+    /// Range-checked risk knobs: risk-free rate, position/loss caps, margin rate.
+    fn apply_risk_limits(&mut self, config: &mut BacktestConfig) -> crate::Result<()> {
         if let Some(value) = self.risk_free_annual {
             if !value.is_finite() {
                 return Err(invalid("backtest.risk_free_annual", "must be finite"));
             }
             config.risk_free_annual = value;
         }
-        if let Some(value) = self.max_position_abs {
+        if let Some(value) = self.max_position_abs.take() {
             config.max_position_abs = Some(value.positive("backtest.max_position_abs")?);
         }
-        if let Some(value) = self.max_daily_loss_quote {
+        if let Some(value) = self.max_daily_loss_quote.take() {
             config.max_daily_loss_quote = Some(value.positive("backtest.max_daily_loss_quote")?);
         }
-        if let Some(value) = self.margin_initial_rate {
+        if let Some(value) = self.margin_initial_rate.take() {
             config.margin_initial_rate = Some(value.rate("backtest.margin_initial_rate")?);
         }
-        if let Some(value) = self.fee_schedule {
+        Ok(())
+    }
+
+    /// Named fee schedule plus maker/taker rates and the bar-participation cap.
+    fn apply_fee_schedule(&mut self, config: &mut BacktestConfig) -> crate::Result<()> {
+        if let Some(value) = self.fee_schedule.take() {
             config.fee_schedule = value;
         }
-        if let Some(value) = self.maker_fee_bps {
+        if let Some(value) = self.maker_fee_bps.take() {
             config.maker_fee_bps = Some(value.nonnegative("backtest.maker_fee_bps")?);
         }
-        if let Some(value) = self.taker_fee_bps {
+        if let Some(value) = self.taker_fee_bps.take() {
             config.taker_fee_bps = Some(value.nonnegative("backtest.taker_fee_bps")?);
         }
-        if let Some(value) = self.max_bar_participation {
+        if let Some(value) = self.max_bar_participation.take() {
             config.max_bar_participation = Some(value.positive("backtest.max_bar_participation")?);
         }
         Ok(())

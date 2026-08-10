@@ -123,60 +123,48 @@ impl GlobalState {
     }
 
     /// Apply a market event (read-only book/trade updates).
+    ///
+    /// Events for instruments outside the registry are ignored.
     pub fn apply_market(&mut self, event: &MarketEvent) {
-        match event {
-            MarketEvent::Trade {
-                instrument,
-                ts,
-                price,
-                ..
-            } => {
-                if let Some(ix) = self.ix_of(instrument) {
-                    self.apply_trade_price(ix, *ts, *price);
-                }
-            }
-            MarketEvent::BookL1 {
-                instrument,
-                ts,
-                bid,
-                ask,
-                ..
-            } => {
-                if let Some(ix) = self.ix_of(instrument) {
-                    self.apply_quote(ix, *ts, *bid, *ask);
-                }
-            }
-            MarketEvent::BookL2Snapshot(snapshot) => {
-                if let Some(ix) = self.ix_of(&snapshot.instrument) {
-                    self.apply_l2_snapshot(ix, snapshot);
-                }
-            }
-            MarketEvent::BookMbo(event) => {
-                if let Some(ix) = self.ix_of(&event.instrument) {
-                    self.apply_l3_event(ix, event);
-                }
-            }
+        let instrument = match event {
+            MarketEvent::Trade { instrument, .. }
+            | MarketEvent::BookL1 { instrument, .. }
+            | MarketEvent::Bar { instrument, .. } => instrument,
+            MarketEvent::BookL2Snapshot(snapshot) => &snapshot.instrument,
+            MarketEvent::BookMbo(event) => &event.instrument,
             MarketEvent::Status(_)
             | MarketEvent::AuctionImbalance(_)
-            | MarketEvent::Statistic(_) => {}
+            | MarketEvent::Statistic(_) => return,
+        };
+        let Some(ix) = self.ix_of(instrument) else {
+            return;
+        };
+        self.apply_market_at(ix, event);
+    }
+
+    /// Apply `event` to the already-resolved registry slot `ix`.
+    fn apply_market_at(&mut self, ix: usize, event: &MarketEvent) {
+        match event {
+            MarketEvent::Trade { ts, price, .. } => self.apply_trade_price(ix, *ts, *price),
+            MarketEvent::BookL1 { ts, bid, ask, .. } => self.apply_quote(ix, *ts, *bid, *ask),
+            MarketEvent::BookL2Snapshot(snapshot) => self.apply_l2_snapshot(ix, snapshot),
+            MarketEvent::BookMbo(event) => self.apply_l3_event(ix, event),
             MarketEvent::Bar {
-                instrument,
                 ts,
                 high,
                 low,
                 close,
                 volume,
                 ..
-            } => {
-                if let Some(ix) = self.ix_of(instrument) {
-                    self.apply_completed_bar(
-                        ix,
-                        *ts,
-                        (*high, *low, *close, *volume),
-                        self.synthetic_half_spread_bps,
-                    );
-                }
-            }
+            } => self.apply_completed_bar(
+                ix,
+                *ts,
+                (*high, *low, *close, *volume),
+                self.synthetic_half_spread_bps,
+            ),
+            MarketEvent::Status(_)
+            | MarketEvent::AuctionImbalance(_)
+            | MarketEvent::Statistic(_) => {}
         }
     }
 

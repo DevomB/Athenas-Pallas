@@ -8,9 +8,9 @@ use athenas_pallas::backtest::{
 use athenas_pallas::instrument::{AssetClass, InstrumentMeta};
 use athenas_pallas::strategy::ExternalStrategy;
 use athenas_pallas::types::Asset;
+use common::write_temp_script;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
 
 fn sample_csv() -> PathBuf {
@@ -35,12 +35,6 @@ fn cfg() -> BacktestConfig {
         python_exe: "python".into(),
         ..BacktestConfig::default()
     }
-}
-
-fn write_temp_script(name: &str, body: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(name);
-    fs::write(&path, body).expect("write script");
-    path
 }
 
 #[test]
@@ -111,11 +105,9 @@ time.sleep(30)
     assert!(msg.contains("timeout") || msg.contains("exited"));
 }
 
-#[test]
-fn versioned_protocol_reports_fills_and_flattens_on_finish() {
-    let script = write_temp_script(
-        "pallas_protocol_v2.py",
-        r#"
+/// Scenario: v2 handshake context checks, one tagged entry order with diagnostics, flatten on
+/// the finish message.
+const PROTOCOL_V2_SCRIPT: &str = r#"
 import json, sys
 init = json.loads(sys.stdin.readline())
 assert init["protocol_version"] == 2
@@ -161,14 +153,11 @@ while True:
             "msg": "intents", "seq": message["seq"], "intents": [], "flatten": True
         }) + "\n")
         sys.stdout.flush()
-"#,
-    );
+"#;
 
-    let mut config = cfg();
-    config
-        .strategy_parameters
-        .insert("window".into(), 20.into());
-    config.extra_instruments.push(ExtraInstrument {
+/// Registered-but-unreplayed equity leg so the handshake carries two instruments.
+fn equity_extra_aapl() -> ExtraInstrument {
+    ExtraInstrument {
         instrument: athenas_pallas::types::InstrumentId::new("nasdaq", "AAPL"),
         asset_class: AssetClass::Equity,
         lot_size: Some(Decimal::ONE),
@@ -181,7 +170,17 @@ while True:
         option_underlying: None,
         data_path: None,
         data_format: None,
-    });
+    }
+}
+
+#[test]
+fn versioned_protocol_reports_fills_and_flattens_on_finish() {
+    let script = write_temp_script("pallas_protocol_v2.py", PROTOCOL_V2_SCRIPT);
+    let mut config = cfg();
+    config
+        .strategy_parameters
+        .insert("window".into(), 20.into());
+    config.extra_instruments.push(equity_extra_aapl());
 
     let report = run_external_backtest(&config, &script).expect("versioned protocol run");
 
