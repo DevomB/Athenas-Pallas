@@ -4,12 +4,13 @@ mod common;
 
 use athenas_pallas::backtest::BuyAndHold;
 use athenas_pallas::dispatch_event_sync;
+use athenas_pallas::events::EquityPoint;
 use athenas_pallas::events::Event;
 use athenas_pallas::execution::{PaperConfig, PaperExecution};
+use athenas_pallas::instrument::{ExchangeId, Symbol};
 use athenas_pallas::metrics::summarize;
 use athenas_pallas::risk::{PauseCheck, RiskEngine};
 use athenas_pallas::state::{GlobalState, InstrumentRegistry};
-use athenas_pallas::types::{EquityPoint, ExchangeId, Symbol};
 use athenas_pallas::{default_tick_size, BarSeries, BarSeriesSource, HistoricalSource};
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
@@ -21,10 +22,13 @@ fn csv_replay_buy_and_hold() {
     instruments.insert(instrument.clone(), common::crypto_fixture_meta());
     let mut balances = std::collections::HashMap::new();
     balances.insert(
-        athenas_pallas::types::Asset("USDT".into()),
+        athenas_pallas::instrument::Asset("USDT".into()),
         Decimal::new(10_000, 0),
     );
-    balances.insert(athenas_pallas::types::Asset("BTC".into()), Decimal::ZERO);
+    balances.insert(
+        athenas_pallas::instrument::Asset("BTC".into()),
+        Decimal::ZERO,
+    );
 
     let registry = InstrumentRegistry::from_instruments(instruments);
     let mut state = GlobalState::new(registry, balances);

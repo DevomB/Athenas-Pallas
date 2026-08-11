@@ -5,9 +5,9 @@ mod common;
 use athenas_pallas::backtest::{
     run_external_backtest, BacktestConfig, BacktestRunner, DataFormat, ExtraInstrument,
 };
+use athenas_pallas::instrument::Asset;
 use athenas_pallas::instrument::{AssetClass, InstrumentMeta};
 use athenas_pallas::strategy::ExternalStrategy;
-use athenas_pallas::types::Asset;
 use common::write_temp_script;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
@@ -153,7 +153,7 @@ while True:
 /// Registered-but-unreplayed equity leg so the handshake carries two instruments.
 fn equity_extra_aapl() -> ExtraInstrument {
     ExtraInstrument {
-        instrument: athenas_pallas::types::InstrumentId::new("nasdaq", "AAPL"),
+        instrument: athenas_pallas::instrument::InstrumentId::new("nasdaq", "AAPL"),
         asset_class: AssetClass::Equity,
         lot_size: Some(Decimal::ONE),
         tick_size: Some(Decimal::new(1, 2)),

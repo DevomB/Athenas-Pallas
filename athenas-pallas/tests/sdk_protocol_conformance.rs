@@ -5,11 +5,12 @@
 //! enum-string drift fail here before a silent golden-metric coincidence can hide them.
 
 use athenas_pallas::events::{Event, MarketEvent};
+use athenas_pallas::events::{OrderType, Side};
+use athenas_pallas::instrument::InstrumentId;
 use athenas_pallas::strategy::protocol::{
     intents_to_orders, EventMsg, FinishMsg, InitMsg, InstrumentInfo, InstrumentSnapshot,
     IntentsMsg, ReadyMsg, ShutdownMsg, StrategySnapshot, PROTOCOL_VERSION,
 };
-use athenas_pallas::types::{InstrumentId, OrderType, Side};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};

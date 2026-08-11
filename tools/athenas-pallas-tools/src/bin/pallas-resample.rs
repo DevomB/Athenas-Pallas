@@ -260,7 +260,7 @@ fn policy_path(output: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use athenas_pallas::types::InstrumentId;
+    use athenas_pallas::instrument::InstrumentId;
     use time::macros::datetime;
 
     fn trade(ts: OffsetDateTime, price: i64, qty: i64) -> Event {

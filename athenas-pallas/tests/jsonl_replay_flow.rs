@@ -4,12 +4,12 @@ mod common;
 
 use athenas_pallas::backtest::read_events_jsonl;
 use athenas_pallas::execution::{PaperConfig, PaperExecution};
+use athenas_pallas::instrument::Asset;
 use athenas_pallas::instrument::InstrumentRegistry;
 use athenas_pallas::replay_events_sync;
 use athenas_pallas::risk::{PauseCheck, RiskEngine};
 use athenas_pallas::state::GlobalState;
 use athenas_pallas::strategy::NoopStrategy;
-use athenas_pallas::types::Asset;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::fs::File;

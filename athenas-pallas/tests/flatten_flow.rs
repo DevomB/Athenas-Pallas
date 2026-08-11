@@ -2,11 +2,12 @@
 
 use athenas_pallas::dispatch_event_sync;
 use athenas_pallas::events::{AccountEvent, ControlEvent, Event, MarketEvent, OrderIntent};
+use athenas_pallas::events::{OrderId, OrderStatus, OrderType, Side};
 use athenas_pallas::execution::{PaperConfig, PaperExecution};
+use athenas_pallas::instrument::{Asset, InstrumentId};
 use athenas_pallas::risk::{PauseCheck, RiskEngine};
 use athenas_pallas::state::{GlobalState, InstrumentMeta, InstrumentRegistry};
 use athenas_pallas::strategy::{Strategy, StrategyContext};
-use athenas_pallas::types::{Asset, InstrumentId, OrderId, OrderStatus, OrderType, Side};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use time::OffsetDateTime;

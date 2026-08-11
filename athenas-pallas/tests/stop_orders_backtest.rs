@@ -3,12 +3,13 @@
 use athenas_pallas::backtest::{BacktestConfig, BacktestRunner, DataFormat};
 use athenas_pallas::dispatch_replay_sync;
 use athenas_pallas::events::{Event, MarketEvent, OrderIntent, OrderIntentSource};
+use athenas_pallas::events::{OrderType, Side};
 use athenas_pallas::execution::{PaperConfig, PaperExecution};
+use athenas_pallas::instrument::{Asset, InstrumentId};
 use athenas_pallas::instrument::{InstrumentMeta, InstrumentRegistry};
 use athenas_pallas::risk::RiskEngine;
 use athenas_pallas::state::GlobalState;
 use athenas_pallas::strategy::{Strategy, StrategyContext};
-use athenas_pallas::types::{Asset, InstrumentId, OrderType, Side};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::io::Write;
@@ -43,7 +44,7 @@ impl Strategy for FirstBarMarket {
             price: None,
             stop_price: None,
             qty: self.qty,
-            client_order_id: Some(athenas_pallas::types::ClientOrderId("entry-1".into())),
+            client_order_id: Some(athenas_pallas::events::ClientOrderId("entry-1".into())),
             oco_group: None,
             source: OrderIntentSource::User,
             strategy_id: None,
@@ -94,7 +95,7 @@ fn stop_market_triggers_when_high_crosses_stop() {
     let instrument = InstrumentId::new("test", "BTCUSDT");
     let mut balances = HashMap::new();
     balances.insert(
-        athenas_pallas::types::Asset("USDT".into()),
+        athenas_pallas::instrument::Asset("USDT".into()),
         Decimal::from(10_000u64),
     );
 
@@ -128,7 +129,7 @@ fn two_bar_config(name: &str) -> (BacktestConfig, InstrumentId) {
 
     let instrument = InstrumentId::new("test", "ABC");
     let balances = HashMap::from([(
-        athenas_pallas::types::Asset("USD".into()),
+        athenas_pallas::instrument::Asset("USD".into()),
         Decimal::from(10_000u64),
     )]);
     let config = BacktestConfig {

@@ -2,10 +2,10 @@ use athenas_pallas::backtest::{run_backtest, BacktestConfig, BuyAndHold, DataFor
 use athenas_pallas::dispatch_event_sync;
 use athenas_pallas::dispatch_replay_sync;
 use athenas_pallas::execution::{PaperConfig, PaperExecution};
+use athenas_pallas::instrument::{Asset, ExchangeId, InstrumentId, Symbol};
 use athenas_pallas::risk::{PauseCheck, RiskEngine};
 use athenas_pallas::state::{GlobalState, InstrumentRegistry};
 use athenas_pallas::strategy::NoopStrategy;
-use athenas_pallas::types::{Asset, ExchangeId, InstrumentId, Symbol};
 use athenas_pallas::{default_tick_size, BarSeries, BarSeriesSource, HistoricalSource};
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use rust_decimal::Decimal;
