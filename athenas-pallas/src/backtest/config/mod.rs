@@ -272,6 +272,9 @@ pub struct BacktestConfig {
     /// Equity short-selling policy (disabled by default; `[short_selling]` in TOML or
     /// `--short-selling` on the CLI).
     pub short_selling: crate::execution::ShortSellingPolicy,
+    /// Listed-option run policies (`[options]` in TOML): exercise-shortfall fallback and
+    /// the explicit early-assignment schedule.
+    pub options: crate::execution::OptionsPolicy,
 }
 
 impl std::fmt::Debug for BacktestConfig {
@@ -330,6 +333,7 @@ impl Default for BacktestConfig {
             oco_trigger: crate::execution::OcoTrigger::FullFill,
             day_expiry: DayExpiryMode::DayUtc,
             short_selling: crate::execution::ShortSellingPolicy::default(),
+            options: crate::execution::OptionsPolicy::default(),
         }
     }
 }
@@ -580,15 +584,6 @@ pub fn validate_instruments(
             continue;
         }
         validate_option_economics(instrument, meta)?;
-        // Metadata-level acceptance covers both exercise styles; American EXECUTION paths
-        // (early exercise / scheduled assignment) have not shipped yet, so replay fails
-        // closed rather than silently treating an American contract as European.
-        if meta.option_exercise_style == Some(OptionExerciseStyle::American) {
-            return Err(crate::Error::Invalid(format!(
-                "option {instrument}: American exercise execution is not yet supported; \
-                 configure option_exercise_style = \"european\""
-            )));
-        }
         let underlying = meta.option_underlying.as_ref().ok_or_else(|| {
             crate::Error::Invalid(format!("option {instrument} requires option_underlying"))
         })?;
@@ -600,6 +595,45 @@ pub fn validate_instruments(
         if !sources.contains(instrument) || !sources.contains(underlying) {
             return Err(crate::Error::Invalid(format!(
                 "option {instrument} and underlying {underlying} both require replay data"
+            )));
+        }
+        // Physical delivery moves base inventory and quote cash on the underlying row;
+        // margin-regime rows (futures/perps) have no base inventory to deliver.
+        if meta.option_settlement == Some(OptionSettlement::Physical)
+            && instruments.get(underlying).is_some_and(|u| {
+                matches!(u.asset_class, AssetClass::Future | AssetClass::Perpetual)
+            })
+        {
+            return Err(crate::Error::Invalid(format!(
+                "option {instrument}: physical settlement requires a cash-regime underlying; \
+                 {underlying} is margin-regime (use settlement = \"cash\")"
+            )));
+        }
+    }
+    validate_assignment_schedule(config, instruments)
+}
+
+/// `[[options.assignments]]` rows must target registered American options: European
+/// contracts cannot be assigned before expiry, and a row naming a non-option is dead
+/// configuration masking an intent mismatch.
+fn validate_assignment_schedule(
+    config: &BacktestConfig,
+    instruments: &HashMap<InstrumentId, InstrumentMeta>,
+) -> crate::Result<()> {
+    for assignment in &config.options.assignments {
+        let meta = instruments.get(&assignment.instrument).ok_or_else(|| {
+            crate::Error::Invalid(format!(
+                "options.assignments: {} is not a registered instrument",
+                assignment.instrument
+            ))
+        })?;
+        if meta.asset_class != AssetClass::Option
+            || meta.option_exercise_style != Some(OptionExerciseStyle::American)
+        {
+            return Err(crate::Error::Invalid(format!(
+                "options.assignments: {} must be a registered American option \
+                 (early assignment cannot happen on European contracts)",
+                assignment.instrument
             )));
         }
     }
@@ -826,11 +860,24 @@ mod tests {
         });
         validate_instruments(&config, &instruments).unwrap();
 
+        // Both exercise styles pass metadata validation (American execution shipped).
         instruments.get_mut(&option).unwrap().option_exercise_style =
             Some(OptionExerciseStyle::American);
-        let error = validate_instruments(&config, &instruments).unwrap_err();
+        validate_instruments(&config, &instruments).unwrap();
+
+        // An assignment schedule row must target a registered American option.
+        let mut scheduled = config.clone();
+        scheduled
+            .options
+            .assignments
+            .push(crate::execution::ScheduledAssignment {
+                instrument: InstrumentId::new("test", "SPY"),
+                date: time::macros::date!(2024 - 06 - 03),
+                qty: Decimal::ONE,
+            });
+        let error = validate_instruments(&scheduled, &instruments).unwrap_err();
         assert!(error
             .to_string()
-            .contains("American exercise execution is not yet supported"));
+            .contains("must be a registered American option"));
     }
 }

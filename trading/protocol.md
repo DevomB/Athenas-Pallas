@@ -198,8 +198,19 @@ Each `intents` entry is one of four kinds, discriminated by the optional `kind` 
   group, time-in-force, reduce-only, strategy id; `qty` defaults to the target's remaining
   quantity). The successor's order updates carry `replaces` lineage back to the canceled order.
   An unknown or ambiguous target is a protocol error.
-- **exercise** — `{"kind": "exercise", "instrument": ..., "qty": ...}`: RESERVED for the
-  options phase; parsed but rejected with a clear error until then.
+- **exercise** — `{"kind": "exercise", "instrument": ..., "qty": ...}` (ACTIVE; formerly
+  reserved — its activation is additive within v3, no version bump): exercise `qty`
+  contracts of a **long American** option position immediately. The engine validates the
+  request when applying it and fails the run with a clear error on a European contract, an
+  expired contract (state time at or past `expiry_ts`), a long position smaller than
+  `qty`, or an unpriceable underlying. Settlement follows the contract's declared terms:
+  cash pays intrinsic (`american_cash_intrinsic` cash-flow model), physical moves the
+  deliverable underlying at the strike (`option_exercise_physical` fills), with the named
+  `cash_settle_intrinsic` fallback when the delivery leg cannot be funded or sourced.
+  Early **assignment** of short American options happens only via the engine-side
+  `[[options.assignments]]` TOML schedule — there is no behavioral assignment model, and
+  shorts without a schedule are never assigned before expiry (at-expiry assignment is
+  automatic and mirrors the holder's threshold decision).
 
 Orders sharing a non-null `oco_group` are one-cancels-other siblings: the first fill cancels the
 remaining working siblings.

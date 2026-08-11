@@ -11,7 +11,9 @@ use super::{
     ExtraInstrument, OptionEconomics,
 };
 use crate::backtest::corp_actions::{CorpAction, CorpActionKind};
-use crate::execution::{BorrowRecall, BorrowTerms, ShortMarginModel};
+use crate::execution::{
+    BorrowRecall, BorrowTerms, ExerciseShortfallPolicy, ScheduledAssignment, ShortMarginModel,
+};
 use crate::instrument::{Asset, InstrumentId};
 
 #[derive(Default, Deserialize)]
@@ -28,6 +30,51 @@ struct FileConfig {
     roll_policy: Option<crate::instrument::DatedFuturesRollPolicy>,
     orders: Option<OrdersConfig>,
     short_selling: Option<ShortSellingConfig>,
+    options: Option<OptionsConfig>,
+}
+
+/// `[options]` table: listed-option run policies.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct OptionsConfig {
+    /// Only `cash_settle_intrinsic` is supported; any other value is an error.
+    exercise_shortfall: Option<String>,
+    /// Explicit early-assignment schedule (`[[options.assignments]]`).
+    assignments: Option<Vec<AssignmentConfig>>,
+}
+
+/// One `[[options.assignments]]` row.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssignmentConfig {
+    /// `exchange:symbol`
+    instrument: String,
+    /// `YYYY-MM-DD`
+    date: String,
+    qty: DecimalValue,
+}
+
+impl OptionsConfig {
+    fn apply(self, config: &mut BacktestConfig) -> crate::Result<()> {
+        if let Some(value) = self.exercise_shortfall {
+            config.options.exercise_shortfall = ExerciseShortfallPolicy::parse(&value)
+                .map_err(|error| invalid("options.exercise_shortfall", &error))?;
+        }
+        if let Some(rows) = self.assignments {
+            config.options.assignments = rows
+                .into_iter()
+                .map(|row| {
+                    Ok(ScheduledAssignment {
+                        instrument: super::parse_instrument(&row.instrument)
+                            .map_err(crate::Error::Invalid)?,
+                        date: parse_config_date("options.assignments.date", &row.date)?,
+                        qty: row.qty.positive("options.assignments.qty")?,
+                    })
+                })
+                .collect::<crate::Result<_>>()?;
+        }
+        Ok(())
+    }
 }
 
 /// `[short_selling]` table: equity short-selling policy (fails closed on missing economics).
@@ -528,6 +575,9 @@ impl FileConfig {
         }
         if let Some(short_selling) = self.short_selling {
             short_selling.apply(config)?;
+        }
+        if let Some(options) = self.options {
+            options.apply(config)?;
         }
         Ok(())
     }

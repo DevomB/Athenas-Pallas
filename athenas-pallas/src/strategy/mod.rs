@@ -37,6 +37,9 @@ pub enum StrategyControl {
     CancelAll,
     /// Cancel every working order and close all positions at market.
     Flatten,
+    /// Exercise `qty` contracts of a long American option position immediately (settles
+    /// per the contract's cash/physical terms; invalid requests are hard errors).
+    Exercise(InstrumentId, Decimal),
 }
 
 impl StrategyContext<'_> {

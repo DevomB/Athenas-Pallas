@@ -61,10 +61,15 @@ pallas::Response on_event(const pallas::Ctx& ctx, const pallas::Event& event) {
     replace.qty = "0.02";
     replace.price = "40200";
 
+    pallas::ExerciseIntent exercise;
+    exercise.instrument = pallas::InstrumentRef{"cboe", "SPY_C500"};
+    exercise.qty = "1";
+
     pallas::Response response;
     response.intents.push_back(std::move(intent));
     response.cancels.push_back(std::move(cancel));
     response.replaces.push_back(std::move(replace));
+    response.exercises.push_back(std::move(exercise));
     response.cancel_client_order_ids.push_back("stale-1");
     response.diagnostics_json =
         "{\"sdk\":\"cpp\",\"bar_close\":" + std::to_string(bar->close) + "}";

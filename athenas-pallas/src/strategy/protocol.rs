@@ -226,7 +226,7 @@ pub struct ReplaceJson {
     pub stop_price: Option<String>,
 }
 
-/// RESERVED `exercise` intent for the options phase; parsed but rejected until then.
+/// `exercise` intent: exercise `qty` contracts of a long American option immediately.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExerciseJson {
     #[serde(default = "kind_exercise")]
@@ -250,7 +250,7 @@ fn kind_exercise() -> String {
 }
 
 /// One element of [`IntentsMsg::intents`]: an order placement (no `kind` field or
-/// `"kind": "order"`), a targeted cancel, a cancel/replace, or the reserved exercise.
+/// `"kind": "order"`), a targeted cancel, a cancel/replace, or an American early exercise.
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum ActionJson {
@@ -452,7 +452,9 @@ pub struct StrategyActions {
 /// (the same paths as the top-level `cancel_order_ids` / `cancel_client_order_ids` fields);
 /// `replace` resolves its target against the working orders in `state` and becomes
 /// [`StrategyControl::ReplaceOrder`] with a successor intent inheriting every unoverridden
-/// field from the target. Reserved kinds (`exercise`, `leg_group`) are rejected here.
+/// field from the target; `exercise` becomes [`StrategyControl::Exercise`] (long American
+/// options only — the engine validates style, position, and expiry when applying it).
+/// The reserved `leg_group` order field is still rejected here.
 pub fn actions_to_commands(
     state: &crate::state::GlobalState,
     actions: Vec<ActionJson>,
@@ -463,15 +465,25 @@ pub fn actions_to_commands(
             ActionJson::Order(intent) => out.orders.push(intent_to_order(intent)?),
             ActionJson::Cancel(cancel) => out.controls.push(cancel_to_control(cancel)?),
             ActionJson::Replace(replace) => out.controls.push(replace_to_control(state, replace)?),
-            ActionJson::Exercise(_) => {
-                return Err(crate::events::Error::Invalid(
-                    "exercise intents are reserved for the options phase and not yet supported"
-                        .into(),
-                ))
+            ActionJson::Exercise(exercise) => {
+                out.controls.push(exercise_to_control(exercise)?);
             }
         }
     }
     Ok(out)
+}
+
+fn exercise_to_control(exercise: ExerciseJson) -> crate::Result<StrategyControl> {
+    let qty: Decimal = exercise
+        .qty
+        .parse()
+        .map_err(|_| crate::events::Error::Invalid(format!("bad exercise qty {}", exercise.qty)))?;
+    if qty <= Decimal::ZERO {
+        return Err(crate::events::Error::Invalid(
+            "exercise qty must be positive".into(),
+        ));
+    }
+    Ok(StrategyControl::Exercise(exercise.instrument, qty))
 }
 
 fn cancel_to_control(cancel: CancelJson) -> crate::Result<StrategyControl> {
@@ -752,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn reserved_leg_group_and_exercise_are_rejected() {
+    fn reserved_leg_group_rejected_and_exercise_maps_to_control() {
         let mut intent = sample_intent();
         intent.leg_group = Some("condor-1".into());
         let error = intents_to_orders(vec![intent]).unwrap_err().to_string();
@@ -760,13 +772,24 @@ mod tests {
 
         let (state, _) = state_with_resting_limit();
         let exercise: ActionJson = serde_json::from_str(
-            r#"{"kind":"exercise","instrument":{"exchange":"test","symbol":"BTCUSDT"},"qty":"1"}"#,
+            r#"{"kind":"exercise","instrument":{"exchange":"test","symbol":"BTCUSDT"},"qty":"2"}"#,
         )
         .unwrap();
-        let error = actions_to_commands(&state, vec![exercise])
+        let actions = actions_to_commands(&state, vec![exercise]).unwrap();
+        assert!(matches!(
+            &actions.controls[0],
+            StrategyControl::Exercise(instrument, qty)
+                if *instrument == InstrumentId::new("test", "BTCUSDT") && *qty == Decimal::from(2u64)
+        ));
+
+        let bad_qty: ActionJson = serde_json::from_str(
+            r#"{"kind":"exercise","instrument":{"exchange":"test","symbol":"BTCUSDT"},"qty":"0"}"#,
+        )
+        .unwrap();
+        let error = actions_to_commands(&state, vec![bad_qty])
             .unwrap_err()
             .to_string();
-        assert!(error.contains("exercise intents are reserved"), "{error}");
+        assert!(error.contains("exercise qty must be positive"), "{error}");
     }
 
     #[test]

@@ -430,37 +430,7 @@ fn apply_databento_definition(
     cfg: &mut BacktestConfig,
     definition: athenas_pallas::data::databento::DatabentoInstrumentDefinition,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use athenas_pallas::backtest::config::parse_option_kind;
-
-    if definition.option_kind.is_some() {
-        return Err(athenas_pallas::Error::Invalid(
-            "Databento option definitions do not identify exercise style; replay requires explicit verified European-option metadata".into(),
-        )
-        .into());
-    }
-    cfg.asset_class = parse_asset_class(&definition.asset_class)?;
-    cfg.instrument =
-        athenas_pallas::types::InstrumentId::new("databento", definition.raw_symbol.clone());
-    cfg.base_asset = Some(definition.raw_symbol);
-    cfg.quote_asset = Some(definition.currency);
-    cfg.tick_size = Some(definition.tick_size.parse()?);
-    cfg.lot_size = Some(definition.lot_size.parse()?);
-    cfg.contract_multiplier = definition
-        .contract_multiplier
-        .map(|value| value.parse())
-        .transpose()?;
-    cfg.expiry = definition.expiration;
-    cfg.option.kind = definition
-        .option_kind
-        .map(|value| parse_option_kind(&value).map_err(athenas_pallas::Error::Invalid))
-        .transpose()?;
-    cfg.option.strike = definition
-        .option_strike
-        .map(|value| value.parse())
-        .transpose()?;
-    cfg.option.underlying = definition
-        .option_underlying
-        .map(|symbol| athenas_pallas::types::InstrumentId::new("databento", symbol));
+    athenas_pallas::data::databento::apply_definition_to_config(cfg, definition)?;
     Ok(())
 }
 

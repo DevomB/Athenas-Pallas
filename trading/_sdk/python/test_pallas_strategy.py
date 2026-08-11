@@ -83,6 +83,7 @@ run(lambda ctx, event: [])
         from pallas_strategy import (
             PROTOCOL_VERSION,
             cancel_intent,
+            exercise_intent,
             is_partially_filled,
             order_intent,
             replace_intent,
@@ -137,6 +138,12 @@ run(lambda ctx, event: [])
         )
         with self.assertRaises(ValueError):
             replace_intent()
+
+        option = {"exchange": "cboe", "symbol": "SPY_C500"}
+        self.assertEqual(
+            exercise_intent(option, "1"),
+            {"kind": "exercise", "instrument": option, "qty": "1"},
+        )
 
         self.assertTrue(is_partially_filled({"status": "partially_filled"}))
         self.assertFalse(is_partially_filled({"status": "Open"}))

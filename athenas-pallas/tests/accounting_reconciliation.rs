@@ -3,13 +3,15 @@
 
 mod common;
 
-use athenas_pallas::backtest::lifecycle::{apply_bar_lifecycle, OPTION_EXPIRY_SIMULATION_MODEL};
+use athenas_pallas::backtest::lifecycle::apply_bar_lifecycle;
 use athenas_pallas::backtest::{BacktestConfig, BacktestRunner, DataFormat};
+use athenas_pallas::execution::OptionsPolicy;
 use athenas_pallas::instrument::{
     apply_scheduled_roll, Asset, AssetClass, DatedContractLeg, DatedFuturesRollPolicy,
     InstrumentId, InstrumentMeta, InstrumentRegistry, OptionContractMeta, OptionExerciseStyle,
     OptionKind, RollLedger, RollTransition,
 };
+use athenas_pallas::state::options::OPTION_EXERCISE_CASH_SIMULATION_MODEL;
 use athenas_pallas::state::{CashFlowKind, GlobalState};
 use athenas_pallas::types::StrategyId;
 use rust_decimal::Decimal;
@@ -203,7 +205,7 @@ fn lifecycle_settles_once_and_writes_blotter_rows() {
     state.l1[option_ix] = Some((expiry_ts, Decimal::ONE, Decimal::ONE));
     state.l1[underlying_ix] = Some((expiry_ts, Decimal::from(120u64), Decimal::from(120u64)));
 
-    apply_bar_lifecycle(&mut state, expiry_ts);
+    apply_bar_lifecycle(&mut state, expiry_ts, &OptionsPolicy::default());
 
     // Intrinsic 20 * qty 1 * multiplier 100 = 2000 cash, position closed with a signed delta.
     assert_eq!(
@@ -219,7 +221,7 @@ fn lifecycle_settles_once_and_writes_blotter_rows() {
     let expiry_fills: Vec<_> = state
         .fill_log
         .iter()
-        .filter(|f| f.simulation_model.as_deref() == Some(OPTION_EXPIRY_SIMULATION_MODEL))
+        .filter(|f| f.simulation_model.as_deref() == Some(OPTION_EXERCISE_CASH_SIMULATION_MODEL))
         .cloned()
         .collect();
     assert_eq!(expiry_fills.len(), 1, "exactly one blotter row");
@@ -233,7 +235,7 @@ fn lifecycle_settles_once_and_writes_blotter_rows() {
 
     // Re-running settlement must not double-apply: the position is flat, so the expired row
     // is skipped entirely.
-    apply_bar_lifecycle(&mut state, expiry_ts);
+    apply_bar_lifecycle(&mut state, expiry_ts, &OptionsPolicy::default());
     assert_eq!(
         state.balances.get(&Asset::new("USD")).copied(),
         Some(Decimal::from(12_000u64))

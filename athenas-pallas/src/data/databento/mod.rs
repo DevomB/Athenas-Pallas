@@ -12,7 +12,7 @@ mod request;
 mod schema;
 
 pub use cache::{basket_symbol_path, cache_path, inspection_path, manifest_path};
-pub use definitions::load_definition_for_symbol;
+pub use definitions::{apply_definition_to_config, load_definition_for_symbol};
 pub use inspect::DatabentoInspection;
 pub use manifest::{
     AdjustmentFactorRecord, DatabentoAdjustedManifest, DatabentoCacheManifest,

@@ -415,7 +415,7 @@ impl<'a> ReplayRun<'a> {
     fn settle_bar(&mut self, ts: time::OffsetDateTime) -> crate::Result<()> {
         self.corp_actions.apply_due(&mut self.state, ts);
         self.apply_due_rolls(ts)?;
-        apply_bar_lifecycle(&mut self.state, ts);
+        apply_bar_lifecycle(&mut self.state, ts, &self.cfg.options);
         if self.cfg.short_selling.enabled {
             apply_short_lifecycle(&mut self.state, ts, &self.cfg.short_selling);
             self.apply_short_recalls(ts);

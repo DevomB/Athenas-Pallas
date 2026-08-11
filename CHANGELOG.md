@@ -4,6 +4,29 @@
 
 ### Added
 
+- Executable listed options: exercise, assignment, worthless expiry, and cash/physical
+  settlement. Expiry settlement keys off the exact `expiry_ts` instant (first event at or
+  after it) instead of a date compare, and orders on expired option rows are rejected at
+  placement ("instrument expired ...", one compare per placement). At expiry, longs
+  auto-exercise iff intrinsic >= the explicit `auto_exercise_threshold`, else expire
+  worthless (`option_expired_worthless` blotter row, zero cash, ledger event — no
+  zero-amount cash-flow noise); shorts are assigned by the mirrored decision. Cash
+  settlement pays `intrinsic x qty x multiplier` through the cash-flow ledger (named
+  `european_cash_intrinsic` / `american_cash_intrinsic` per style) with per-leg
+  `option_exercise_cash` / `option_assignment_cash` blotter rows; physical settlement moves
+  `deliverable_qty x contracts` of the underlying at the strike by synthesizing underlying
+  fills through the normal fill path (`option_exercise_physical` /
+  `option_assignment_physical`), preserving cash-regime invariants, with the named
+  `exercise_shortfall = "cash_settle_intrinsic"` fallback (config, default) when the
+  delivery leg cannot be funded or sourced — never a silent failure. American contracts are
+  fully executable: the v3 `exercise` intent is ACTIVATED (long American early exercise;
+  invalid requests are hard errors) and early assignment of shorts happens only via the
+  explicit `[[options.assignments]]` TOML schedule (no behavioral model; missing schedule =
+  never early-assigned). New `[options]` TOML table (`exercise_shortfall`, assignments);
+  every settlement decision is recorded in a new `GlobalState::options` ledger. SDKs gain
+  `exercise_intent` helpers (Python + C++), conformance probes exercise an American option,
+  and `trading/protocol.md` documents the activation (additive, no version bump).
+
 - Complete fail-closed option contract metadata: `OptionContractMeta` now carries explicit
   `settlement` (`cash`/`physical`, no default), `deliverable_qty` (required iff physical),
   `premium_currency` (validated equal to the option row's quote asset),
@@ -68,6 +91,10 @@
 
 ### Removed
 
+- `instrument::pricing::should_exercise_european` (exercise decisions now compare intrinsic
+  against the explicit per-contract `auto_exercise_threshold`) and the
+  `OPTION_EXPIRY_SIMULATION_MODEL` (`option_expiry_cash`) blotter label, replaced by the
+  per-leg `option_exercise_cash` / `option_assignment_cash` models.
 - Dead public API with no callers: `risk::TradingDisabledCheck` (the
   `TradingState::Disabled` gate lives in engine dispatch), `strategy::CompositeStrategy`,
   `metrics::summarize_with_fills` (use `summarize_with_fills_and_rf`),

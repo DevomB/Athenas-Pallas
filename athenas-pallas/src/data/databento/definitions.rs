@@ -36,6 +36,65 @@ pub fn load_definition_for_symbol(
     })
 }
 
+/// Apply one mapped point-in-time definition onto a backtest config.
+///
+/// Options FAIL CLOSED here: Databento definitions do not identify exercise style, so
+/// replay refuses to build option economics from them — options require explicit verified
+/// TOML metadata instead.
+pub fn apply_definition_to_config(
+    cfg: &mut crate::backtest::BacktestConfig,
+    definition: DatabentoInstrumentDefinition,
+) -> Result<()> {
+    use crate::backtest::config::{parse_asset_class, parse_option_kind};
+
+    if definition.option_kind.is_some() {
+        return Err(Error::Invalid(
+            "Databento option definitions do not identify exercise style; replay requires explicit verified European-option metadata".into(),
+        ));
+    }
+    cfg.asset_class = parse_asset_class(&definition.asset_class).map_err(Error::Invalid)?;
+    cfg.instrument = crate::types::InstrumentId::new("databento", definition.raw_symbol.clone());
+    cfg.base_asset = Some(definition.raw_symbol);
+    cfg.quote_asset = Some(definition.currency);
+    cfg.tick_size = Some(
+        definition
+            .tick_size
+            .parse()
+            .map_err(|_| Error::Invalid("bad definition tick_size".into()))?,
+    );
+    cfg.lot_size = Some(
+        definition
+            .lot_size
+            .parse()
+            .map_err(|_| Error::Invalid("bad definition lot_size".into()))?,
+    );
+    cfg.contract_multiplier = definition
+        .contract_multiplier
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|_| Error::Invalid("bad definition contract_multiplier".into()))
+        })
+        .transpose()?;
+    cfg.expiry = definition.expiration;
+    cfg.option.kind = definition
+        .option_kind
+        .map(|value| parse_option_kind(&value).map_err(Error::Invalid))
+        .transpose()?;
+    cfg.option.strike = definition
+        .option_strike
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|_| Error::Invalid("bad definition option_strike".into()))
+        })
+        .transpose()?;
+    cfg.option.underlying = definition
+        .option_underlying
+        .map(|symbol| crate::types::InstrumentId::new("databento", symbol));
+    Ok(())
+}
+
 pub(super) async fn fetch_definitions(
     cfg: &DatabentoFetchConfig,
 ) -> Result<Vec<DatabentoInstrumentDefinition>> {

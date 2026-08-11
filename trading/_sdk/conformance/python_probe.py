@@ -13,6 +13,7 @@ from pallas_strategy import (  # noqa: E402
     PROTOCOL_VERSION,
     bar_from_event,
     cancel_intent,
+    exercise_intent,
     is_partially_filled,
     order_intent,
     replace_intent,
@@ -105,6 +106,8 @@ def on_event(ctx: Ctx, event: dict) -> dict:
                 qty="0.02",
                 price="40200",
             ),
+            # Activated v3 exercise intent: one contract of a long American option.
+            exercise_intent({"exchange": "cboe", "symbol": "SPY_C500"}, "1"),
         ],
         "cancel_order_ids": [],
         "cancel_client_order_ids": ["stale-1"],

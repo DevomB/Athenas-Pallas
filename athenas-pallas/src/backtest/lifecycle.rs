@@ -1,23 +1,21 @@
 //! Scheduled cash flows during replay: perp funding, bond coupons, option exercise.
 
 use rust_decimal::Decimal;
-use time::{Date, Month, OffsetDateTime};
+use time::{Month, OffsetDateTime};
 
-use crate::events::{AccountEvent, FillRecord, OrderId, Side};
-use crate::execution::ShortSellingPolicy;
+use crate::events::{AccountEvent, OrderId, Side};
+use crate::execution::{OptionsPolicy, ShortSellingPolicy};
 use crate::instrument::pricing::{
-    apply_perp_funding, bond_coupon_cash, maintenance_margin_required, should_exercise_european,
+    apply_perp_funding, bond_coupon_cash, maintenance_margin_required,
 };
-use crate::instrument::{AssetClass, InstrumentId, InstrumentMeta, OptionExerciseStyle};
+use crate::instrument::{AssetClass, InstrumentId, InstrumentMeta};
+use crate::state::options::{apply_scheduled_assignments, settle_option_at_expiry, SettledClose};
 use crate::state::{BorrowEventKind, CashFlowKind, CashFlowRecord, GlobalState};
 
 /// Default 8h perpetual funding rate when not configured on meta (0.01%).
 pub fn default_perp_funding_rate_8h() -> Decimal {
     Decimal::new(1, 4)
 }
-
-/// Simulation model stamped on fill-log rows written by option expiry cash settlement.
-pub const OPTION_EXPIRY_SIMULATION_MODEL: &str = "option_expiry_cash";
 
 /// Simulation model stamped on fill-log rows written by margin liquidation.
 pub const MARGIN_LIQUIDATION_SIMULATION_MODEL: &str = "margin_liquidation";
@@ -38,8 +36,10 @@ fn is_funding_time(ts: OffsetDateTime) -> bool {
     matches!(ts.hour(), 0 | 8 | 16) && ts.minute() == 0 && ts.second() == 0
 }
 
-/// Apply funding, coupons, and expiry exercise after a bar at `ts`.
-pub fn apply_bar_lifecycle(state: &mut GlobalState, ts: OffsetDateTime) {
+/// Apply funding, coupons, scheduled option assignments, and expiry settlement after a bar
+/// at `ts`.
+pub fn apply_bar_lifecycle(state: &mut GlobalState, ts: OffsetDateTime, options: &OptionsPolicy) {
+    apply_scheduled_assignments(state, ts, &options.assignments);
     let instruments: Vec<_> = state
         .registry
         .iter()
@@ -270,18 +270,16 @@ fn apply_scheduled_cash_flow(
         AssetClass::Bond if is_coupon_date(ts, meta.coupon_payments_per_year.unwrap_or(2)) => {
             settle_coupon(state, ts, ix, meta);
         }
+        // Expiry settlement keys off the exact expiry instant: the first event at or after
+        // `expiry_ts` settles the position (auto-exercise vs worthless per the explicit
+        // threshold, mirrored onto shorts as assignment; cash or physical per contract).
         AssetClass::Option
-            if meta.option_exercise_style == Some(OptionExerciseStyle::European)
-                && option_expired_on(ts, meta.expiry.as_deref())
-                && !position.is_zero() =>
+            if !position.is_zero()
+                && meta
+                    .option_expiry_ts
+                    .is_some_and(|expiry_ts| ts >= expiry_ts) =>
         {
-            if let Some(underlying_mid) = meta
-                .option_underlying
-                .as_ref()
-                .and_then(|underlying| state.mid_or_last(underlying))
-            {
-                settle_option(state, ts, ix, meta, underlying_mid, position);
-            }
+            settle_option_at_expiry(state, ts, ix);
         }
         _ => {}
     }
@@ -340,49 +338,6 @@ fn settle_coupon(state: &mut GlobalState, ts: OffsetDateTime, ix: usize, meta: &
     }
 }
 
-fn settle_option(
-    state: &mut GlobalState,
-    ts: OffsetDateTime,
-    ix: usize,
-    meta: &InstrumentMeta,
-    underlying_mid: Decimal,
-    position: Decimal,
-) {
-    let (Some(kind), Some(strike)) = (meta.option_kind, meta.option_strike) else {
-        return;
-    };
-    let instrument = row_id(state, ix);
-    let intrinsic = if should_exercise_european(kind, underlying_mid, strike) {
-        crate::instrument::option_intrinsic_value(kind, underlying_mid, strike)
-    } else {
-        Decimal::ZERO
-    };
-    let multiplier = meta.contract_multiplier.unwrap_or(Decimal::ONE);
-    if !intrinsic.is_zero() {
-        state.apply_cash_flow(CashFlowRecord {
-            ts,
-            kind: CashFlowKind::OptionSettlement,
-            instrument: Some(instrument.clone()),
-            asset: meta.quote.clone(),
-            amount: intrinsic * position * multiplier,
-            model: "european_cash_intrinsic",
-        });
-    }
-    close_settled_row(
-        state,
-        ts,
-        ix,
-        meta,
-        CloseSettledRow {
-            instrument,
-            position,
-            price: intrinsic,
-            multiplier,
-            simulation_model: OPTION_EXPIRY_SIMULATION_MODEL,
-        },
-    );
-}
-
 /// Close a leveraged derivative position at `mid`, realizing its mark-to-market exposure into the
 /// quote balance and closing exactly this row's base/position quantities. Mirrors the bookkeeping
 /// used for option exercise so equity is conserved at the instant of liquidation.
@@ -402,72 +357,24 @@ fn liquidate_position(
         state.apply_cash_flow(CashFlowRecord {
             ts,
             kind: CashFlowKind::Liquidation,
-            instrument: Some(instrument.clone()),
+            instrument: Some(instrument),
             asset: meta.quote.clone(),
             amount: realized,
             model: "mid_price_liquidation",
         });
     }
-    close_settled_row(
-        state,
+    state.close_settled_quantity(
         ts,
         ix,
         meta,
-        CloseSettledRow {
-            instrument,
-            position,
+        SettledClose {
+            qty_signed: position,
             price: mid,
             multiplier: mult,
             simulation_model: MARGIN_LIQUIDATION_SIMULATION_MODEL,
         },
     );
     state.average_entry_price[ix] = None;
-}
-
-/// One settled position row to close: the closing blotter leg plus its signed quantities.
-struct CloseSettledRow {
-    instrument: InstrumentId,
-    position: Decimal,
-    price: Decimal,
-    multiplier: Decimal,
-    simulation_model: &'static str,
-}
-
-/// Flatten a settled row with signed per-row deltas (never zeroing the whole base asset) and
-/// write the closing blotter row, mirroring how scheduled rolls log their legs.
-fn close_settled_row(
-    state: &mut GlobalState,
-    ts: OffsetDateTime,
-    ix: usize,
-    meta: &InstrumentMeta,
-    row: CloseSettledRow,
-) {
-    state.positions[ix] = Decimal::ZERO;
-    state.apply_balance_delta(&meta.base, -row.position);
-    let side = if row.position.is_sign_positive() {
-        Side::Sell
-    } else {
-        Side::Buy
-    };
-    state.fill_count += 1;
-    state.fill_log.push(FillRecord {
-        ts,
-        // Settlement rows execute outside the fill engine's placement sequence; the
-        // synthetic id derives deterministically from the post-increment fill counter.
-        order_id: OrderId::from_synthetic_u64(state.fill_count),
-        instrument: row.instrument,
-        side,
-        qty: row.position.abs().to_string(),
-        price: row.price.to_string(),
-        fee: "0".into(),
-        contract_multiplier: Some(row.multiplier.to_string()),
-        simulation_model: Some(row.simulation_model.into()),
-        fee_schedule: None,
-        participation_model: None,
-        client_order_id: None,
-        oco_group: None,
-        strategy_id: None,
-    });
 }
 
 fn is_coupon_date(ts: OffsetDateTime, payments_per_year: u32) -> bool {
@@ -489,22 +396,13 @@ fn is_coupon_date(ts: OffsetDateTime, payments_per_year: u32) -> bool {
     }
 }
 
-fn option_expired_on(ts: OffsetDateTime, expiry: Option<&str>) -> bool {
-    let Some(exp) = expiry else {
-        return false;
-    };
-    let fmt = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok();
-    let Some(fmt) = fmt else {
-        return false;
-    };
-    Date::parse(exp, &fmt).ok().is_some_and(|d| ts.date() >= d)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::instrument::Asset;
-    use crate::instrument::{InstrumentRegistry, OptionContractMeta, OptionKind};
+    use crate::instrument::{
+        InstrumentRegistry, OptionContractMeta, OptionExerciseStyle, OptionKind,
+    };
     use std::collections::HashMap;
 
     #[test]
@@ -533,7 +431,11 @@ mod tests {
             Decimal::from(101u64),
         ));
         state.bar_close[0] = Some(Decimal::from(100u64));
-        apply_bar_lifecycle(&mut state, time::macros::datetime!(2024-06-01 00:00:00 UTC));
+        apply_bar_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-01 00:00:00 UTC),
+            &OptionsPolicy::default(),
+        );
         let usd = state.balances.get(&Asset("USD".into())).copied().unwrap();
         assert!(usd > Decimal::from(10_000u64));
     }
@@ -603,7 +505,11 @@ mod tests {
                 ("PUT130", OptionKind::Put, 130, Decimal::ONE),
             ],
         );
-        apply_bar_lifecycle(&mut state, time::macros::datetime!(2024-06-03 20:00:00 UTC));
+        apply_bar_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-03 20:00:00 UTC),
+            &OptionsPolicy::default(),
+        );
         assert_eq!(
             state.balances.get(&Asset::new("USD")),
             Some(&Decimal::from(13_000u64))
@@ -623,7 +529,11 @@ mod tests {
         state
             .balances
             .insert(Asset::new("SPY"), Decimal::from(100u64));
-        apply_bar_lifecycle(&mut state, time::macros::datetime!(2024-06-03 20:00:00 UTC));
+        apply_bar_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-03 20:00:00 UTC),
+            &OptionsPolicy::default(),
+        );
         assert_eq!(
             state.balances.get(&Asset::new("USD")),
             Some(&Decimal::from(11_000u64))
@@ -666,6 +576,7 @@ mod tests {
         apply_bar_lifecycle(
             &mut off_state,
             time::macros::datetime!(2024-06-03 09:30:00 UTC),
+            &OptionsPolicy::default(),
         );
         let usd_off = off_state
             .balances
@@ -680,6 +591,7 @@ mod tests {
         apply_bar_lifecycle(
             &mut on_state,
             time::macros::datetime!(2024-06-03 08:00:00 UTC),
+            &OptionsPolicy::default(),
         );
         let usd_on = on_state
             .balances
@@ -697,7 +609,11 @@ mod tests {
             Decimal::from(50u64),
             Decimal::from(200u64),
         );
-        apply_bar_lifecycle(&mut state, time::macros::datetime!(2024-06-03 09:30:00 UTC));
+        apply_bar_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-03 09:30:00 UTC),
+            &OptionsPolicy::default(),
+        );
         assert_eq!(state.positions[ix], Decimal::ZERO);
         assert_eq!(
             state.balances.get(&Asset("BTC".into())).copied().unwrap(),
@@ -710,7 +626,11 @@ mod tests {
         // Long 1, $1000 cash, mid 100 -> equity 1100, well above maintenance -> untouched.
         let (mut state, ix) =
             perp_state(Decimal::ONE, Decimal::from(1_000u64), Decimal::from(100u64));
-        apply_bar_lifecycle(&mut state, time::macros::datetime!(2024-06-03 09:30:00 UTC));
+        apply_bar_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-03 09:30:00 UTC),
+            &OptionsPolicy::default(),
+        );
         assert_eq!(state.positions[ix], Decimal::ONE);
     }
 }

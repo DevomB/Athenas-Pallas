@@ -11,8 +11,7 @@ pub mod ticks;
 pub use asset::{Asset, ExchangeId, Symbol};
 pub use index::InstrumentIndex;
 pub use pricing::{
-    apply_perp_funding, bond_coupon_cash, margin_required, option_intrinsic_value,
-    should_exercise_european, OptionKind,
+    apply_perp_funding, bond_coupon_cash, margin_required, option_intrinsic_value, OptionKind,
 };
 pub use registry::{
     AssetClass, InstrumentId, InstrumentMeta, InstrumentRegistry, OptionContractMeta,

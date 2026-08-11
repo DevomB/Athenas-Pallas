@@ -175,6 +175,15 @@ def replace_intent(
     return intent
 
 
+def exercise_intent(instrument: dict, qty: str) -> dict:
+    """``kind: exercise`` intent: exercise ``qty`` contracts of a long American option.
+
+    The engine validates style (American only), position, and expiry when applying it;
+    invalid requests are hard protocol errors.
+    """
+    return {"kind": "exercise", "instrument": instrument, "qty": qty}
+
+
 def _read_line() -> dict:
     line = sys.stdin.readline()
     if not line:

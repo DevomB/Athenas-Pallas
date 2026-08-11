@@ -57,6 +57,10 @@ pub(super) fn process_controls_sync(
             StrategyControl::Flatten => {
                 apply_control_sync(state, exec, risk, &ControlEvent::Flatten)?
             }
+            StrategyControl::Exercise(instrument, qty) => {
+                let now = state.last_event_ts.unwrap_or(OffsetDateTime::UNIX_EPOCH);
+                crate::state::options::exercise_option(state, now, &instrument, qty)?
+            }
         }
     }
     Ok(())

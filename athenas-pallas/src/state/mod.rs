@@ -5,11 +5,13 @@ pub mod cashflow;
 pub mod fx;
 mod market;
 pub mod oms;
+pub mod options;
 pub mod short;
 
 pub use crate::instrument::{InstrumentIndex, InstrumentMeta, InstrumentRegistry};
 pub use cashflow::{CashFlowKind, CashFlowLedger, CashFlowRecord};
 pub use fx::FxTable;
+pub use options::{OptionEvent, OptionEventKind, OptionLedger};
 pub use short::{BorrowEvent, BorrowEventKind, ShortLedger, ShortRowState};
 
 use self::oms::OrderStore;
@@ -75,6 +77,8 @@ pub struct GlobalState {
     pub cash_flows: CashFlowLedger,
     /// Equity short-borrow side-ledger (inert unless the short-selling policy is active).
     pub short: ShortLedger,
+    /// Listed-option settlement ledger (exercise/assignment/worthless-expiry decisions).
+    pub options: OptionLedger,
     /// Risk rejection count.
     pub risk_rejection_count: u64,
     /// Execution rejection count.
@@ -112,6 +116,7 @@ impl GlobalState {
             rejection_log: Vec::new(),
             cash_flows: CashFlowLedger::default(),
             short: ShortLedger::new(n),
+            options: OptionLedger::default(),
             risk_rejection_count: 0,
             execution_rejection_count: 0,
             synthetic_half_spread_bps: Decimal::from(5u64),

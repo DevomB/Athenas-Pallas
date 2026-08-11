@@ -141,6 +141,19 @@ impl FillEngine {
             .ok_or_else(|| Error::Invalid("unknown instrument".into()))
     }
 
+    /// Reject placement on an expired option row: one cheap compare per placement
+    /// (`option_expiry_ts` is `None` for every non-option row).
+    fn reject_if_expired(state: &GlobalState, meta: &InstrumentMeta) -> Result<()> {
+        if let Some(expiry_ts) = meta.option_expiry_ts {
+            if Self::placement_ts(state) >= expiry_ts {
+                return Err(Error::ExecutionRejected(format!(
+                    "instrument expired {expiry_ts}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn bar_high_low(
         state: &GlobalState,
         inst: &crate::instrument::InstrumentId,
@@ -173,6 +186,7 @@ impl FillEngine {
             return Err(Error::Invalid("place_limit requires limit intent".into()));
         }
         let meta = Self::meta(state, &intent.instrument)?;
+        Self::reject_if_expired(state, meta)?;
         let (qty, price, _) =
             Self::normalize_order(meta, intent.qty, intent.price, intent.stop_price)?;
         let price = price.ok_or_else(|| Error::Invalid("limit needs price".into()))?;
@@ -213,6 +227,7 @@ impl FillEngine {
         intent: &OrderIntent,
     ) -> Result<AccountEvents> {
         let meta = Self::meta(state, &intent.instrument)?;
+        Self::reject_if_expired(state, meta)?;
         let (qty, _, _) = Self::normalize_order(meta, intent.qty, intent.price, intent.stop_price)?;
         let id = self.next_order_id();
         let o = Self::build_open(
@@ -404,6 +419,7 @@ impl FillEngine {
             ));
         }
         let meta = Self::meta(state, &intent.instrument)?;
+        Self::reject_if_expired(state, meta)?;
         let stop = intent
             .stop_price
             .or(intent.price)
@@ -452,6 +468,7 @@ impl FillEngine {
             return Err(Error::Invalid("place_stop_limit requires StopLimit".into()));
         }
         let meta = Self::meta(state, &intent.instrument)?;
+        Self::reject_if_expired(state, meta)?;
         let limit = intent
             .price
             .ok_or_else(|| Error::Invalid("stop limit needs limit price".into()))?;

@@ -160,7 +160,7 @@ fn sample_ready() -> ReadyMsg {
 fn assert_probe_intents(intents: &IntentsMsg, seq: u64) {
     assert_eq!(intents.msg, "intents");
     assert_eq!(intents.seq, seq);
-    assert_eq!(intents.intents.len(), 3);
+    assert_eq!(intents.intents.len(), 4);
     let ActionJson::Order(intent) = &intents.intents[0] else {
         panic!("expected order action first, got {:?}", intents.intents[0]);
     };
@@ -192,6 +192,15 @@ fn assert_probe_intents(intents: &IntentsMsg, seq: u64) {
     assert_eq!(replace.target_client_order_id.as_deref(), Some("resting-1"));
     assert_eq!(replace.qty.as_deref(), Some("0.02"));
     assert_eq!(replace.price.as_deref(), Some("40200"));
+    // Activated v3 exercise intent (no longer reserved): American early exercise.
+    let ActionJson::Exercise(exercise) = &intents.intents[3] else {
+        panic!(
+            "expected exercise action fourth, got {:?}",
+            intents.intents[3]
+        );
+    };
+    assert_eq!(exercise.instrument, InstrumentId::new("cboe", "SPY_C500"));
+    assert_eq!(exercise.qty, "1");
     assert_eq!(intents.cancel_client_order_ids, vec!["stale-1".to_string()]);
     assert!(!intents.cancel_all);
     assert!(!intents.flatten);

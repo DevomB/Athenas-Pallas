@@ -67,17 +67,12 @@ pub fn apply_perp_funding(position: Decimal, notional: Decimal, rate: Decimal) -
     -position.signum() * notional * rate
 }
 
-/// Intrinsic value of a European option at expiry (or for exercise check).
+/// Intrinsic value of an option against a spot mark (exercise/assignment settlement).
 pub fn option_intrinsic_value(kind: OptionKind, spot: Decimal, strike: Decimal) -> Decimal {
     match kind {
         OptionKind::Call => (spot - strike).max(Decimal::ZERO),
         OptionKind::Put => (strike - spot).max(Decimal::ZERO),
     }
-}
-
-/// True when a European option should be exercised at expiry.
-pub fn should_exercise_european(kind: OptionKind, spot: Decimal, strike: Decimal) -> bool {
-    !option_intrinsic_value(kind, spot, strike).is_zero()
 }
 
 #[cfg(test)]
@@ -127,10 +122,13 @@ mod tests {
             ),
             Decimal::from(10u64)
         );
-        assert!(should_exercise_european(
-            OptionKind::Call,
-            Decimal::from(110u64),
-            Decimal::from(100u64)
-        ));
+        assert_eq!(
+            option_intrinsic_value(
+                OptionKind::Put,
+                Decimal::from(110u64),
+                Decimal::from(100u64)
+            ),
+            Decimal::ZERO
+        );
     }
 }

@@ -82,10 +82,17 @@ struct ReplaceIntent {
     std::optional<std::string> stop_price;
 };
 
+/// `kind: exercise` intent: exercise `qty` contracts of a long American option now.
+struct ExerciseIntent {
+    InstrumentRef instrument;
+    std::string qty;
+};
+
 struct Response {
     std::vector<Intent> intents;
     std::vector<CancelIntent> cancels;
     std::vector<ReplaceIntent> replaces;
+    std::vector<ExerciseIntent> exercises;
     std::vector<std::string> cancel_order_ids;
     std::vector<std::string> cancel_client_order_ids;
     bool cancel_all = false;
@@ -420,6 +427,19 @@ inline void write_response(
         detail::write_optional_string_member(std::cout, "qty", replace.qty);
         detail::write_optional_string_member(std::cout, "price", replace.price);
         detail::write_optional_string_member(std::cout, "stop_price", replace.stop_price);
+        std::cout << '}';
+    }
+    for (const auto& exercise : response.exercises) {
+        if (!first) {
+            std::cout << ',';
+        }
+        first = false;
+        std::cout << "{\"kind\":\"exercise\",\"instrument\":{";
+        detail::write_string(std::cout, "exchange", exercise.instrument.exchange);
+        std::cout << ',';
+        detail::write_string(std::cout, "symbol", exercise.instrument.symbol);
+        std::cout << "},";
+        detail::write_string(std::cout, "qty", exercise.qty);
         std::cout << '}';
     }
     std::cout << "],\"cancel_order_ids\":[";
