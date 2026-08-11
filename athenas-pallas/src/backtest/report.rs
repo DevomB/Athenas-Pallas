@@ -20,7 +20,7 @@ use crate::metrics::{
     per_strategy_pnl, summarize_with_fills_and_rf, PerformanceSummary, RollingMetrics,
     StrategyPnlRow,
 };
-use crate::state::{CashFlowRecord, GlobalState};
+use crate::state::{BorrowEvent, CashFlowRecord, GlobalState};
 
 /// Effective run settings serialized with every report.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -67,6 +67,18 @@ pub struct BacktestParameters {
     /// Day-order expiry model, recorded when non-default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub day_expiry: Option<String>,
+    /// Short-selling margin model name, recorded when the policy is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_selling_margin_model: Option<String>,
+    /// Short-selling initial margin fraction, recorded when the policy is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_selling_initial_pct: Option<String>,
+    /// Short-selling maintenance margin fraction, recorded when the policy is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_selling_maintenance_pct: Option<String>,
+    /// General-collateral borrow rate (bps), recorded when the fallback is configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_selling_general_collateral_rate_bps: Option<String>,
 }
 
 impl BacktestParameters {
@@ -110,6 +122,28 @@ impl BacktestParameters {
                 .then(|| cfg.oco_trigger.name().to_owned()),
             day_expiry: (cfg.day_expiry != super::config::DayExpiryMode::DayUtc)
                 .then(|| cfg.day_expiry.name().to_owned()),
+            short_selling_margin_model: cfg
+                .short_selling
+                .enabled
+                .then(|| cfg.short_selling.margin_model.name().to_owned()),
+            short_selling_initial_pct: cfg
+                .short_selling
+                .enabled
+                .then(|| cfg.short_selling.margin_model.initial_pct().to_string()),
+            short_selling_maintenance_pct: cfg
+                .short_selling
+                .enabled
+                .then(|| cfg.short_selling.margin_model.maintenance_pct().to_string()),
+            short_selling_general_collateral_rate_bps: cfg
+                .short_selling
+                .enabled
+                .then(|| {
+                    cfg.short_selling
+                        .general_collateral
+                        .as_ref()
+                        .map(|terms| terms.annual_rate_bps.to_string())
+                })
+                .flatten(),
         }
     }
 }
@@ -159,6 +193,27 @@ pub struct PendingOrder {
     pub state: String,
 }
 
+/// Short-selling policy activity for the run (present only when the policy is enabled).
+#[derive(Clone, Debug, Serialize)]
+pub struct ShortSellingReport {
+    /// Named margin model (`reg_t_simple`).
+    pub margin_model: String,
+    /// Initial margin fraction of short market value.
+    pub initial_pct: String,
+    /// Maintenance margin fraction of short market value.
+    pub maintenance_pct: String,
+    /// Total borrow cost accrued (`act360_daily_close`), quote units.
+    pub total_borrow_cost: String,
+    /// Dividends paid on short positions over ex-dates (positive = paid out).
+    pub dividends_paid_short: String,
+    /// Lender-recall forced buy-ins executed.
+    pub forced_buyins: usize,
+    /// Maintenance-breach forced covers (`short_liquidation` blotter rows).
+    pub liquidations: usize,
+    /// Auditable borrow-ledger movements, oldest first.
+    pub borrow_events: Vec<BorrowEvent>,
+}
+
 pub(crate) struct ReportDetails {
     pub parameters: BacktestParameters,
     pub data: DataMetadata,
@@ -176,6 +231,7 @@ pub(crate) struct ReportDetails {
     pub corp_action_settlements: Vec<CorpActionSettlement>,
     pub roll_ledger: RollLedger,
     pub cash_flows: Vec<CashFlowRecord>,
+    pub short_selling: Option<ShortSellingReport>,
 }
 
 /// JSON-serializable run output.
@@ -246,6 +302,9 @@ pub struct BacktestReport {
     /// Non-fill cash movements applied during the run (funding, coupons, settlements, ...).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cash_flows: Vec<CashFlowRecord>,
+    /// Short-selling policy activity (omitted when the policy is disabled).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_selling: Option<ShortSellingReport>,
     /// Per-run reproducibility capsule (config + input/report hashes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reproducibility: Option<ReproducibilityCapsule>,
@@ -287,6 +346,7 @@ pub(crate) fn report_from_summary(
         corp_action_settlements: details.corp_action_settlements,
         roll_ledger: details.roll_ledger,
         cash_flows: details.cash_flows,
+        short_selling: details.short_selling,
         reproducibility: None,
     }
 }

@@ -10,21 +10,25 @@ use super::config::{
     instrument_meta_from_config, instrument_metas, validate_instruments,
     validate_reporting_currency, BacktestConfig, DataFormat, DayExpiryMode,
 };
-use super::corp_actions::CorpActionLedger;
-use super::lifecycle::apply_bar_lifecycle;
+use super::corp_actions::{CorpActionKind, CorpActionLedger};
+use super::lifecycle::{
+    apply_bar_lifecycle, apply_short_lifecycle, SHORT_LIQUIDATION_SIMULATION_MODEL,
+};
 use super::merge::merge_sources_iter;
 use super::report::{
     finalize_report, report_costs, report_data, report_final_positions, report_pending_orders,
-    BacktestParameters, BacktestReport, ReportDetails,
+    BacktestParameters, BacktestReport, ReportDetails, ShortSellingReport,
 };
 use super::source_loader::{load_all_sources, load_source, resolve_format};
-use crate::engine::risk::{MaxDailyLossQuote, MaxPositionSize, RiskEngine};
+use crate::engine::risk::{
+    MaxDailyLossQuote, MaxPositionSize, PauseCheck, ReduceOnlyCheck, RiskEngine, ShortMarginCheck,
+};
 use crate::engine::{
     collect_replay_bar_intents_sync, collect_replay_event_intents_sync, dispatch_replay_sync,
     finalize_strategy_sync, poll_replay_market_instrument_sync,
     process_pending_intents_for_instrument_sync,
 };
-use crate::events::{EquityPoint, OrderId, TimeInForce};
+use crate::events::{EquityPoint, OrderId, OrderIntentSource, OrderType, Side, TimeInForce};
 use crate::events::{Event, MarketEvent, OrderIntent};
 use crate::execution::{
     FeeSchedule, PaperConfig, PaperExecution, ParticipationModel, SyncExecutionGateway,
@@ -170,6 +174,12 @@ impl<'a> ReplayRun<'a> {
             .expect("primary instrument was inserted")
             .0;
         state.synthetic_half_spread_bps = cfg.half_spread_bps;
+        if cfg.short_selling.enabled {
+            let model = &cfg.short_selling.margin_model;
+            state
+                .short
+                .activate(model.name(), model.initial_pct(), model.maintenance_pct());
+        }
         let multi_instrument = cfg.extra_instruments.iter().any(|e| e.data_path.is_some());
         let reporting_fx = resolve_reporting_fx(cfg, &state.registry, multi_instrument)?;
         let risk = configure_risk(cfg, &meta, &mut state);
@@ -406,8 +416,112 @@ impl<'a> ReplayRun<'a> {
         self.corp_actions.apply_due(&mut self.state, ts);
         self.apply_due_rolls(ts)?;
         apply_bar_lifecycle(&mut self.state, ts);
+        if self.cfg.short_selling.enabled {
+            apply_short_lifecycle(&mut self.state, ts, &self.cfg.short_selling);
+            self.apply_short_recalls(ts);
+        }
         self.state.debug_assert_reconciled();
         self.record_equity(ts)
+    }
+
+    /// Lender recalls: on each UTC day, recalls due since the previous sweep synthesize
+    /// [`OrderIntentSource::ForcedBuyIn`] market buys covering `min(recalled, borrowed)`,
+    /// executed through the standard risk/execution path (rejections are recorded like any
+    /// other intent). Rows are visited in registry order for determinism.
+    fn apply_short_recalls(&mut self, ts: time::OffsetDateTime) {
+        let today = ts.date();
+        let prev = self.state.short.last_recall_sweep();
+        if prev == Some(today) {
+            return;
+        }
+        self.state.short.set_recall_sweep(today);
+        for (ix, intent) in self.collect_recall_buyins(ts, prev) {
+            let instrument = intent.instrument.clone();
+            let borrowed_before = self.state.short.borrowed_qty(ix);
+            let mut pending = vec![intent];
+            process_pending_intents_for_instrument_sync(
+                &mut self.state,
+                &self.risk,
+                &self.execution,
+                &instrument,
+                &mut pending,
+                &mut self.ready_intents,
+            );
+            let covered = borrowed_before - self.state.short.borrowed_qty(ix);
+            if covered > Decimal::ZERO {
+                self.state.short.record(
+                    ts,
+                    instrument,
+                    crate::state::BorrowEventKind::ForcedBuyIn,
+                    covered,
+                    "recall_forced_buyin",
+                );
+            }
+        }
+    }
+
+    /// Recalls newly due since `prev` (registry order): each records a `Recall` event and,
+    /// when a borrow is open, yields a `ForcedBuyIn` market intent for `min(due, borrowed)`.
+    fn collect_recall_buyins(
+        &mut self,
+        ts: time::OffsetDateTime,
+        prev: Option<time::Date>,
+    ) -> Vec<(usize, OrderIntent)> {
+        let today = ts.date();
+        let policy = &self.cfg.short_selling;
+        let equity_rows: Vec<(usize, InstrumentId)> = self
+            .state
+            .registry
+            .iter()
+            .filter(|(_, _, meta)| meta.asset_class == crate::instrument::AssetClass::Equity)
+            .map(|(ix, id, _)| (ix.0, id.clone()))
+            .collect();
+        let mut buyins: Vec<(usize, OrderIntent)> = Vec::new();
+        for (ix, id) in equity_rows {
+            let Some(terms) = policy.terms_for(&id) else {
+                continue;
+            };
+            let due: Decimal = terms
+                .recalls
+                .iter()
+                .filter(|recall| {
+                    recall.date <= today && prev.is_none_or(|swept| recall.date > swept)
+                })
+                .map(|recall| recall.qty)
+                .sum();
+            if due <= Decimal::ZERO {
+                continue;
+            }
+            self.state.short.record(
+                ts,
+                id.clone(),
+                crate::state::BorrowEventKind::Recall,
+                due,
+                "borrow_recall",
+            );
+            let cover = due.min(self.state.short.borrowed_qty(ix));
+            if cover <= Decimal::ZERO {
+                continue;
+            }
+            buyins.push((
+                ix,
+                OrderIntent {
+                    instrument: id,
+                    side: Side::Buy,
+                    order_type: OrderType::Market,
+                    price: None,
+                    stop_price: None,
+                    qty: cover,
+                    client_order_id: None,
+                    oco_group: None,
+                    source: OrderIntentSource::ForcedBuyIn,
+                    time_in_force: TimeInForce::Gtc,
+                    reduce_only: false,
+                    strategy_id: None,
+                },
+            ));
+        }
+        buyins
     }
 
     fn apply_due_rolls(&mut self, ts: time::OffsetDateTime) -> crate::Result<()> {
@@ -513,6 +627,12 @@ impl<'a> ReplayRun<'a> {
     ) -> BacktestReport {
         let fills = self.state.take_fill_log();
         let (total_fees, turnover) = report_costs(&fills, &self.state);
+        let short_selling = short_selling_report(
+            self.cfg,
+            &self.state,
+            &fills,
+            self.corp_actions.settlements(),
+        );
         let deferred: Vec<OrderIntent> =
             self.pending_bar_intents.iter().flatten().cloned().collect();
         let details = ReportDetails {
@@ -538,6 +658,7 @@ impl<'a> ReplayRun<'a> {
             corp_action_settlements: self.corp_actions.settlements().to_vec(),
             roll_ledger: self.roll_ledger.clone(),
             cash_flows: self.state.cash_flows.records().to_vec(),
+            short_selling,
         };
         finalize_report(
             self.cfg,
@@ -548,6 +669,52 @@ impl<'a> ReplayRun<'a> {
             self.started,
         )
     }
+}
+
+/// Build the `short_selling` report section: named model and rates, borrow-event ledger,
+/// total borrow cost, dividends paid while short, forced buy-in and liquidation counts.
+/// `None` (omitted from the report) when the policy is disabled.
+fn short_selling_report(
+    cfg: &BacktestConfig,
+    state: &GlobalState,
+    fills: &[crate::events::FillRecord],
+    settlements: &[super::corp_actions::CorpActionSettlement],
+) -> Option<ShortSellingReport> {
+    if !cfg.short_selling.enabled {
+        return None;
+    }
+    let model = &cfg.short_selling.margin_model;
+    let dividends_paid_short: Decimal = settlements
+        .iter()
+        .filter(|settlement| {
+            settlement.position_before < Decimal::ZERO
+                && matches!(
+                    settlement.kind,
+                    CorpActionKind::CashDividend { .. } | CorpActionKind::SpecialCash { .. }
+                )
+        })
+        .map(|settlement| -settlement.cash_delta)
+        .sum();
+    let forced_buyins = state
+        .short
+        .events
+        .iter()
+        .filter(|event| event.kind == crate::state::BorrowEventKind::ForcedBuyIn)
+        .count();
+    let liquidations = fills
+        .iter()
+        .filter(|fill| fill.simulation_model.as_deref() == Some(SHORT_LIQUIDATION_SIMULATION_MODEL))
+        .count();
+    Some(ShortSellingReport {
+        margin_model: model.name().into(),
+        initial_pct: model.initial_pct().to_string(),
+        maintenance_pct: model.maintenance_pct().to_string(),
+        total_borrow_cost: state.short.total_borrow_cost().to_string(),
+        dividends_paid_short: dividends_paid_short.to_string(),
+        forced_buyins,
+        liquidations,
+        borrow_events: state.short.events.clone(),
+    })
 }
 
 /// Reject order-lifecycle policies whose prerequisites are missing.
@@ -601,6 +768,7 @@ fn paper_config_from_backtest(cfg: &BacktestConfig) -> crate::Result<PaperConfig
         fee_schedule: Some(fee_schedule),
         participation,
         oco_trigger: cfg.oco_trigger,
+        short_selling: cfg.short_selling.clone(),
         ..PaperConfig::default()
     })
 }
@@ -638,7 +806,20 @@ fn configure_risk(
     meta: &crate::instrument::InstrumentMeta,
     state: &mut GlobalState,
 ) -> RiskEngine {
-    let mut risk = RiskEngine::default();
+    // With the short-selling policy enabled, the blanket `RejectShort` is swapped for the
+    // named `reg_t_simple` initial-margin gate; disabled runs keep the default engine (and
+    // its rejection message) untouched.
+    let mut risk = if cfg.short_selling.enabled {
+        RiskEngine::new(vec![
+            Box::new(PauseCheck),
+            Box::new(ShortMarginCheck {
+                initial_pct: cfg.short_selling.margin_model.initial_pct(),
+            }),
+            Box::new(ReduceOnlyCheck),
+        ])
+    } else {
+        RiskEngine::default()
+    };
     if let Some(max_abs) = cfg.max_position_abs {
         risk = risk.with_max_position(MaxPositionSize {
             instrument: cfg.instrument.clone(),

@@ -2,7 +2,7 @@
 //! exactly one `OrderUpdate`; a fill emits Fill + OCO cancels + balance events
 //! in fixed order.
 
-use super::settlement::FillSettlement;
+use super::settlement::{FillCheck, FillSettlement};
 use super::FillEngine;
 use crate::events::{AccountEvent, OrderIntent, RejectionKind, RejectionRecord};
 use crate::events::{Error, Result};
@@ -95,7 +95,18 @@ impl FillEngine {
         let qty = self.apply_participation(state, &order.instrument, meta, qty)?;
         let fee = self.fee_schedule.fee(Self::notional(meta, px, qty), role);
         let settlement = FillSettlement::of(state, meta, &order.instrument, order.side, px, qty);
-        Self::check_balance_for_fill(state, meta, order.side, &settlement, qty, fee)?;
+        self.check_balance_for_fill(
+            &FillCheck {
+                state,
+                meta,
+                instrument: &order.instrument,
+                side: order.side,
+                px,
+                qty,
+                fee,
+            },
+            &settlement,
+        )?;
         // Participation may cap the executed quantity below the working remainder: the order
         // update then carries the true remainder as `PartiallyFilled`, so resting orders keep
         // working and immediate paths can cancel the remainder explicitly.

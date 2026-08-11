@@ -2,10 +2,12 @@
 
 mod fills;
 mod models;
+pub mod short_policy;
 mod sync_paper;
 
 pub use fills::{FillEngine, PaperConfig};
 pub use models::{FeeSchedule, LiquidityRole, OcoTrigger, ParticipationModel};
+pub use short_policy::{BorrowRecall, BorrowTerms, ShortMarginModel, ShortSellingPolicy};
 pub use sync_paper::{PaperExecution, SyncExecutionGateway};
 
 use crate::events::Side;

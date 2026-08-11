@@ -97,6 +97,23 @@ fn sample_snapshot() -> StrategySnapshot {
         pending_orders: vec![sample_open_order()],
         fills: Vec::new(),
         rejections: Vec::new(),
+        borrowed_qty: None,
+        restricted_proceeds: None,
+        free_collateral: None,
+        margin_required: None,
+    }
+}
+
+/// Snapshot with the v3 reserved short-selling account fields active (emitted only while
+/// the short-selling policy is enabled; their activation is additive, no version bump).
+fn sample_short_snapshot() -> StrategySnapshot {
+    StrategySnapshot {
+        position_qty: "-10".into(),
+        borrowed_qty: Some("10".into()),
+        restricted_proceeds: Some("1000".into()),
+        free_collateral: Some("450".into()),
+        margin_required: Some("50".into()),
+        ..sample_snapshot()
     }
 }
 
@@ -114,6 +131,13 @@ fn sample_event(seq: u64) -> EventMsg {
             volume: Decimal::from(125),
         }),
         ctx: sample_snapshot(),
+    }
+}
+
+fn sample_short_event(seq: u64) -> EventMsg {
+    EventMsg {
+        ctx: sample_short_snapshot(),
+        ..sample_event(seq)
     }
 }
 
@@ -217,7 +241,20 @@ fn drive_probe(mut child: std::process::Child) {
     let intents: IntentsMsg = serde_json::from_str(line.trim()).expect("intents json");
     assert_probe_intents(&intents, 1);
 
-    let finish = sample_finish(2);
+    // Second event carries the activated short-selling account fields; the SDK must parse
+    // the extended ctx (and the Python probe asserts the fields it read).
+    let short_event = sample_short_event(2);
+    writeln!(writer, "{}", serde_json::to_string(&short_event).unwrap()).unwrap();
+    writer.flush().unwrap();
+
+    line.clear();
+    reader
+        .read_line(&mut line)
+        .expect("short event intents line");
+    let short_intents: IntentsMsg = serde_json::from_str(line.trim()).expect("short intents json");
+    assert_probe_intents(&short_intents, 2);
+
+    let finish = sample_finish(3);
     writeln!(writer, "{}", serde_json::to_string(&finish).unwrap()).unwrap();
     writer.flush().unwrap();
 
@@ -226,7 +263,7 @@ fn drive_probe(mut child: std::process::Child) {
     let finish_intents: IntentsMsg =
         serde_json::from_str(line.trim()).expect("finish intents json");
     assert_eq!(finish_intents.msg, "intents");
-    assert_eq!(finish_intents.seq, 2);
+    assert_eq!(finish_intents.seq, 3);
     assert!(finish_intents.flatten);
     assert!(finish_intents.intents.is_empty());
 
@@ -282,6 +319,30 @@ fn assert_engine_message_shapes() {
         assert!(pending.get(key).is_some(), "pending order missing {key}");
     }
     assert_eq!(pending["status"], "partially_filled");
+
+    // Reserved short-selling account fields: omitted while the policy is inactive, present
+    // (as decimal strings) when it is active.
+    let short_fields = [
+        "borrowed_qty",
+        "restricted_proceeds",
+        "free_collateral",
+        "margin_required",
+    ];
+    for key in short_fields {
+        assert!(
+            event["ctx"].get(key).is_none(),
+            "inactive-policy ctx must omit {key}"
+        );
+    }
+    let short_event = serde_json::to_value(sample_short_event(8)).unwrap();
+    for key in short_fields {
+        assert!(
+            short_event["ctx"].get(key).is_some(),
+            "active-policy ctx missing {key}"
+        );
+    }
+    assert_eq!(short_event["ctx"]["borrowed_qty"], "10");
+    assert_eq!(short_event["ctx"]["free_collateral"], "450");
 
     assert_eq!(
         serde_json::to_value(sample_ready()).unwrap(),

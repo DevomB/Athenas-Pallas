@@ -883,6 +883,7 @@ mod tests {
             corp_action_settlements: Vec::new(),
             roll_ledger: Default::default(),
             cash_flows: Vec::new(),
+            short_selling: None,
             reproducibility: None,
         }
     }

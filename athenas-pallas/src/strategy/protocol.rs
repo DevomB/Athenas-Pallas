@@ -113,6 +113,24 @@ pub struct StrategySnapshot {
     pub fills: Vec<FillRecord>,
 
     pub rejections: Vec<RejectionRecord>,
+
+    /// v3 reserved account fields, emitted only while the short-selling policy is active
+    /// (documented additive activation in `trading/protocol.md`; no version bump).
+    /// Borrowed share quantity on the primary instrument.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub borrowed_qty: Option<String>,
+
+    /// Short-sale proceeds held as collateral across all rows (reduce buying power only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restricted_proceeds: Option<String>,
+
+    /// `quote_free - restricted_proceeds - margin_required` in the primary quote currency.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_collateral: Option<String>,
+
+    /// Initial margin reserved by open borrows (`initial_pct x borrowed x mid`, summed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin_required: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -333,6 +351,8 @@ pub fn snapshot_from(
         balances.insert(a.0.to_string(), v.to_string());
     }
 
+    let short = short_account_fields(state, instrument);
+
     StrategySnapshot {
         position_qty: state.position_qty(instrument).to_string(),
 
@@ -360,7 +380,58 @@ pub fn snapshot_from(
         fills: state.fill_log[fills_from.min(state.fill_log.len())..].to_vec(),
 
         rejections: state.rejection_log[rejections_from.min(state.rejection_log.len())..].to_vec(),
+
+        borrowed_qty: short.as_ref().map(|fields| fields.borrowed_qty.clone()),
+
+        restricted_proceeds: short
+            .as_ref()
+            .map(|fields| fields.restricted_proceeds.clone()),
+
+        free_collateral: short
+            .as_ref()
+            .and_then(|fields| fields.free_collateral.clone()),
+
+        margin_required: short.as_ref().map(|fields| fields.margin_required.clone()),
     }
+}
+
+/// Rendered short-selling account fields for one snapshot (see [`ShortAccountFields`]).
+struct ShortAccountFields {
+    borrowed_qty: String,
+    restricted_proceeds: String,
+    free_collateral: Option<String>,
+    margin_required: String,
+}
+
+/// Reserved v3 account fields, activated with the short-selling policy: `borrowed_qty` is
+/// the primary instrument's row; the collateral figures are account-level in the primary
+/// quote currency (`free_collateral = quote_free - restricted_proceeds - margin_required`).
+fn short_account_fields(
+    state: &crate::state::GlobalState,
+    instrument: &InstrumentId,
+) -> Option<ShortAccountFields> {
+    if !state.short.is_active() {
+        return None;
+    }
+    let ix = state.registry.index_of(instrument).map(|index| index.0);
+    let quote = state
+        .registry
+        .meta_by_id(instrument)
+        .map(|meta| &meta.quote);
+    let margin_required = state.short_margin_reserved(state.short.initial_pct(), None);
+    let free_collateral = quote.map(|quote| {
+        state.balances.get(quote).copied().unwrap_or(Decimal::ZERO)
+            - state.short.restricted_total()
+            - margin_required
+    });
+    Some(ShortAccountFields {
+        borrowed_qty: ix
+            .map_or(Decimal::ZERO, |ix| state.short.borrowed_qty(ix))
+            .to_string(),
+        restricted_proceeds: state.short.restricted_total().to_string(),
+        free_collateral: free_collateral.map(|value| value.to_string()),
+        margin_required: margin_required.to_string(),
+    })
 }
 
 pub fn intents_to_orders(intents: Vec<IntentJson>) -> crate::Result<Vec<OrderIntent>> {

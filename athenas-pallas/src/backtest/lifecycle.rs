@@ -3,12 +3,13 @@
 use rust_decimal::Decimal;
 use time::{Date, Month, OffsetDateTime};
 
-use crate::events::{FillRecord, OrderId, Side};
+use crate::events::{AccountEvent, FillRecord, OrderId, Side};
+use crate::execution::ShortSellingPolicy;
 use crate::instrument::pricing::{
     apply_perp_funding, bond_coupon_cash, maintenance_margin_required, should_exercise_european,
 };
 use crate::instrument::{AssetClass, InstrumentId, InstrumentMeta, OptionExerciseStyle};
-use crate::state::{CashFlowKind, CashFlowRecord, GlobalState};
+use crate::state::{BorrowEventKind, CashFlowKind, CashFlowRecord, GlobalState};
 
 /// Default 8h perpetual funding rate when not configured on meta (0.01%).
 pub fn default_perp_funding_rate_8h() -> Decimal {
@@ -20,6 +21,13 @@ pub const OPTION_EXPIRY_SIMULATION_MODEL: &str = "option_expiry_cash";
 
 /// Simulation model stamped on fill-log rows written by margin liquidation.
 pub const MARGIN_LIQUIDATION_SIMULATION_MODEL: &str = "margin_liquidation";
+
+/// Simulation model stamped on fill-log rows written by equity-short maintenance liquidation.
+pub const SHORT_LIQUIDATION_SIMULATION_MODEL: &str = "short_liquidation";
+
+/// Day-count convention for daily borrow-fee accrual: actual/360 charged once per elapsed
+/// UTC calendar day against the short market value at that day's close mark.
+pub const BORROW_ACCRUAL_MODEL: &str = "act360_daily_close";
 
 /// Perpetual funding settles on the standard 00:00 / 08:00 / 16:00 UTC schedule.
 ///
@@ -48,6 +56,183 @@ pub fn apply_bar_lifecycle(state: &mut GlobalState, ts: OffsetDateTime) {
         }
         apply_scheduled_cash_flow(state, ts, ix, &meta, mid, position);
     }
+}
+
+/// Equity short-selling sweeps after a bar at `ts`: daily borrow-fee accrual, then
+/// maintenance-breach forced covers. No-op unless the policy is enabled and the state's
+/// [`crate::state::ShortLedger`] is active.
+pub fn apply_short_lifecycle(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    policy: &ShortSellingPolicy,
+) {
+    if !policy.enabled || !state.short.is_active() {
+        return;
+    }
+    accrue_borrow_costs(state, ts, policy);
+    liquidate_short_maintenance(state, ts, policy);
+}
+
+/// `act360_daily_close` borrow accrual: once per elapsed UTC day, charge
+/// `annual_rate_bps / 10_000 / 360 x borrowed_qty x close mark` per day via a
+/// [`CashFlowKind::BorrowFee`] debit. `last_accrual_date` guards single application; a
+/// borrow opened intraday starts accruing at the next day rollover.
+fn accrue_borrow_costs(state: &mut GlobalState, ts: OffsetDateTime, policy: &ShortSellingPolicy) {
+    let today = ts.date();
+    let rows: Vec<(usize, InstrumentId, InstrumentMeta)> = state
+        .registry
+        .iter()
+        .filter(|(_, _, meta)| meta.asset_class == AssetClass::Equity)
+        .map(|(ix, id, meta)| (ix.0, id.clone(), meta.clone()))
+        .collect();
+    for (ix, id, meta) in rows {
+        let borrowed = state.short.borrowed_qty(ix);
+        if borrowed.is_zero() {
+            // Keep the accrual clock current so a later re-short never back-charges days
+            // during which nothing was borrowed.
+            if let Some(row) = state.short.row_mut(ix) {
+                row.last_accrual_date = Some(today);
+            }
+            continue;
+        }
+        let Some(mid) = state.mid_or_last_ix(ix) else {
+            continue;
+        };
+        let Some(terms) = policy.terms_for(&id) else {
+            continue;
+        };
+        let daily = terms.annual_rate_bps / Decimal::from(10_000u64) / Decimal::from(360u64)
+            * borrowed
+            * mid;
+        let Some(row) = state.short.row_mut(ix) else {
+            continue;
+        };
+        let days = match row.last_accrual_date {
+            None => {
+                row.last_accrual_date = Some(today);
+                0
+            }
+            Some(prev) if prev < today => {
+                row.last_accrual_date = Some(today);
+                (today - prev).whole_days()
+            }
+            Some(_) => 0,
+        };
+        if days <= 0 {
+            continue;
+        }
+        let amount = daily * Decimal::from(days);
+        if amount.is_zero() {
+            continue;
+        }
+        row.accrued_borrow_cost += amount;
+        state.short.record(
+            ts,
+            id.clone(),
+            BorrowEventKind::Accrual,
+            amount,
+            BORROW_ACCRUAL_MODEL,
+        );
+        state.apply_cash_flow(CashFlowRecord {
+            ts,
+            kind: CashFlowKind::BorrowFee,
+            instrument: Some(id),
+            asset: meta.quote.clone(),
+            amount: -amount,
+            model: BORROW_ACCRUAL_MODEL,
+        });
+    }
+}
+
+/// Maintenance sweep (`reg_t_simple`): a borrow row is deficient when its equity
+/// `restricted_proceeds - short_mv + (quote_free - sum(restricted_proceeds))` falls below
+/// `maintenance_pct x short_mv`. Deficient rows are force-covered fully through the fill
+/// path (`short_liquidation` blotter rows), ordered `largest_shortfall_first` with ties by
+/// registry index; the sweep repeats until no priced row is deficient (each cover changes
+/// the shared free-cash term).
+fn liquidate_short_maintenance(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    policy: &ShortSellingPolicy,
+) {
+    let maintenance_pct = policy.margin_model.maintenance_pct();
+    loop {
+        let restricted_total = state.short.restricted_total();
+        let mut worst: Option<(usize, Decimal)> = None;
+        for (ix, _, meta) in state.registry.iter() {
+            if meta.asset_class != AssetClass::Equity {
+                continue;
+            }
+            let borrowed = state.short.borrowed_qty(ix.0);
+            if borrowed.is_zero() {
+                continue;
+            }
+            let Some(mid) = state.mid_or_last_ix(ix.0) else {
+                continue;
+            };
+            let short_mv = borrowed * mid;
+            let quote_free = state
+                .balances
+                .get(&meta.quote)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            let row_equity =
+                state.short.restricted_proceeds(ix.0) - short_mv + (quote_free - restricted_total);
+            let shortfall = maintenance_pct * short_mv - row_equity;
+            if shortfall > Decimal::ZERO
+                && worst.is_none_or(|(_, worst_shortfall)| shortfall > worst_shortfall)
+            {
+                worst = Some((ix.0, shortfall));
+            }
+        }
+        let Some((ix, _)) = worst else {
+            break;
+        };
+        force_cover_short(state, ts, ix);
+    }
+}
+
+/// Fully cover one deficient short row at the current mark through the fill path: a
+/// synthesized Buy fill (`short_liquidation`) plus the matching base/quote balance deltas,
+/// so positions, balances, blotter, and the borrow ledger all update through
+/// [`GlobalState::apply_account`].
+fn force_cover_short(state: &mut GlobalState, ts: OffsetDateTime, ix: usize) {
+    let Some(meta) = state
+        .registry
+        .meta(crate::state::InstrumentIndex(ix))
+        .cloned()
+    else {
+        return;
+    };
+    let qty = state.short.borrowed_qty(ix);
+    let Some(mid) = state.mid_or_last_ix(ix) else {
+        return;
+    };
+    if qty.is_zero() {
+        return;
+    }
+    let instrument = row_id(state, ix);
+    state.last_event_ts.get_or_insert(ts);
+    // Synthetic id derives deterministically from the post-increment fill counter,
+    // mirroring `close_settled_row`.
+    let order_id = OrderId::from_synthetic_u64(state.fill_count + 1);
+    state.apply_account(&AccountEvent::Fill {
+        order_id,
+        instrument,
+        side: Side::Buy,
+        price: mid,
+        qty,
+        fee: Decimal::ZERO,
+        fee_asset: meta.quote.clone(),
+        client_order_id: None,
+        oco_group: None,
+        strategy_id: None,
+        simulation_model: Some(SHORT_LIQUIDATION_SIMULATION_MODEL.into()),
+        fee_schedule: None,
+        participation_model: None,
+    });
+    state.apply_balance_delta(&meta.base, qty);
+    state.apply_balance_delta(&meta.quote, -(mid * qty));
 }
 
 fn should_liquidate(

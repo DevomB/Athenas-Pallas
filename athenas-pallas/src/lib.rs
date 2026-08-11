@@ -47,7 +47,8 @@ pub use series::bar::{
 pub use types::{EquityPoint, ExchangeId, InstrumentId, Side, StrategyId, Symbol, TradingState};
 
 pub use execution::{
-    FeeSchedule, PaperConfig, PaperExecution, ParticipationModel, SyncExecutionGateway,
+    BorrowRecall, BorrowTerms, FeeSchedule, PaperConfig, PaperExecution, ParticipationModel,
+    ShortMarginModel, ShortSellingPolicy, SyncExecutionGateway,
 };
 pub use instrument::{
     apply_due_rolls, apply_scheduled_roll, build_roll_entry, DatedContractLeg,
@@ -58,4 +59,5 @@ pub use metrics::{strategy_position_report, StrategyPositionRow};
 pub use series::source::HistoricalSource;
 pub use state::oms::OrderStore;
 pub use state::GlobalState;
+pub use state::{BorrowEvent, BorrowEventKind, ShortLedger, ShortRowState};
 pub use strategy::Strategy;

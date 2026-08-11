@@ -13,6 +13,17 @@ pub enum OrderIntentSource {
     User,
     /// Emergency flatten path after [`crate::events::ControlEvent::Flatten`] (may bypass pause).
     Flatten,
+    /// Lender-recall forced buy-in synthesized by the short-selling lifecycle (bypasses
+    /// pause/daily-loss gates like [`Self::Flatten`]: returning recalled borrow must not be
+    /// blocked by operator state).
+    ForcedBuyIn,
+}
+
+impl OrderIntentSource {
+    /// Whether this source bypasses pause/daily-loss risk gates (engine-mandated closes).
+    pub fn bypasses_operational_gates(&self) -> bool {
+        matches!(self, Self::Flatten | Self::ForcedBuyIn)
+    }
 }
 
 /// Strategy order request (before risk/execution).

@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Added
+
+- Real equity short selling behind an off-by-default policy (`[short_selling]` TOML table,
+  `--short-selling` CLI flag): shorts stay cash-regime (negative `balances[base]` is the
+  borrowed-share liability) with a `ShortLedger` side-vector on `GlobalState` tracking
+  `borrowed_qty`, restricted short-sale proceeds, and accrued borrow cost. Named economics
+  throughout: `reg_t_simple` margin model (simplified, not regulation-exact; initial 0.50 /
+  maintenance 0.30 by default) gates both order intents (`ShortMarginCheck`, replacing
+  `RejectShort` only when enabled, and including working sell-order exposure) and fills
+  (borrow availability + free-collateral check in settlement; restricted proceeds reduce
+  buying power). Missing economics fail closed: no borrow entry and no explicit
+  `general_collateral_rate_bps` fallback rejects the short. Lifecycle: daily borrow accrual
+  (`act360_daily_close`, `CashFlowKind::BorrowFee`), maintenance-breach forced covers
+  through the fill path (`short_liquidation`, ordered largest-shortfall-first), and lender
+  recalls executed as `OrderIntentSource::ForcedBuyIn` market buys (exempt from
+  pause/daily-loss gates like `Flatten`). Shorts pay dividends via the existing signed
+  corporate-action path. Reports gain a skip-if-absent `short_selling` section (model,
+  rates, borrow events, total borrow cost, dividends paid short, forced buy-ins,
+  liquidation count) and parameter echoes; protocol v3 activates the reserved
+  `borrowed_qty` / `restricted_proceeds` / `free_collateral` / `margin_required` snapshot
+  fields while the policy is on (additive, no version bump; Python SDK `Ctx` extended and
+  conformance probes updated). Disabled runs are byte-identical to the previous engine.
+
 ### Breaking
 
 - Strategy wire protocol v3 (`PROTOCOL_VERSION = 3`): `ready` must echo `protocol_version`;

@@ -66,6 +66,14 @@ pub struct ResolvedRunConfig {
     pub oco_trigger: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub day_expiry: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_selling_margin_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_selling_initial_pct: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_selling_maintenance_pct: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_selling_general_collateral_rate_bps: Option<String>,
 }
 
 /// Extra instrument as resolved for the capsule.
@@ -158,6 +166,12 @@ impl ResolvedRunConfig {
             latency_model: parameters.latency_model.clone(),
             oco_trigger: parameters.oco_trigger.clone(),
             day_expiry: parameters.day_expiry.clone(),
+            short_selling_margin_model: parameters.short_selling_margin_model.clone(),
+            short_selling_initial_pct: parameters.short_selling_initial_pct.clone(),
+            short_selling_maintenance_pct: parameters.short_selling_maintenance_pct.clone(),
+            short_selling_general_collateral_rate_bps: parameters
+                .short_selling_general_collateral_rate_bps
+                .clone(),
         }
     }
 }
@@ -327,6 +341,7 @@ mod tests {
             corp_action_settlements: Vec::new(),
             roll_ledger: Default::default(),
             cash_flows: Vec::new(),
+            short_selling: None,
             reproducibility: None,
         }
     }

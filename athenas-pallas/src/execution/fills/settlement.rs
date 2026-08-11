@@ -79,6 +79,25 @@ impl FillSettlement {
     }
 }
 
+/// One fill's identity and economics as seen by the pre-fill balance gate.
+#[derive(Clone, Copy)]
+pub(super) struct FillCheck<'a> {
+    /// State snapshot the fill would settle against.
+    pub state: &'a GlobalState,
+    /// Instrument metadata.
+    pub meta: &'a InstrumentMeta,
+    /// Instrument id (borrow-terms and short-ledger lookups).
+    pub instrument: &'a crate::instrument::InstrumentId,
+    /// Fill side.
+    pub side: Side,
+    /// Execution price.
+    pub px: Decimal,
+    /// Executed quantity.
+    pub qty: Decimal,
+    /// Fee charged in quote units.
+    pub fee: Decimal,
+}
+
 /// Whether a fill with `base_delta` opens or grows exposure (including a flip through zero).
 fn opens_exposure(current: Decimal, base_delta: Decimal, projected: Decimal) -> bool {
     current.is_zero()
@@ -139,13 +158,18 @@ impl FillEngine {
     }
 
     pub(super) fn check_balance_for_fill(
-        state: &GlobalState,
-        meta: &InstrumentMeta,
-        side: Side,
+        &self,
+        check: &FillCheck<'_>,
         settlement: &FillSettlement,
-        qty: Decimal,
-        fee: Decimal,
     ) -> Result<()> {
+        let FillCheck {
+            state,
+            meta,
+            side,
+            qty,
+            fee,
+            ..
+        } = *check;
         let base_free = *state.balances.get(&meta.base).unwrap_or(&Decimal::ZERO);
         let quote_free = *state.balances.get(&meta.quote).unwrap_or(&Decimal::ZERO);
         match settlement {
@@ -163,7 +187,87 @@ impl FillEngine {
                 Self::margin_check(quote_free, *realized_pnl, margin_due, fee)
             }
             FillSettlement::Spot { quote_cash, .. } => {
-                Self::spot_check(quote_free, base_free, side, *quote_cash, qty, fee)
+                if self.cfg.short_selling.enabled && meta.asset_class == AssetClass::Equity {
+                    self.equity_short_policy_check(check, *quote_cash)
+                } else {
+                    Self::spot_check(quote_free, base_free, side, *quote_cash, qty, fee)
+                }
+            }
+        }
+    }
+
+    /// Equity balance gate while the short-selling policy is active.
+    ///
+    /// **Sell**: quantity beyond held inventory (`qty - max(base_free, 0)`) is a short sale
+    /// and requires (a) borrow availability from the instrument's [`super::super::BorrowTerms`]
+    /// (no entry and no general-collateral fallback fails closed), and (b) free collateral
+    /// covering the `reg_t_simple` initial requirement on the post-trade short:
+    /// `free_collateral = quote_free - sum(restricted_proceeds) - margin reserved by other
+    /// borrow rows` must be at least `initial_pct x (borrowed + newly_short) x px`. The sale
+    /// proceeds themselves are excluded from both sides (they become restricted on fill).
+    ///
+    /// **Buy**: purchasing power is `quote_free - sum(restricted_proceeds) + released`,
+    /// where `released` is the pro-rata restricted-proceeds release of the covering portion
+    /// (`min(qty, borrowed)`), and must cover notional plus fee. This is what makes
+    /// restricted proceeds reduce buying power while still funding covers.
+    fn equity_short_policy_check(&self, check: &FillCheck<'_>, quote_cash: Decimal) -> Result<()> {
+        let FillCheck {
+            state,
+            meta,
+            instrument,
+            side,
+            px,
+            qty,
+            fee,
+        } = *check;
+        let policy = &self.cfg.short_selling;
+        let initial_pct = policy.margin_model.initial_pct();
+        let base_free = *state.balances.get(&meta.base).unwrap_or(&Decimal::ZERO);
+        let ix = state.registry.index_of(instrument).map(|index| index.0);
+        let borrowed = ix.map_or(Decimal::ZERO, |ix| state.short.borrowed_qty(ix));
+        match side {
+            Side::Sell => {
+                let short_qty = qty - base_free.max(Decimal::ZERO);
+                if short_qty <= Decimal::ZERO {
+                    return Ok(());
+                }
+                let Some(terms) = policy.terms_for(instrument) else {
+                    return Err(Error::ExecutionRejected(format!(
+                        "no borrow available for {instrument}"
+                    )));
+                };
+                if let Some(available) = terms.available_qty {
+                    if borrowed + short_qty > available {
+                        return Err(Error::ExecutionRejected(format!(
+                            "borrow availability exhausted for {instrument}: requested {short_qty} with {borrowed} already borrowed, available {available}"
+                        )));
+                    }
+                }
+                let free_collateral = state.short_free_collateral(&meta.quote, initial_pct, ix);
+                let required = initial_pct * (borrowed + short_qty) * px;
+                if free_collateral < required {
+                    return Err(Error::ExecutionRejected(format!(
+                        "insufficient short-sale collateral for {instrument}: free {free_collateral} < required {required} (reg_t_simple initial {initial_pct})"
+                    )));
+                }
+                Ok(())
+            }
+            Side::Buy => {
+                let restricted_row =
+                    ix.map_or(Decimal::ZERO, |ix| state.short.restricted_proceeds(ix));
+                let released = if borrowed.is_zero() {
+                    Decimal::ZERO
+                } else {
+                    restricted_row * qty.min(borrowed) / borrowed
+                };
+                let quote_free = *state.balances.get(&meta.quote).unwrap_or(&Decimal::ZERO);
+                let purchasing_power = quote_free - state.short.restricted_total() + released;
+                if purchasing_power < -quote_cash + fee {
+                    return Err(Error::ExecutionRejected(
+                        "insufficient quote balance net of restricted short proceeds".into(),
+                    ));
+                }
+                Ok(())
             }
         }
     }

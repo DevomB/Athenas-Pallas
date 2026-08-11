@@ -86,14 +86,23 @@ impl GlobalState {
         };
         let delta = if *side == Side::Buy { *qty } else { -*qty };
         let current = self.positions[ix];
+        let asset_class = self
+            .registry
+            .meta(InstrumentIndex(ix))
+            .map(|meta| meta.asset_class);
         if matches!(
-            self.registry
-                .meta(InstrumentIndex(ix))
-                .map(|meta| meta.asset_class),
+            asset_class,
             Some(crate::instrument::AssetClass::Future | crate::instrument::AssetClass::Perpetual)
         ) {
             self.average_entry_price[ix] =
                 next_average_entry(current, self.average_entry_price[ix], delta, *price);
+        }
+        if asset_class == Some(crate::instrument::AssetClass::Equity) && self.short.is_active() {
+            let ts = self
+                .last_event_ts
+                .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+            self.short
+                .apply_fill_delta(ts, instrument, ix, current, delta, *price);
         }
         self.positions[ix] += delta;
         if let Some(strategy_id) = strategy_id {

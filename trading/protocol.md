@@ -108,8 +108,14 @@ while working; terminal updates use `Filled`/`Canceled`/`Rejected`), `time_in_fo
 predecessor's order id.
 
 RESERVED account-context fields, emitted when the corresponding feature is active (their later
-addition is additive, not a version break): `borrowed_qty`, `restricted_proceeds`,
-`free_collateral`, `margin_required`, `analytics_greeks`.
+addition is additive, not a version break): `analytics_greeks`.
+
+ACTIVE when the engine's equity short-selling policy is enabled (`[short_selling]` /
+`--short-selling`; omitted otherwise): `borrowed_qty` (borrowed shares on the primary
+instrument), `restricted_proceeds` (short-sale proceeds held as collateral, account-wide),
+`free_collateral` (`quote_free - restricted_proceeds - margin_required` in the primary quote),
+and `margin_required` (`reg_t_simple` initial margin reserved by open borrows). All four are
+decimal strings and always appear together.
 
 Every market/timer event timestamp is an RFC 3339 string normalized to UTC (`Z`). Exchange session
 logic must use that instant with an explicit venue calendar; the engine never treats a naive local

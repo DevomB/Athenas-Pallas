@@ -200,6 +200,9 @@ pub struct BacktestConfig {
     pub oco_trigger: crate::execution::OcoTrigger,
     /// What "day" means for Day-order expiry.
     pub day_expiry: DayExpiryMode,
+    /// Equity short-selling policy (disabled by default; `[short_selling]` in TOML or
+    /// `--short-selling` on the CLI).
+    pub short_selling: crate::execution::ShortSellingPolicy,
 }
 
 impl std::fmt::Debug for BacktestConfig {
@@ -259,6 +262,7 @@ impl Default for BacktestConfig {
             latency_bars: 0,
             oco_trigger: crate::execution::OcoTrigger::FullFill,
             day_expiry: DayExpiryMode::DayUtc,
+            short_selling: crate::execution::ShortSellingPolicy::default(),
         }
     }
 }

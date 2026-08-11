@@ -1,7 +1,7 @@
 //! Risk checks applied before execution.
 
+use crate::events::OrderIntent;
 use crate::events::Result;
-use crate::events::{OrderIntent, OrderIntentSource};
 use crate::instrument::Asset;
 use crate::state::GlobalState;
 use rust_decimal::Decimal;
@@ -48,7 +48,7 @@ pub struct PauseCheck;
 
 impl RiskCheck for PauseCheck {
     fn check(&self, state: &GlobalState, intent: &OrderIntent) -> Result<()> {
-        if intent.source == OrderIntentSource::Flatten {
+        if intent.source.bypasses_operational_gates() {
             return Ok(());
         }
         if state.paused {
@@ -69,7 +69,7 @@ pub struct MaxDailyLossQuote {
 
 impl RiskCheck for MaxDailyLossQuote {
     fn check(&self, state: &GlobalState, intent: &OrderIntent) -> Result<()> {
-        if intent.source == OrderIntentSource::Flatten {
+        if intent.source.bypasses_operational_gates() {
             return Ok(());
         }
         let Some((_, day_start_eq)) = state.risk_day_anchor else {
@@ -151,6 +151,69 @@ impl RiskCheck for RejectShort {
     }
 }
 
+/// Initial-margin gate for equity short sales when the short-selling policy is enabled
+/// (the backtest runner swaps [`RejectShort`] for this check).
+///
+/// `reg_t_simple`: a sell that would leave the instrument net short must be covered by free
+/// collateral at `initial_pct` of the projected short market value, where the projection
+/// includes the working same-side (sell) order remainders on the instrument:
+/// `projected_short = max(-(position - intent.qty - working_sell_remainders), 0)` and
+/// `free_collateral = quote_free - sum(restricted_proceeds) - margin reserved by other
+/// borrow rows` (see [`crate::state::GlobalState::short_free_collateral`]). The reference
+/// price is the intent limit price, else the current mid/last; an unpriceable short sale
+/// fails closed.
+#[derive(Clone, Debug)]
+pub struct ShortMarginCheck {
+    /// Initial margin fraction of the `reg_t_simple` model.
+    pub initial_pct: Decimal,
+}
+
+impl RiskCheck for ShortMarginCheck {
+    fn check(&self, state: &GlobalState, intent: &OrderIntent) -> Result<()> {
+        if intent.side != crate::events::Side::Sell {
+            return Ok(());
+        }
+        let Some(meta) = state.registry.meta_by_id(&intent.instrument) else {
+            return Ok(());
+        };
+        if meta.asset_class != crate::instrument::AssetClass::Equity {
+            return Ok(());
+        }
+        let current = state.position_qty(&intent.instrument);
+        let working_sell: Decimal = state
+            .open_orders
+            .values()
+            .filter(|order| {
+                order.instrument == intent.instrument && order.side == crate::events::Side::Sell
+            })
+            .map(|order| order.remaining_qty)
+            .sum();
+        let projected_short = (-(current - intent.qty - working_sell)).max(Decimal::ZERO);
+        if projected_short.is_zero() {
+            return Ok(());
+        }
+        let Some(price) = intent
+            .price
+            .or_else(|| state.mid_or_last(&intent.instrument))
+        else {
+            return Err(crate::events::Error::RiskRejected(format!(
+                "short sale {}: no reference price for initial margin check",
+                intent.instrument
+            )));
+        };
+        let ix = state.registry.index_of(&intent.instrument).map(|i| i.0);
+        let free_collateral = state.short_free_collateral(&meta.quote, self.initial_pct, ix);
+        let required = self.initial_pct * projected_short * price;
+        if free_collateral < required {
+            return Err(crate::events::Error::RiskRejected(format!(
+                "short initial margin for {}: required {required} exceeds free collateral {free_collateral} (reg_t_simple initial {}, working sells {working_sell})",
+                intent.instrument, self.initial_pct
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Ordered risk checks shared by replay and backtest execution.
 #[derive(Clone)]
 pub struct RiskEngine {
@@ -210,6 +273,7 @@ impl RiskEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::OrderIntentSource;
     use crate::events::{OrderType, Side};
     use crate::instrument::InstrumentRegistry;
     use crate::instrument::{Asset, InstrumentId};

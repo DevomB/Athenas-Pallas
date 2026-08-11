@@ -37,6 +37,9 @@ pub struct PaperConfig {
     pub participation: ParticipationModel,
     /// When OCO sibling cancellation fires (full fill by default).
     pub oco_trigger: OcoTrigger,
+    /// Equity short-selling policy (disabled by default; see
+    /// [`crate::execution::ShortSellingPolicy`]).
+    pub short_selling: super::ShortSellingPolicy,
 }
 
 impl std::fmt::Debug for PaperConfig {
@@ -54,6 +57,14 @@ impl std::fmt::Debug for PaperConfig {
             )
             .field("participation", &self.participation.name())
             .field("oco_trigger", &self.oco_trigger.name())
+            .field(
+                "short_selling",
+                &if self.short_selling.enabled {
+                    self.short_selling.margin_model.name()
+                } else {
+                    "disabled"
+                },
+            )
             .finish()
     }
 }
@@ -68,6 +79,7 @@ impl Default for PaperConfig {
             fee_schedule: None,
             participation: ParticipationModel::Unlimited,
             oco_trigger: OcoTrigger::FullFill,
+            short_selling: super::ShortSellingPolicy::default(),
         }
     }
 }

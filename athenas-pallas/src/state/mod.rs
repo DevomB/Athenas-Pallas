@@ -5,10 +5,12 @@ pub mod cashflow;
 pub mod fx;
 mod market;
 pub mod oms;
+pub mod short;
 
 pub use crate::instrument::{InstrumentIndex, InstrumentMeta, InstrumentRegistry};
 pub use cashflow::{CashFlowKind, CashFlowLedger, CashFlowRecord};
 pub use fx::FxTable;
+pub use short::{BorrowEvent, BorrowEventKind, ShortLedger, ShortRowState};
 
 use self::oms::OrderStore;
 use crate::book::MboBook;
@@ -71,6 +73,8 @@ pub struct GlobalState {
     pub rejection_log: Vec<RejectionRecord>,
     /// Append-only ledger of non-fill cash movements (funding, coupons, settlements, ...).
     pub cash_flows: CashFlowLedger,
+    /// Equity short-borrow side-ledger (inert unless the short-selling policy is active).
+    pub short: ShortLedger,
     /// Risk rejection count.
     pub risk_rejection_count: u64,
     /// Execution rejection count.
@@ -107,6 +111,7 @@ impl GlobalState {
             fill_log: Vec::new(),
             rejection_log: Vec::new(),
             cash_flows: CashFlowLedger::default(),
+            short: ShortLedger::new(n),
             risk_rejection_count: 0,
             execution_rejection_count: 0,
             synthetic_half_spread_bps: Decimal::from(5u64),
@@ -284,6 +289,20 @@ impl GlobalState {
                 "unreconciled {id}: balances[{}] != positions[{}]",
                 meta.base, ix.0
             );
+        }
+        if self.short.is_active() {
+            for (ix, id, meta) in self.registry.iter() {
+                if meta.asset_class != crate::instrument::AssetClass::Equity {
+                    continue;
+                }
+                let expected = (-self.positions[ix.0]).max(Decimal::ZERO);
+                assert_eq!(
+                    self.short.borrowed_qty(ix.0),
+                    expected,
+                    "unreconciled short ledger {id}: borrowed_qty != max(-positions[{}], 0)",
+                    ix.0
+                );
+            }
         }
     }
 

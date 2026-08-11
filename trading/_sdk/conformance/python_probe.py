@@ -68,6 +68,17 @@ def on_event(ctx: Ctx, event: dict) -> dict:
     bar = bar_from_event(event)
     if bar is None:
         raise RuntimeError("expected Market.Bar event")
+    if ctx.borrowed_qty is not None:
+        # Activated v3 short-selling account fields must arrive together and parse as
+        # decimal strings.
+        for name in ("restricted_proceeds", "free_collateral", "margin_required"):
+            if getattr(ctx, name) is None:
+                raise RuntimeError(f"short ctx missing {name}")
+        if float(ctx.borrowed_qty) <= 0.0:
+            raise RuntimeError(f"expected positive borrowed_qty, got {ctx.borrowed_qty}")
+        float(ctx.restricted_proceeds)
+        float(ctx.free_collateral)
+        float(ctx.margin_required)
     instrument = ctx.instrument or {
         "exchange": ctx.instruments[0]["exchange"],
         "symbol": ctx.instruments[0]["symbol"],

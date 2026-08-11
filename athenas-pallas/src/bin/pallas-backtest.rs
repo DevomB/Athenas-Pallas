@@ -95,6 +95,11 @@ struct Args {
     oco_trigger: Option<String>,
     #[arg(long, help = "Day-order expiry model: day_utc or day_session")]
     day_expiry: Option<String>,
+    #[arg(
+        long,
+        help = "Enable equity short selling (reg_t_simple 0.50/0.30 defaults); borrow terms come from [short_selling] in --config TOML, and symbols without borrow terms fail closed"
+    )]
+    short_selling: bool,
     #[arg(long)]
     output: Option<PathBuf>,
     #[arg(short, long)]
@@ -265,6 +270,9 @@ fn apply_cli_overrides(
     }
     if let Some(day_expiry) = &args.day_expiry {
         cfg.day_expiry = athenas_pallas::backtest::config::parse_day_expiry(day_expiry)?;
+    }
+    if args.short_selling {
+        cfg.short_selling.enabled = true;
     }
     if args.verbose {
         cfg.verbose = true;
@@ -519,6 +527,19 @@ mod tests {
         let config = config_from_args(&["pallas-backtest", "--periods-per-year", "252"]);
         assert!(!config.auto_periods_per_year);
         assert_eq!(config.periods_per_year, 252.0);
+    }
+
+    #[test]
+    fn short_selling_flag_enables_policy_with_defaults() {
+        let config = config_from_args(&["pallas-backtest"]);
+        assert!(!config.short_selling.enabled);
+
+        let config = config_from_args(&["pallas-backtest", "--short-selling"]);
+        assert!(config.short_selling.enabled);
+        assert_eq!(config.short_selling.margin_model.name(), "reg_t_simple");
+        // No borrow terms and no general collateral: unknown symbols still fail closed.
+        assert!(config.short_selling.borrow.is_empty());
+        assert!(config.short_selling.general_collateral.is_none());
     }
 
     #[test]

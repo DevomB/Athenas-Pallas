@@ -27,6 +27,12 @@ class Ctx:
     fills: list[dict] = field(default_factory=list)
     rejections: list[dict] = field(default_factory=list)
     instrument: Optional[dict] = field(default=None)
+    #: v3 short-selling account fields; ``None`` unless the engine's short-selling policy
+    #: is active (their activation is additive within protocol v3).
+    borrowed_qty: Optional[str] = field(default=None)
+    restricted_proceeds: Optional[str] = field(default=None)
+    free_collateral: Optional[str] = field(default=None)
+    margin_required: Optional[str] = field(default=None)
 
 
 @dataclass(frozen=True)

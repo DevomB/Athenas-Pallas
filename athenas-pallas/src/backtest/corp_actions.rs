@@ -312,6 +312,38 @@ mod tests {
     }
 
     #[test]
+    fn cash_dividend_debits_quote_for_short() {
+        // Signed position math: a short position PAYS the dividend on the ex-date.
+        let (mut state, id) = equity_state(-Decimal::from(10u64), Decimal::from(1_000u64));
+        state
+            .balances
+            .insert(Asset::new("AAPL"), -Decimal::from(10u64));
+        let mut ledger = CorpActionLedger::new();
+        ledger.schedule([CorpAction {
+            id: "div-short".into(),
+            instrument: id,
+            ex_date: Date::from_calendar_date(2024, Month::June, 3).unwrap(),
+            kind: CorpActionKind::CashDividend {
+                amount_per_share: Decimal::new(25, 2), // $0.25 x -10 shares = -$2.50
+            },
+        }]);
+        let n = ledger.apply_due(&mut state, time::macros::datetime!(2024-06-03 14:30:00 UTC));
+        assert_eq!(n, 1);
+        assert_eq!(
+            state.balances.get(&Asset::new("USD")).copied().unwrap(),
+            Decimal::new(9975, 1) // 1000 - 2.50
+        );
+        assert_eq!(state.positions[0], -Decimal::from(10u64));
+        let settlement = &ledger.settlements()[0];
+        assert_eq!(settlement.cash_delta, -Decimal::new(25, 1));
+        assert_eq!(settlement.position_before, -Decimal::from(10u64));
+        let flows = state.cash_flows.records();
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].kind, crate::state::CashFlowKind::Dividend);
+        assert_eq!(flows[0].amount, -Decimal::new(25, 1));
+    }
+
+    #[test]
     fn split_scales_shares_not_cash() {
         let (mut state, id) = equity_state(Decimal::from(100u64), Decimal::from(5_000u64));
         let mut ledger = CorpActionLedger::new();

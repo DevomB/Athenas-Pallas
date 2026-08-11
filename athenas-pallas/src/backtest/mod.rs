@@ -37,7 +37,7 @@ pub use pbar::{is_pbar_path, read_pbar, write_pbar};
 pub use replay::read_events_jsonl;
 pub use report::{
     BacktestParameters, BacktestReport, DataMetadata, DataSourceMetadata, FinalPosition,
-    PendingOrder,
+    PendingOrder, ShortSellingReport,
 };
 pub use runner::BacktestRunner;
 pub use session::{
