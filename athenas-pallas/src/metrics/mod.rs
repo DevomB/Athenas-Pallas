@@ -1,22 +1,37 @@
 //! Performance metrics from an equity curve and fill ledger.
 
 mod ledger;
+pub mod options_analytics;
 mod performance;
 mod positions;
+mod research;
+pub mod risk;
 
 pub use ledger::{per_strategy_pnl, trade_ledger_from_fills, StrategyPnlRow, TradeLedger};
-pub use performance::{
-    summarize, summarize_with_fills, summarize_with_fills_and_rf, PerformanceSummary,
-    RollingMetrics,
+pub use options_analytics::{
+    analytics_greeks_snapshot, option_analytics, OptionAnalytics, OptionAnalyticsFailure,
+    OptionAnalyticsRow,
 };
+pub use performance::{summarize, summarize_with_fills_and_rf, PerformanceSummary, RollingMetrics};
 pub use positions::{strategy_position_report, StrategyPositionRow};
+pub use research::{
+    cost_attribution, historical_var_es, research_metrics, side_attribution, AttributionRow,
+    CashFlowAttributionRow, CostAttribution, FeeAttributionRow, MetricValue, ResearchMetrics,
+    SideAttribution, TailRiskRow,
+};
+pub use risk::{
+    defined_risk_structures, greeks_exposure, position_exposures_in, stress_scenarios,
+    working_order_exposure_in, ExposureMetrics, ExposureTracker, GreeksExposure, PositionExposures,
+    StressScenario, StressScenarioResult, UnderlyingGreeks,
+};
 
 #[cfg(test)]
 mod tests {
     use super::strategy_position_report;
     use crate::events::AccountEvent;
+    use crate::events::{OrderId, Side, StrategyId};
+    use crate::instrument::{Asset, InstrumentId};
     use crate::state::{GlobalState, InstrumentMeta, InstrumentRegistry};
-    use crate::types::{Asset, InstrumentId, OrderId, Side, StrategyId};
     use rust_decimal::Decimal;
     use std::collections::HashMap;
 
@@ -45,6 +60,7 @@ mod tests {
             simulation_model: None,
             fee_schedule: None,
             participation_model: None,
+            leg_group: None,
         });
 
         let rows = strategy_position_report(&state);

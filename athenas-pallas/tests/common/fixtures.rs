@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use athenas_pallas::instrument::InstrumentMeta;
-use athenas_pallas::types::{Asset, InstrumentId};
+use athenas_pallas::instrument::{Asset, InstrumentId};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -34,6 +34,13 @@ pub fn test_balances() -> HashMap<Asset, Decimal> {
 /// Crypto-shaped fixture instrument for BTCUSDT CSV data (`test:BTCUSDT`).
 pub fn crypto_fixture_instrument() -> InstrumentId {
     InstrumentId::new("test", "BTCUSDT")
+}
+
+/// Write a throwaway scripted-strategy file under the OS temp dir and return its path.
+pub fn write_temp_script(name: &str, body: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, body).expect("write script");
+    path
 }
 
 /// Spot metadata for [`crypto_fixture_instrument`].

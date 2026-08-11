@@ -6,7 +6,8 @@
 //! trigger/cross condition could be satisfied by the current L1 or bar high/low — `O(log m + k)`
 //! instead of scanning every open order on the instrument each market event.
 
-use crate::types::{InstrumentId, OpenOrder, OrderId, OrderStatus, OrderType, Side};
+use crate::events::{OpenOrder, OrderId, OrderStatus, OrderType, Side};
+use crate::instrument::InstrumentId;
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -124,6 +125,9 @@ impl OrderStore {
 
     /// Merge a venue-style order update into the book (same rules as
     /// [`crate::state::GlobalState::apply_account`]).
+    ///
+    /// Only terminal statuses evict: `Open` and `PartiallyFilled` orders keep resting (a
+    /// partial fill re-inserts the order with its reduced remainder).
     pub fn apply_order_update(&mut self, o: OpenOrder) {
         if matches!(
             o.status,
@@ -133,6 +137,13 @@ impl OrderStore {
         } else {
             self.insert_order(o);
         }
+    }
+
+    /// Cancel `id` and insert `new_order` as its successor, recording `replaces` lineage.
+    pub fn replace(&mut self, id: &OrderId, mut new_order: OpenOrder) {
+        self.remove_order(id);
+        new_order.replaces = Some(id.clone());
+        self.insert_order(new_order);
     }
 
     fn insert_order(&mut self, o: OpenOrder) {
@@ -170,22 +181,6 @@ impl OrderStore {
     ///
     /// The caller still runs full fill rules (`FillModel`, balance checks) on each candidate; this
     /// only prunes orders that are provably out of range for the current bar/L1.
-    pub fn pollable_ids(
-        &self,
-        instrument: &InstrumentId,
-        bid: Option<Decimal>,
-        ask: Option<Decimal>,
-        high: Option<Decimal>,
-        low: Option<Decimal>,
-    ) -> Vec<OrderId> {
-        let Some(book) = self.books.get(instrument) else {
-            return Vec::new();
-        };
-        let mut out = OrderIdBuffer::new();
-        book.pollable_ids(bid, ask, high, low, &mut out);
-        out.into_vec()
-    }
-
     pub(crate) fn pollable_ids_into(
         &self,
         instrument: &InstrumentId,
@@ -198,32 +193,6 @@ impl OrderStore {
         out.clear();
         if let Some(book) = self.books.get(instrument) {
             book.pollable_ids(bid, ask, high, low, out);
-        }
-    }
-
-    /// Iterate the working orders resting on one instrument (clones the matching orders).
-    pub fn orders_for_instrument(&self, instrument: &InstrumentId) -> Vec<OpenOrder> {
-        let Some(book) = self.books.get(instrument) else {
-            return Vec::new();
-        };
-        let mut ids = Vec::new();
-        self.collect_all_ids(book, &mut ids);
-        ids.into_iter()
-            .filter_map(|id| self.orders.get(&id).cloned())
-            .collect()
-    }
-
-    fn collect_all_ids(&self, book: &InstrumentBooks, out: &mut Vec<OrderId>) {
-        out.clear();
-        for map in [
-            &book.buy_limits,
-            &book.sell_limits,
-            &book.buy_stops,
-            &book.sell_stops,
-        ] {
-            for ids in map.values() {
-                out.extend(ids.iter().cloned());
-            }
         }
     }
 
@@ -260,7 +229,21 @@ impl OrderStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{InstrumentId, OrderType, Side};
+    use crate::events::{OrderType, Side};
+    use crate::instrument::InstrumentId;
+
+    fn pollable_ids(
+        store: &OrderStore,
+        instrument: &InstrumentId,
+        bid: Option<Decimal>,
+        ask: Option<Decimal>,
+        high: Option<Decimal>,
+        low: Option<Decimal>,
+    ) -> Vec<OrderId> {
+        let mut out = OrderIdBuffer::new();
+        store.pollable_ids_into(instrument, bid, ask, high, low, &mut out);
+        out.into_vec()
+    }
 
     fn order(
         id: u64,
@@ -284,6 +267,11 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             strategy_id: None,
+            time_in_force: crate::events::TimeInForce::Gtc,
+            reduce_only: false,
+            replaces: None,
+            placed_at: time::OffsetDateTime::UNIX_EPOCH,
+            leg_group: None,
         }
     }
 
@@ -369,7 +357,7 @@ mod tests {
         ));
 
         let ask = Decimal::new(100, 0);
-        let ids = store.pollable_ids(&a, None, Some(ask), None, None);
+        let ids = pollable_ids(&store, &a, None, Some(ask), None, None);
         // Buy limits at 101 and 105 cross when ask=100; 99 does not.
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&OrderId::from_venue_u64(2)));
@@ -402,7 +390,7 @@ mod tests {
 
         let high = Decimal::new(103, 0);
         let low = Decimal::new(97, 0);
-        let ids = store.pollable_ids(&a, None, None, Some(high), Some(low));
+        let ids = pollable_ids(&store, &a, None, None, Some(high), Some(low));
         assert_eq!(ids.len(), 2);
     }
 
@@ -433,7 +421,8 @@ mod tests {
             ));
         }
 
-        let exact = store.pollable_ids(
+        let exact = pollable_ids(
+            &store,
             &instrument,
             Some(price),
             Some(price),
@@ -442,7 +431,8 @@ mod tests {
         );
         assert_eq!(exact.len(), 5);
 
-        let miss = store.pollable_ids(
+        let miss = pollable_ids(
+            &store,
             &instrument,
             Some(price - Decimal::ONE),
             Some(price + Decimal::ONE),
@@ -450,6 +440,41 @@ mod tests {
             Some(price + Decimal::ONE),
         );
         assert!(miss.is_empty());
+    }
+
+    #[test]
+    fn replace_cancels_predecessor_and_records_lineage() {
+        let a = InstrumentId::new("test", "BTCUSDT");
+        let mut store = OrderStore::new();
+        store.apply_order_update(order(
+            1,
+            &a,
+            OrderStatus::Open,
+            OrderType::Limit,
+            Side::Buy,
+            Some(Decimal::from(100)),
+            None,
+        ));
+        let successor = order(
+            2,
+            &a,
+            OrderStatus::Open,
+            OrderType::Limit,
+            Side::Buy,
+            Some(Decimal::from(101)),
+            None,
+        );
+
+        store.replace(&OrderId::from_venue_u64(1), successor);
+
+        assert!(store.get(&OrderId::from_venue_u64(1)).is_none());
+        let replaced = store.get(&OrderId::from_venue_u64(2)).unwrap();
+        assert_eq!(replaced.replaces, Some(OrderId::from_venue_u64(1)));
+        assert_eq!(store.instrument_order_count(&a), 1);
+        assert_eq!(
+            pollable_ids(&store, &a, None, Some(Decimal::from(101)), None, None),
+            vec![OrderId::from_venue_u64(2)]
+        );
     }
 
     #[test]
@@ -479,7 +504,7 @@ mod tests {
         assert_eq!(store.instrument_order_count(&a), 0);
         assert_eq!(store.instrument_order_count(&b), 1);
         assert_eq!(
-            store.pollable_ids(&b, None, None, None, Some(Decimal::from(90))),
+            pollable_ids(&store, &b, None, None, None, Some(Decimal::from(90))),
             vec![OrderId::from_venue_u64(1)]
         );
 

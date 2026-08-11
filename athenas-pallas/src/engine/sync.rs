@@ -2,15 +2,16 @@
 
 use super::commands::{
     apply_account_events, apply_control_sync, process_controls_sync, process_intents_sync,
-    record_rejection,
+    record_rejection, reject_failed_leg_groups,
 };
-use crate::error::Result;
+use crate::engine::risk::RiskEngine;
+use crate::events::Result;
+use crate::events::TradingState;
 use crate::events::{Event, MarketEvent, OrderIntent, RejectionKind};
 use crate::execution::SyncExecutionGateway;
-use crate::risk::RiskEngine;
+use crate::instrument::InstrumentId;
 use crate::state::GlobalState;
 use crate::strategy::{Strategy, StrategyContext, StrategyControl};
-use crate::types::{InstrumentId, TradingState};
 use time::OffsetDateTime;
 use tracing::warn;
 
@@ -103,6 +104,7 @@ where
     let mut controls = Vec::new();
     strategy.drain_controls(&mut controls);
     process_controls_sync(state, exec, risk, &mut controls)?;
+    reject_failed_leg_groups(state, risk, intents);
     process_intents_sync(state, risk, exec, intents);
 
     Ok(())
@@ -183,25 +185,16 @@ pub(crate) fn collect_replay_bar_intents_sync<S: Strategy>(
     pending: &mut Vec<OrderIntent>,
 ) -> Result<()> {
     let now = event.timestamp();
-    state.refresh_daily_risk_anchor(now);
-    if state.paused || state.trading_state == TradingState::Disabled {
-        return Ok(());
-    }
-    let ctx = StrategyContext { now, state };
-    scratch.clear();
-    strategy.on_replay_event(&ctx, event, scratch);
-    let mut controls = Vec::new();
-    strategy.drain_controls(&mut controls);
-    process_controls_sync(state, exec, risk, &mut controls)?;
-    for intent in scratch.drain(..) {
-        if let Err(error) = risk.validate(state, &intent) {
-            warn!(target: "athenas_pallas::engine", "risk: {error}");
-            record_rejection(state, RejectionKind::Risk, &intent, error.to_string());
-        } else {
-            pending.push(intent);
-        }
-    }
-    Ok(())
+    collect_intents_sync(
+        state,
+        strategy,
+        risk,
+        exec,
+        now,
+        scratch,
+        pending,
+        |s, ctx, out| s.on_replay_event(ctx, event, out),
+    )
 }
 
 /// Owned-event counterpart to [`collect_replay_bar_intents_sync`].
@@ -215,16 +208,44 @@ pub(crate) fn collect_replay_event_intents_sync<S: Strategy>(
     pending: &mut Vec<OrderIntent>,
 ) -> Result<()> {
     let now = event_time(event);
+    collect_intents_sync(
+        state,
+        strategy,
+        risk,
+        exec,
+        now,
+        scratch,
+        pending,
+        |s, ctx, out| s.on_event(ctx, event, out),
+    )
+}
+
+/// Shared collector body: run one strategy callback, apply its controls, and retain
+/// risk-validated intents for the next market update (rejecting the rest).
+#[allow(clippy::too_many_arguments)]
+fn collect_intents_sync<S: Strategy, E: SyncExecutionGateway>(
+    state: &mut GlobalState,
+    strategy: &mut S,
+    risk: &RiskEngine,
+    exec: &E,
+    now: OffsetDateTime,
+    scratch: &mut Vec<OrderIntent>,
+    pending: &mut Vec<OrderIntent>,
+    invoke: impl FnOnce(&mut S, &StrategyContext<'_>, &mut Vec<OrderIntent>),
+) -> Result<()> {
     state.refresh_daily_risk_anchor(now);
     if state.paused || state.trading_state == TradingState::Disabled {
         return Ok(());
     }
     let ctx = StrategyContext { now, state };
     scratch.clear();
-    strategy.on_event(&ctx, event, scratch);
+    invoke(strategy, &ctx, scratch);
     let mut controls = Vec::new();
     strategy.drain_controls(&mut controls);
     process_controls_sync(state, exec, risk, &mut controls)?;
+    // Judge leg groups whole at submission, before the latency queue splits legs across
+    // their instruments' bars.
+    reject_failed_leg_groups(state, risk, scratch);
     for intent in scratch.drain(..) {
         if let Err(error) = risk.validate(state, &intent) {
             warn!(target: "athenas_pallas::engine", "risk: {error}");
@@ -277,6 +298,7 @@ pub(crate) fn finalize_strategy_sync<S: Strategy>(
     let ctx = StrategyContext { now, state };
     intents.clear();
     strategy.on_finish(&ctx, intents);
+    reject_failed_leg_groups(state, risk, intents);
     process_intents_sync(state, risk, exec, intents);
     let mut controls = Vec::new();
     strategy.drain_controls(&mut controls);

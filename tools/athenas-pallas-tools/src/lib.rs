@@ -1,5 +1,9 @@
 //! Shared execution helpers for the Pallas CLI tools.
 
+pub mod jobs;
+pub mod ohlcv_csv;
+pub mod sweep;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 

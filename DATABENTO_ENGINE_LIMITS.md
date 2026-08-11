@@ -29,8 +29,9 @@ cache is accepted.
   `DatedFuturesRollPolicy` / `RollLedger` (dated raw symbols and explicit engine rolls are supported).
 - Adjustment policies apply only to single-symbol OHLCV materializations and never overwrite the raw cache.
 - Databento option definitions are not applied to replay because exercise style is absent from the
-  normalized definition fields used by the engine. Local options are explicit European
-  cash-settled contracts only.
+  normalized definition fields used by the engine; OPRA chain acquisition is unsupported. Local
+  options are fully executable (European/American, cash/physical settlement) but every contract
+  must be configured explicitly in TOML — see `data/README.md`.
 - MBP-10 depletes displayed snapshot size across simulated orders until the next book event; it is
   still not a queue-position or market-impact model.
 - MBO/L3 reconstruction (`void_position`) accepts Databento `--schema mbo` JSONL caches and local

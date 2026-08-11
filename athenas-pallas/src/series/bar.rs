@@ -12,8 +12,8 @@ use time::macros::format_description;
 use time::{OffsetDateTime, PrimitiveDateTime};
 
 use crate::events::{Event, MarketEvent};
-use crate::source::HistoricalSource;
-use crate::types::{ExchangeId, InstrumentId, Symbol};
+use crate::instrument::{ExchangeId, InstrumentId, Symbol};
+use crate::series::source::HistoricalSource;
 
 /// One OHLCV CSV row.
 #[derive(Clone, Debug, Deserialize)]
@@ -203,7 +203,9 @@ impl BarSeries {
     /// `resolve_periods_per_year` path allocated at startup. Deltas are computed in integer
     /// seconds; only a `Vec<i64>` of spacings is needed for the median.
     pub fn infer_periods_per_year(&self, class: crate::instrument::AssetClass) -> f64 {
-        use crate::interval::{default_periods_per_year, infer_periods_per_year_from_spacing};
+        use crate::series::interval::{
+            default_periods_per_year, infer_periods_per_year_from_spacing,
+        };
         if self.bars.len() < 2 {
             return default_periods_per_year(class);
         }

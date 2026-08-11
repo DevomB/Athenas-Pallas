@@ -24,27 +24,13 @@ cargo run --release -p athenas-pallas --features databento --bin pallas-backtest
 Set `DATABENTO_API_KEY` before fetching uncached data. Add `--estimate-only` to validate the
 entitled schema/date range and save a read-only `*.inspect.json` capability/cost result without
 downloading market data. The provider path writes a CSV cache under `data/databento/`, then uses
-the same backtest replay path as local files. A paid fetch also writes a versioned
-`*.manifest.json`; the engine reuses the CSV only when the request fields and SHA-256 still match,
-and the backtest report records that manifest path. `--adjustment split-adjusted` and
-`--adjustment total-return-adjusted` preserve the raw CSV and write a separate adjusted cache whose
-manifest binds the raw data, complete factor response, selected policy, and derived checksum.
-For a dated derivative, add `--import-definitions`; inspection includes its cost and the run uses
-the persisted point-in-time definition rather than inferring contract economics from the symbol.
-Use `--schema trades`, `mbp-1`, `mbp-10`, `status`, or `imbalance` to cache normalized JSONL instead
-of OHLCV. Trade and top-of-book files are executable replay inputs; depth/status/auction events are
-delivered to strategies with source provenance. No queue-position or market-impact claim is made.
-When an MBP-10 snapshot is current, each market order uses displayed-level VWAP against residual
-size and rejects beyond what remains; size depletes across orders until the next book event. This
-is still not a queue-position or market-impact model.
-Normalized `BookMbo` events drive reset-aware L3 reconstruction (`void_position`); Databento
-`--schema mbo` fetch/cache materializes the same JSONL event stream.
-`--schema statistics` stores official venue statistics separately. Continuous and parent Databento
-symbols remain rejected at fetch; dated raw symbols plus an explicit `[roll_policy]` drive the
-auditable close/open roll ledger during replay.
-Local option replay is limited to explicit European cash settlement and sends that exercise style
-in the v2 strategy handshake. Databento option definitions are rejected because their normalized
-definition record does not establish exercise style.
+the same backtest replay path as local files; a paid fetch also writes a versioned
+`*.manifest.json`, and the engine reuses the cache only while the request fields and SHA-256
+still match. `--adjustment` materializes a separate factor-bound adjusted CSV;
+`--import-definitions` persists point-in-time contract economics for dated derivatives; event
+schemas (`trades`, `mbp-1`, `mbp-10`, `mbo`, `status`, `imbalance`, `statistics`) cache
+normalized JSONL replay inputs. The supported-product matrix and hard limits are in
+[`DATABENTO_ENGINE_LIMITS.md`](../DATABENTO_ENGINE_LIMITS.md).
 
 ## 2. Backtest (built-in buy-and-hold)
 

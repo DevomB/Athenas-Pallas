@@ -1,5 +1,5 @@
 use super::{AccountEvent, Event, MarketEvent};
-use crate::types::InstrumentId;
+use crate::instrument::InstrumentId;
 use time::OffsetDateTime;
 
 impl MarketEvent {
@@ -80,7 +80,7 @@ impl Event {
 mod tests {
     use super::*;
     use crate::events::{BookL2Snapshot, ControlEvent, RejectionKind, RejectionRecord, TimerEvent};
-    use crate::types::{Asset, InstrumentId};
+    use crate::instrument::{Asset, InstrumentId};
     use rust_decimal::Decimal;
 
     #[test]

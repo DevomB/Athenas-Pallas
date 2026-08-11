@@ -36,3 +36,134 @@ slow_window = 20
 # asset_class = "equity"
 # data = "data/SECOND_1d.csv"
 # data_format = "ohlcv"
+
+# Listed option row (every economic field explicit; nothing inferred from symbols).
+# The exact expiry instant comes from expiry_ts, or date-only expiry + expiry_time_utc:
+# [[instruments]]
+# exchange = "test"
+# symbol = "SPY_C500"
+# asset_class = "option"
+# contract_multiplier = "100"
+# option_kind = "call"
+# option_strike = "500"
+# option_underlying = "test:SPY"
+# option_exercise_style = "european"       # or "american"
+# option_settlement = "physical"           # or "cash"
+# option_deliverable_qty = "100"           # required iff physical
+# option_premium_currency = "USD"          # must equal the option row's quote asset
+# option_auto_exercise_threshold = "0.01"  # intrinsic per unit below which it expires worthless
+# expiry_ts = "2024-06-21T20:00:00Z"       # or: expiry = "2024-06-21" + expiry_time_utc = "20:00:00"
+# data = "data/SPY_C500_1d.csv"
+# data_format = "ohlcv"
+
+# Economics mode: permissive (default) keeps derived defaults but names every one under
+# the report's parameters.economic_models; strict hard-errors before replay on any run
+# that would consume a derived economic default (constant perp funding, derived
+# maintenance, missing margin_initial_rate, unnamed futures expiry settlement).
+# economics = "strict"
+
+# Per-instrument derivative economics (flat fields on [instrument] / [[instruments]],
+# like every other instrument economic — there is no global [perp] scope):
+# [instrument]
+# asset_class = "perp"
+# margin_initial_rate = "0.1"
+# funding_source = "csv:data/funding/btcusdt.csv"  # ts,rate rows; rate PER 8H interval,
+#                                                  # consumed last-at-or-before each
+#                                                  # 00/08/16 UTC funding boundary
+# margin_maintenance_rate = "0.004"                # flat, OR tiers (not both):
+# margin_tiers = [
+#   { notional_ceiling = "1000000", maintenance_rate = "0.004" },
+#   { notional_ceiling = "5000000", maintenance_rate = "0.01" },
+# ]                                                # ascending ceilings; above the top
+#                                                  # ceiling the top rate applies
+# liquidation_fee_bps = "50"                       # penalty on forced liquidation
+# settlement = "cash"                              # dated futures only; physical is a
+#                                                  # named unsupported error
+
+# Opt-in daily futures variation margin (absent = mark at close, no daily settlement):
+# [futures]
+# variation_margin = "daily_mark_settlement"
+
+# Opt-in FX financing (both sources required together; ANNUAL bps, act/360 per elapsed
+# UTC day; longs pay the long rate, shorts receive the short rate):
+# [fx.financing]
+# long_rate_source = "csv:data/rates/usd_long.csv"
+# short_rate_source = "csv:data/rates/usd_short.csv"
+
+# Listed-option run policies:
+# [options]
+# exercise_shortfall = "cash_settle_intrinsic"           # named physical-delivery fallback
+# short_margin_model = "premium_plus_pct_underlying"     # omit = short options rejected
+# short_margin_a = "0.20"
+# short_margin_b = "0.10"
+# multi_leg = "legs_sequential_same_bar"                 # or "all_or_none_net_debit"
+# [[options.assignments]]                                # explicit early assignment (American shorts)
+# instrument = "test:SPY_C500"
+# date = "2024-06-10"
+# qty = "1"
+
+# Order-lifecycle policies (deterministic; defaults shown):
+# [orders]
+# latency_bars = 0                # intents rest N completed bars before becoming eligible
+# oco_trigger = "full_fill"       # or "first_fill": when OCO siblings are canceled
+# day_expiry = "day_utc"          # or "day_session": when tif = "day" orders expire
+
+# Equity short selling (off by default; missing borrow economics fail closed):
+# [short_selling]
+# enabled = true
+# margin_model = "reg_t_simple"       # only supported model (simplified, not regulation-exact)
+# initial_pct = "0.5"
+# maintenance_pct = "0.3"
+# general_collateral_rate_bps = "50"  # fallback borrow rate; omit = unlisted symbols rejected
+# [[short_selling.borrow]]
+# instrument = "test:EXAMPLE"
+# available_qty = "10000"             # omit for unlimited borrow at this rate
+# annual_rate_bps = "75"              # act/360 daily accrual at close
+# recalls = [{ date = "2024-03-15", qty = "500" }]  # lender recall -> forced buy-in
+
+# Option analytics (reporting only — theoretical values never feed fills/margin/settlement;
+# every input is sourced: inline { value, source } or { csv } ts,value series read
+# last-at-or-before each evaluation instant; missing sources fail closed):
+# [analytics]
+# enabled = true
+# american_model = "crr_binomial"                    # only supported model
+# crr_steps = 200                                    # 1..=2000
+# surface_interpolation = "linear_strike_nearest_expiry"  # only supported policy
+# rate = { value = "0.05", source = "assumed_flat" } # or { csv = "data/rates/sofr.csv" }
+# div_yield = { value = "0.0", source = "none" }
+# vol = { csv = "data/vol/spy_atm.csv" }
+
+# Portfolio risk reporting and gates (report defaults false for shape stability):
+# [risk]
+# report = true                   # streaming exposure/margin/collateral report section
+# max_gross_exposure = "100000"   # reject intents breaching projected gross exposure
+#                                 # (reporting-currency units, working orders included)
+# [[risk.stress]]                 # deterministic finish-time revaluation scenarios
+# name = "down_10_vol_up"
+# spot_shift_pct = "-0.10"
+# vol_shift_abs = 0.05            # optional; applies only when [analytics] is enabled
+
+# Research metrics (default false for shape stability): CAGR / annualized vol / Calmar /
+# historical VaR+ES, cost attribution, and long/short PnL attribution report sections.
+# [research]
+# metrics = true
+
+# Corporate actions (typed rows; applied on the ex-date during replay).
+# [[corp_actions]]
+# id = "div-2024-03"
+# instrument = "test:EXAMPLE"
+# ex_date = "2024-03-08"
+# type = "cash_dividend"          # or "split" (numerator/denominator),
+# amount_per_share = "0.24"       #    "special_cash", "stock_dividend" (shares_per_share)
+
+# Dated-futures roll policy (explicit legs + transition instants; the engine never
+# infers rolls from vendor continuous symbols):
+# [roll_policy]
+# root = "ES"
+# legs = [
+#   { instrument = { exchange = "cme", symbol = "ESM4" }, contract_multiplier = "50" },
+#   { instrument = { exchange = "cme", symbol = "ESU4" }, contract_multiplier = "50" },
+# ]
+# transitions = [
+#   { roll_at = "2024-06-13T13:30:00Z", from = { exchange = "cme", symbol = "ESM4" }, to = { exchange = "cme", symbol = "ESU4" } },
+# ]

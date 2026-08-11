@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 
 /// Concrete strategy runtime inferred from the filesystem.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +76,7 @@ pub fn detect_strategy(path: &Path) -> Option<ResolvedStrategy> {
     }
 }
 
+/// Ordered, deduplicated search tiers: exact path, cwd-relative, then per project root.
 fn strategy_candidates(strategy: &Path) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -87,26 +88,36 @@ fn strategy_candidates(strategy: &Path) -> Vec<PathBuf> {
     };
 
     push(strategy.to_path_buf());
+    push_cwd_candidate(strategy, &mut push);
+    for root in project_roots() {
+        push_root_candidates(strategy, &root, &mut push);
+    }
+
+    out
+}
+
+/// Tier 2: a relative path resolved against the current working directory.
+fn push_cwd_candidate(strategy: &Path, push: &mut impl FnMut(PathBuf)) {
     if let Ok(cwd) = std::env::current_dir() {
         if strategy.is_relative() {
             push(cwd.join(strategy));
         }
     }
+}
 
-    for root in project_roots() {
-        if strategy.is_relative() {
-            push(root.join(strategy));
-            if is_strategy_name(strategy) {
-                push(root.join("trading").join(strategy));
-            }
-        } else if let (Some(parent), Some(name)) = (strategy.parent(), strategy.file_name()) {
-            if parent.join("trading").is_dir() {
-                push(parent.join("trading").join(name));
-            }
+/// Tier 3: project-root-relative, then `trading/<name>` for bare strategy names; absolute
+/// paths retarget only into a sibling `trading/` directory.
+fn push_root_candidates(strategy: &Path, root: &Path, push: &mut impl FnMut(PathBuf)) {
+    if strategy.is_relative() {
+        push(root.join(strategy));
+        if is_strategy_name(strategy) {
+            push(root.join("trading").join(strategy));
+        }
+    } else if let (Some(parent), Some(name)) = (strategy.parent(), strategy.file_name()) {
+        if parent.join("trading").is_dir() {
+            push(parent.join("trading").join(name));
         }
     }
-
-    out
 }
 
 fn project_roots() -> Vec<PathBuf> {

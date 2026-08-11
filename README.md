@@ -7,9 +7,22 @@
 
 Event-driven algorithmic **backtesting** in Rust. Replay CSV or pbar history, run in-process or external C++/Python strategies, and export performance reports.
 
-- Sync CSV replay hot path (sub-microsecond/bar amortized for a noop strategy; ~0.43–0.60 us/bar depending on host — see [benchmarks](docs/benchmarks.txt))
-- Python and C++ strategies over newline JSON ([protocol](trading/protocol.md))
+- Sync CSV replay hot path (roughly 0.4–1.4 us/bar amortized for a noop strategy depending on host — see [benchmarks](docs/benchmarks.txt))
+- Python and C++ strategies over newline JSON protocol v3 ([protocol](trading/protocol.md)):
+  partial fills, GTC/Day/IOC/FOK, cancel/replace, reduce-only, multi-leg groups, exercise intents
 - Local CSV, pbar, FX L1, and futures bar workflows
+- Equity short selling: `reg_t_simple` margin, borrow ledger with recalls/forced buy-ins,
+  maintenance liquidation ([short_selling] table in [examples/backtest.toml](examples/backtest.toml))
+- Executable listed options: fail-closed contract metadata, cash/physical exercise and
+  assignment, American via exercise intents + scheduled assignments, covered/secured
+  structures and named multi-leg policies ([options] table; [data/README.md](data/README.md))
+- Option analytics (reporting only): BSM/Black-76/CRR, IV, parity, vol surface with sourced
+  inputs and finish-time greeks ([analytics] table in [examples/backtest.toml](examples/backtest.toml))
+- Strict economics mode: `economics = "strict"` hard-errors on any derived economic default;
+  historical funding CSVs, margin tiers, expiry settlement, variation margin, FX financing
+  ([examples/backtest.toml](examples/backtest.toml))
+- Risk and research reporting: exposure/stress/liquidation records behind `[risk]`, CAGR /
+  vol / Calmar / VaR / ES plus cost and side attribution behind `[research]` (both default off)
 
 Current installed surface:
 
@@ -19,6 +32,15 @@ Current installed surface:
 - Market data ingestion: local CSV/pbar/JSONL files by default, plus optional Databento OHLCV,
   trades, MBP-1, MBP-10, status, imbalance, and statistics caches behind `--features databento`.
   There is no installed Alpha Vantage, Binance-live, or generic fetch package in this checkout.
+
+## Config surface
+
+`pallas-backtest` is configured by CLI flags or a TOML file (explicit CLI flags override TOML).
+The TOML tables are `[backtest]`, `[orders]`, `[short_selling]`, `[options]` (plus
+`[[options.assignments]]`), `[analytics]`, the top-level `economics` mode knob, `[futures]`,
+`[fx.financing]`, `[risk]` (plus `[[risk.stress]]`), `[research]`, `[[instruments]]`,
+`[[corp_actions]]`, and `[roll_policy]`. The annotated reference for every table is
+[`examples/backtest.toml`](examples/backtest.toml).
 
 ## Install
 
@@ -79,10 +101,6 @@ trading/
   simple_sma_cpp/
     CMakeLists.txt
     main.cpp
-  pfe_fisher_cpp/
-    CMakeLists.txt
-    main.cpp
-    backtest.toml
 ```
 
 Detection order:
@@ -154,49 +172,20 @@ range, rejects unavailable schemas or dates, checks whether point-in-time defini
 advertised, estimates the exact request cost, and writes `*.inspect.json` beside the planned cache
 without downloading market data.
 
-Databento cache export preserves the raw OHLCV values returned by the selected market-data schema;
-the engine only converts Databento fixed-point integers to decimal CSV text. Add
-`--adjustment split-adjusted` or `--adjustment total-return-adjusted` to keep that raw cache and
-separately materialize a factor-bound adjusted CSV. Pending factors are retained but not applied,
-rescinded factors remove the matching active factor, and shareholder option 1 is selected
-explicitly. `raw_symbol` refers to input symbology rather than adjusted prices.
+Every paid fetch writes a versioned `*.manifest.json` beside the cache; reuse requires both a
+matching manifest and a matching SHA-256 checksum, so legacy, partial, or modified files are
+fetched again instead of being trusted. `--adjustment split-adjusted` or
+`--adjustment total-return-adjusted` keeps the raw cache and separately materializes a
+factor-bound adjusted CSV; `--import-definitions` saves typed point-in-time contract metadata
+(tick size, lot, multiplier, currency, expiration, call/put/strike/underlying) so economics are
+never guessed from a symbol. Non-bar schemas (`trades`, `mbp-1`, `mbp-10`, `mbo`, `status`,
+`imbalance`, `statistics`) persist as replayable JSONL and drive the trade/quote/L2/L3
+execution paths; fills label their `simulation_model`.
 
-Every paid fetch writes a versioned `*.manifest.json` beside the CSV with the exact dataset,
-symbol, symbology, schema, UTC range, retrieval time, row count, raw SHA-256, client compatibility
-line, and explicit `raw` adjustment mode. Cache reuse requires both a matching manifest and a
-matching checksum; legacy, partial, or modified cache files are fetched again instead of being
-treated as complete. Backtest reports link the manifest from `data.sources[].manifest_path`.
-Adjusted manifests additionally bind the raw checksum, complete factor response, selected policy,
-and derived checksum; reports expose the policy at `data.sources[].adjustment_mode`.
-
-Add `--import-definitions` for dated futures/options. The cost inspection then includes the
-definition request, the typed point-in-time records are saved beside the raw cache, and the selected
-raw symbol supplies tick size, round lot, multiplier, currency, expiration, and explicit
-call/put/strike/underlying metadata. Missing economic fields and ambiguous parent symbols fail
-instead of receiving guessed defaults.
-
-Non-bar Databento schemas are persisted as replayable JSONL. Trade and MBP-1 events drive the
-existing trade/quote execution state; every event retains dataset, publisher id, instrument id,
-receive time, and sequence where the schema supplies it. MBP-10 is exposed as a ten-level snapshot,
-and status/imbalance records are first-class strategy events. Market orders against an MBP-10
-snapshot use displayed-level VWAP and reject quantities larger than the residual displayed side;
-fills label their `simulation_model`. Displayed size is depleted across orders until the next
-book snapshot; no queue position is claimed on the L2 path. MBO/L3 reconstruction is available for
-normalized `BookMbo` events (including Databento `--schema mbo` JSONL caches): clears, snapshot
-batches, sequence gaps, and bad-book flags reset the book and void simulated queue claims.
-Aggressive L3 fills stamp `void_position` and do not claim FIFO rank. Start MBO replay from a
-clear or snapshot boundary.
-
-`--schema statistics` retains official settlement, open-interest, volume, and other statistic
-records separately from trade-built bars. The engine rejects `continuous` and `parent` input
-symbology for Databento fetch because vendor continuous symbols are not yet bound to an explicit
-`DatedFuturesRollPolicy` / `RollLedger` materialization path. Request dated raw symbols and
-configure `[roll_policy]` in TOML (or `BacktestConfig.roll_policy`) so close/open rolls are
-engine-owned and auditable—not a hidden vendor price series.
-
-The local listed-option lifecycle is cash-settled European exercise against a separately replayed
-underlying. Databento option definitions are rejected because the definition schema does not
-identify exercise style; OPRA/American-option replay is not advertised as supported.
+The complete supported-product matrix and the current hard limits (continuous/parent symbology,
+option exercise style, queue-position claims) live in
+[`DATABENTO_ENGINE_LIMITS.md`](DATABENTO_ENGINE_LIMITS.md); engine-side gaps are tracked in
+[`ENGINE_FLAWS.md`](ENGINE_FLAWS.md).
 
 ## Project Layout
 
@@ -231,7 +220,7 @@ cargo run --release -p athenas-pallas-tools --bin pallas-resample -- --help
 cargo bench -p athenas-pallas --bench backtest_hotpath
 ```
 
-See [`docs/OPTIMIZATION_AUDIT.md`](docs/OPTIMIZATION_AUDIT.md) for the ranked Rust optimization backlog.
+See [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) for hot-path details, measured numbers, and the open optimization backlog.
 
 ## License
 

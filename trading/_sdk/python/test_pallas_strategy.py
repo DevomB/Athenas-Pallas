@@ -35,6 +35,7 @@ run(on_event, on_init=on_init)
             input=json.dumps(
                 {
                     "msg": "init",
+                    "protocol_version": 3,
                     "instruments": [{"exchange": "binance", "symbol": "ETHUSDT"}],
                 }
             )
@@ -47,8 +48,105 @@ run(on_event, on_init=on_init)
         )
         lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
         self.assertEqual(
-            json.loads(lines[0]), {"msg": "ready", "capabilities": ["finish"]}
+            json.loads(lines[0]),
+            {"msg": "ready", "protocol_version": 3, "capabilities": ["finish"]},
         )
+
+    def test_v2_init_is_refused(self) -> None:
+        script = '''
+import sys
+sys.path.insert(0, r"%s")
+from pallas_strategy import run
+
+run(lambda ctx, event: [])
+''' % SDK.as_posix()
+
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            input=json.dumps(
+                {
+                    "msg": "init",
+                    "protocol_version": 2,
+                    "instruments": [{"exchange": "binance", "symbol": "ETHUSDT"}],
+                }
+            )
+            + "\n",
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("engine speaks protocol 2", proc.stderr)
+        self.assertIn("SDK requires 3", proc.stderr)
+
+    def test_intent_helpers(self) -> None:
+        sys.path.insert(0, str(SDK))
+        from pallas_strategy import (
+            PROTOCOL_VERSION,
+            cancel_intent,
+            exercise_intent,
+            is_partially_filled,
+            order_intent,
+            replace_intent,
+        )
+
+        self.assertEqual(PROTOCOL_VERSION, 3)
+
+        instrument = {"exchange": "binance", "symbol": "BTCUSDT"}
+        minimal = order_intent(instrument, "Buy", "Market", "0.01")
+        self.assertEqual(
+            minimal,
+            {
+                "instrument": instrument,
+                "side": "Buy",
+                "order_type": "Market",
+                "qty": "0.01",
+            },
+        )
+        full = order_intent(
+            instrument,
+            "Sell",
+            "Limit",
+            "1",
+            price="40100",
+            time_in_force="ioc",
+            reduce_only=True,
+            client_order_id="cid-1",
+        )
+        self.assertEqual(full["time_in_force"], "ioc")
+        self.assertTrue(full["reduce_only"])
+        self.assertEqual(full["price"], "40100")
+        with self.assertRaises(ValueError):
+            order_intent(instrument, "Buy", "Market", "1", time_in_force="gtd")
+
+        self.assertEqual(
+            cancel_intent(client_order_id="cid-1"),
+            {"kind": "cancel", "client_order_id": "cid-1"},
+        )
+        with self.assertRaises(ValueError):
+            cancel_intent()
+        with self.assertRaises(ValueError):
+            cancel_intent(order_id="a", client_order_id="b")
+
+        self.assertEqual(
+            replace_intent(target_client_order_id="cid-1", qty="2", price="40000"),
+            {
+                "kind": "replace",
+                "target_client_order_id": "cid-1",
+                "qty": "2",
+                "price": "40000",
+            },
+        )
+        with self.assertRaises(ValueError):
+            replace_intent()
+
+        option = {"exchange": "cboe", "symbol": "SPY_C500"}
+        self.assertEqual(
+            exercise_intent(option, "1"),
+            {"kind": "exercise", "instrument": option, "qty": "1"},
+        )
+
+        self.assertTrue(is_partially_filled({"status": "partially_filled"}))
+        self.assertFalse(is_partially_filled({"status": "Open"}))
 
     def test_position_size_pct_equity(self) -> None:
         sys.path.insert(0, str(SDK))

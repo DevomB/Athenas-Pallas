@@ -1,16 +1,19 @@
 //! Pluggable strategy interface.
 #![allow(missing_docs)]
 
+mod buy_and_hold;
 pub mod external;
 pub mod protocol;
 pub mod sizing;
 
+use crate::events::{ClientOrderId, OrderId};
 use crate::events::{Event, OrderIntent, ReplayEvent};
+use crate::instrument::InstrumentId;
 use crate::state::GlobalState;
-use crate::types::{ClientOrderId, InstrumentId, OrderId};
 use rust_decimal::Decimal;
 use time::OffsetDateTime;
 
+pub use buy_and_hold::BuyAndHold;
 pub use external::ExternalStrategy;
 pub use protocol::PROTOCOL_VERSION;
 pub use sizing::position_size_pct_equity;
@@ -26,12 +29,17 @@ pub struct StrategyContext<'a> {
 pub enum StrategyControl {
     /// Cancel one engine order id.
     CancelOrder(OrderId),
+    /// Cancel one engine order and place `intent` as its successor (cancel/replace).
+    ReplaceOrder(OrderId, OrderIntent),
     /// Cancel the working order carrying this client id.
     CancelClientOrder(ClientOrderId),
     /// Cancel every working order.
     CancelAll,
     /// Cancel every working order and close all positions at market.
     Flatten,
+    /// Exercise `qty` contracts of a long American option position immediately (settles
+    /// per the contract's cash/physical terms; invalid requests are hard errors).
+    Exercise(InstrumentId, Decimal),
 }
 
 impl StrategyContext<'_> {
@@ -104,47 +112,5 @@ impl Strategy for NoopStrategy {
 
     fn uses_tick_replay(&self) -> bool {
         true
-    }
-}
-
-/// Multi-sleeve composite.
-pub struct CompositeStrategy {
-    pub children: Vec<Box<dyn Strategy + Send>>,
-}
-
-impl CompositeStrategy {
-    pub fn new(children: Vec<Box<dyn Strategy + Send>>) -> Self {
-        Self { children }
-    }
-}
-
-impl Strategy for CompositeStrategy {
-    fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &Event, out: &mut Vec<OrderIntent>) {
-        for child in &mut self.children {
-            child.on_event(ctx, event, out);
-        }
-    }
-
-    fn on_replay_event(
-        &mut self,
-        ctx: &StrategyContext<'_>,
-        event: &ReplayEvent<'_>,
-        out: &mut Vec<OrderIntent>,
-    ) {
-        for child in &mut self.children {
-            child.on_replay_event(ctx, event, out);
-        }
-    }
-
-    fn drain_controls(&mut self, out: &mut Vec<StrategyControl>) {
-        for child in &mut self.children {
-            child.drain_controls(out);
-        }
-    }
-
-    fn on_finish(&mut self, ctx: &StrategyContext<'_>, out: &mut Vec<OrderIntent>) {
-        for child in &mut self.children {
-            child.on_finish(ctx, out);
-        }
     }
 }

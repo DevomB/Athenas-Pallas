@@ -1,7 +1,7 @@
 //! Realized PnL statistics from chronological fill records.
 
 use crate::events::FillRecord;
-use crate::types::{Side, StrategyId};
+use crate::events::{Side, StrategyId};
 use rust_decimal::prelude::{Signed, ToPrimitive};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, HashMap};
@@ -89,7 +89,8 @@ fn trade_ledger_from_fill_iter<'a>(fills: impl IntoIterator<Item = &'a FillRecor
     ledger.finish()
 }
 
-fn parsed_fill(fill: &FillRecord) -> Option<(Decimal, Decimal, Decimal, Decimal)> {
+/// Parse one fill's `(qty, price, fee, multiplier)` strings, skipping unusable rows.
+pub(crate) fn parsed_fill(fill: &FillRecord) -> Option<(Decimal, Decimal, Decimal, Decimal)> {
     let qty = fill.qty.parse::<Decimal>().ok()?;
     let price = fill.price.parse::<Decimal>().ok()?;
     let fee = fill.fee.parse::<Decimal>().ok()?;
@@ -102,8 +103,19 @@ fn parsed_fill(fill: &FillRecord) -> Option<(Decimal, Decimal, Decimal, Decimal)
     (qty > Decimal::ZERO && multiplier > Decimal::ZERO).then_some((qty, price, fee, multiplier))
 }
 
+/// One realized close produced by [`OpenPosition::apply_detailed`].
+pub(crate) struct CloseDetail {
+    /// True when the position being reduced was long before the fill (its sign at
+    /// fill time attributes the realized PnL to the long or short side).
+    pub(crate) was_long: bool,
+    /// Base quantity closed by this fill (min of fill qty and open magnitude).
+    pub(crate) close_qty: Decimal,
+    /// Realized PnL net of allocated opening and closing fees.
+    pub(crate) pnl: Decimal,
+}
+
 #[derive(Default)]
-struct OpenPosition {
+pub(crate) struct OpenPosition {
     qty: Decimal,
     average_price: Decimal,
     entry_fees: Decimal,
@@ -118,6 +130,20 @@ impl OpenPosition {
         fee: Decimal,
         multiplier: Decimal,
     ) -> Option<Decimal> {
+        self.apply_detailed(side, qty, price, fee, multiplier)
+            .map(|detail| detail.pnl)
+    }
+
+    /// Average-cost update returning the realized close (side-before-fill, closed qty,
+    /// net PnL) when this fill reduced or reversed the open position.
+    pub(crate) fn apply_detailed(
+        &mut self,
+        side: Side,
+        qty: Decimal,
+        price: Decimal,
+        fee: Decimal,
+        multiplier: Decimal,
+    ) -> Option<CloseDetail> {
         let delta = match side {
             Side::Buy => qty,
             Side::Sell => -qty,
@@ -138,6 +164,7 @@ impl OpenPosition {
             return None;
         }
 
+        let was_long = self.qty > Decimal::ZERO;
         let old_abs = self.qty.abs();
         let close_qty = qty.min(old_abs);
         let opening_fee = self.entry_fees * close_qty / old_abs;
@@ -156,7 +183,11 @@ impl OpenPosition {
         } else {
             self.entry_fees -= opening_fee;
         }
-        Some(pnl)
+        Some(CloseDetail {
+            was_long,
+            close_qty,
+            pnl,
+        })
     }
 }
 
@@ -194,7 +225,8 @@ impl TradeLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{InstrumentId, OrderId};
+    use crate::events::OrderId;
+    use crate::instrument::InstrumentId;
     use time::OffsetDateTime;
 
     fn fill(symbol: &str, side: Side, qty: &str, price: &str, fee: &str) -> FillRecord {
@@ -213,6 +245,7 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             strategy_id: None,
+            leg_group: None,
         }
     }
 

@@ -5,24 +5,19 @@ mod common;
 use athenas_pallas::backtest::{
     run_external_backtest, BacktestConfig, BacktestRunner, DataFormat, ExtraInstrument,
 };
+use athenas_pallas::instrument::Asset;
 use athenas_pallas::instrument::{AssetClass, InstrumentMeta};
 use athenas_pallas::strategy::ExternalStrategy;
-use athenas_pallas::types::Asset;
+use common::write_temp_script;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
-
-fn sample_csv() -> PathBuf {
-    common::fixture("BTCUSDT_1d.csv")
-}
 
 fn cfg() -> BacktestConfig {
     let instrument = common::crypto_fixture_instrument();
     let mut balances = HashMap::new();
     balances.insert(Asset("USDT".into()), Decimal::new(10_000, 0));
     BacktestConfig {
-        data_path: sample_csv(),
+        data_path: common::fixture("BTCUSDT_1d.csv"),
         data_format: DataFormat::Ohlcv,
         instrument,
         asset_class: AssetClass::Crypto,
@@ -37,12 +32,6 @@ fn cfg() -> BacktestConfig {
     }
 }
 
-fn write_temp_script(name: &str, body: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(name);
-    fs::write(&path, body).expect("write script");
-    path
-}
-
 #[test]
 fn python_stub_returns_intent_on_first_bar() {
     let script = write_temp_script(
@@ -51,7 +40,7 @@ fn python_stub_returns_intent_on_first_bar() {
 import json, sys
 msg = json.loads(sys.stdin.readline())
 assert msg["msg"] == "init"
-sys.stdout.write(json.dumps({"msg": "ready"}) + "\n")
+sys.stdout.write(json.dumps({"msg": "ready", "protocol_version": 3}) + "\n")
 sys.stdout.flush()
 while True:
     line = sys.stdin.readline()
@@ -111,17 +100,15 @@ time.sleep(30)
     assert!(msg.contains("timeout") || msg.contains("exited"));
 }
 
-#[test]
-fn versioned_protocol_reports_fills_and_flattens_on_finish() {
-    let script = write_temp_script(
-        "pallas_protocol_v2.py",
-        r#"
+/// Scenario: v3 handshake context checks, one tagged entry order with diagnostics, flatten on
+/// the finish message.
+const PROTOCOL_V3_SCRIPT: &str = r#"
 import json, sys
 init = json.loads(sys.stdin.readline())
-assert init["protocol_version"] == 2
+assert init["protocol_version"] == 3
 assert init["parameters"]["window"] == 20
 assert {item["symbol"] for item in init["instruments"]} == {"BTCUSDT", "AAPL"}
-sys.stdout.write(json.dumps({"msg": "ready", "capabilities": ["finish"]}) + "\n")
+sys.stdout.write(json.dumps({"msg": "ready", "protocol_version": 3, "capabilities": ["finish"]}) + "\n")
 sys.stdout.flush()
 placed = False
 saw_fill = False
@@ -161,27 +148,33 @@ while True:
             "msg": "intents", "seq": message["seq"], "intents": [], "flatten": True
         }) + "\n")
         sys.stdout.flush()
-"#,
-    );
+"#;
 
-    let mut config = cfg();
-    config
-        .strategy_parameters
-        .insert("window".into(), 20.into());
-    config.extra_instruments.push(ExtraInstrument {
-        instrument: athenas_pallas::types::InstrumentId::new("nasdaq", "AAPL"),
+/// Registered-but-unreplayed equity leg so the handshake carries two instruments.
+fn equity_extra_aapl() -> ExtraInstrument {
+    ExtraInstrument {
+        instrument: athenas_pallas::instrument::InstrumentId::new("nasdaq", "AAPL"),
         asset_class: AssetClass::Equity,
         lot_size: Some(Decimal::ONE),
         tick_size: Some(Decimal::new(1, 2)),
         contract_multiplier: None,
         expiry: None,
         margin_initial_rate: None,
-        option_kind: None,
-        option_strike: None,
-        option_underlying: None,
+        option: Default::default(),
+        economics: Default::default(),
         data_path: None,
         data_format: None,
-    });
+    }
+}
+
+#[test]
+fn versioned_protocol_reports_fills_and_flattens_on_finish() {
+    let script = write_temp_script("pallas_protocol_v3.py", PROTOCOL_V3_SCRIPT);
+    let mut config = cfg();
+    config
+        .strategy_parameters
+        .insert("window".into(), 20.into());
+    config.extra_instruments.push(equity_extra_aapl());
 
     let report = run_external_backtest(&config, &script).expect("versioned protocol run");
 
@@ -209,7 +202,7 @@ fn external_strategy_can_inspect_and_cancel_pending_by_client_id() {
         r#"
 import json, sys
 json.loads(sys.stdin.readline())
-sys.stdout.write(json.dumps({"msg": "ready"}) + "\n")
+sys.stdout.write(json.dumps({"msg": "ready", "protocol_version": 3}) + "\n")
 sys.stdout.flush()
 placed = False
 canceled = False
@@ -236,6 +229,99 @@ while True:
         }]
         placed = True
     sys.stdout.write(json.dumps(response) + "\n")
+    sys.stdout.flush()
+"#,
+    );
+
+    let config = cfg();
+    let meta = InstrumentMeta::spot("BTC", "USDT");
+    let mut strategy = ExternalStrategy::spawn_python(&script, "python").expect("spawn");
+    strategy
+        .handshake(
+            config.instrument.clone(),
+            &meta,
+            &config.balances,
+            config.fee_bps,
+        )
+        .expect("handshake");
+
+    let report = BacktestRunner::run_with_strategy(&config, &mut strategy).expect("run");
+    strategy.take_error().expect("protocol");
+
+    assert_eq!(report.fill_count, 0);
+    assert!(report.pending_orders.is_empty());
+}
+
+#[test]
+fn v2_ready_without_version_is_refused() {
+    let script = write_temp_script(
+        "pallas_v2_client.py",
+        r#"
+import json, sys
+json.loads(sys.stdin.readline())
+sys.stdout.write(json.dumps({"msg": "ready", "capabilities": ["finish"]}) + "\n")
+sys.stdout.flush()
+"#,
+    );
+    let mut ext = ExternalStrategy::spawn_python(&script, "python").expect("spawn");
+    let c = cfg();
+    let meta = InstrumentMeta::spot("BTC", "USDT");
+    let error = ext
+        .handshake(c.instrument.clone(), &meta, &c.balances, c.fee_bps)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("strategy speaks protocol 2"), "{error}");
+    assert!(error.contains("engine requires 3"), "{error}");
+    assert!(error.contains("update trading/_sdk"), "{error}");
+}
+
+/// v3 `kind: replace` and `kind: cancel` intents drive the engine's cancel/replace paths:
+/// the replaced order keeps its client id at the new price, and the follow-up cancel by
+/// client id removes the successor.
+#[test]
+fn replace_and_cancel_intent_kinds_flow_through_engine() {
+    let script = write_temp_script(
+        "pallas_replace_kind.py",
+        r#"
+import json, sys
+json.loads(sys.stdin.readline())
+sys.stdout.write(json.dumps({"msg": "ready", "protocol_version": 3}) + "\n")
+sys.stdout.flush()
+phase = "place"
+while True:
+    message = json.loads(sys.stdin.readline())
+    if message["msg"] == "shutdown":
+        break
+    if message["msg"] != "event":
+        continue
+    pending = message["ctx"].get("pending_orders", [])
+    intents = []
+    if phase == "place":
+        intents = [{
+            "instrument": {"exchange": "test", "symbol": "BTCUSDT"},
+            "side": "Buy",
+            "order_type": "Limit",
+            "qty": "0.02",
+            "price": "1",
+            "client_order_id": "resting-1"
+        }]
+        phase = "await_pending"
+    elif phase == "await_pending" and pending:
+        assert pending[0]["price"] == "1"
+        intents = [{
+            "kind": "replace",
+            "target_client_order_id": "resting-1",
+            "price": "2",
+            "qty": "0.01"
+        }]
+        phase = "await_replaced"
+    elif phase == "await_replaced" and pending and pending[0]["price"] == "2":
+        assert pending[0]["remaining_qty"] == "0.01"
+        assert pending[0]["client_order_id"] == "resting-1"
+        assert pending[0].get("replaces") is not None
+        intents = [{"kind": "cancel", "client_order_id": "resting-1"}]
+        phase = "await_cancel"
+    sys.stdout.write(json.dumps({"msg": "intents", "seq": message["seq"], "intents": intents}) + "\n")
     sys.stdout.flush()
 "#,
     );

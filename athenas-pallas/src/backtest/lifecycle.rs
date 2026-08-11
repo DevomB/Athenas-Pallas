@@ -1,18 +1,40 @@
 //! Scheduled cash flows during replay: perp funding, bond coupons, option exercise.
 
 use rust_decimal::Decimal;
-use time::{Date, Month, OffsetDateTime};
+use time::{Month, OffsetDateTime};
 
-use crate::instrument::pricing::{
-    apply_perp_funding, bond_coupon_cash, maintenance_margin_required, should_exercise_european,
+use super::economics::{
+    DecimalSeries, EconomicsRuntime, FUTURES_EXPIRY_CASH_SIMULATION_MODEL,
+    FUTURES_EXPIRY_MARK_MODEL, LIQUIDATION_FEE_MODEL, PERP_FUNDING_CONSTANT_MODEL,
+    PERP_FUNDING_HISTORICAL_MODEL,
 };
-use crate::instrument::{AssetClass, InstrumentMeta, OptionExerciseStyle};
-use crate::state::GlobalState;
+use crate::events::{AccountEvent, OrderId, Side};
+use crate::execution::{OptionsPolicy, ShortSellingPolicy};
+use crate::instrument::pricing::{apply_perp_funding, bond_coupon_cash, maintenance_margin};
+use crate::instrument::{AssetClass, InstrumentId, InstrumentMeta};
+use crate::state::options::{
+    apply_scheduled_assignments, liquidate_short_option_maintenance, settle_option_at_expiry,
+    SettledClose,
+};
+use crate::state::{BorrowEventKind, CashFlowKind, CashFlowRecord, GlobalState};
 
 /// Default 8h perpetual funding rate when not configured on meta (0.01%).
 pub fn default_perp_funding_rate_8h() -> Decimal {
     Decimal::new(1, 4)
 }
+
+/// Simulation model stamped on fill-log rows written by margin liquidation.
+pub const MARGIN_LIQUIDATION_SIMULATION_MODEL: &str = "margin_liquidation";
+
+/// Pricing model for derivative forced liquidation: the position closes at the current mid.
+pub const MID_PRICE_LIQUIDATION_MODEL: &str = "mid_price_liquidation";
+
+/// Simulation model stamped on fill-log rows written by equity-short maintenance liquidation.
+pub const SHORT_LIQUIDATION_SIMULATION_MODEL: &str = "short_liquidation";
+
+/// Day-count convention for daily borrow-fee accrual: actual/360 charged once per elapsed
+/// UTC calendar day against the short market value at that day's close mark.
+pub const BORROW_ACCRUAL_MODEL: &str = "act360_daily_close";
 
 /// Perpetual funding settles on the standard 00:00 / 08:00 / 16:00 UTC schedule.
 ///
@@ -23,8 +45,30 @@ fn is_funding_time(ts: OffsetDateTime) -> bool {
     matches!(ts.hour(), 0 | 8 | 16) && ts.minute() == 0 && ts.second() == 0
 }
 
-/// Apply funding, coupons, and expiry exercise after a bar at `ts`.
-pub fn apply_bar_lifecycle(state: &mut GlobalState, ts: OffsetDateTime) {
+/// Apply funding, coupons, scheduled option assignments, and expiry settlement after a bar
+/// at `ts`, with no run-level economics configured (constant funding default, no daily
+/// settlement). Kept as the stable entry point for callers without an
+/// [`EconomicsRuntime`]; the runner uses [`apply_bar_lifecycle_with_economics`].
+pub fn apply_bar_lifecycle(state: &mut GlobalState, ts: OffsetDateTime, options: &OptionsPolicy) {
+    apply_bar_lifecycle_with_economics(
+        state,
+        ts,
+        options,
+        &mut EconomicsRuntime::disabled(state.registry.len()),
+    )
+    .expect("lifecycle without configured economics sources has no error paths");
+}
+
+/// [`apply_bar_lifecycle`] plus run-level economics: historical funding series, dated
+/// futures expiry settlement, then the daily variation-margin / FX-financing step. Errors
+/// only when a configured source cannot serve (both economics modes fail the run).
+pub fn apply_bar_lifecycle_with_economics(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    options: &OptionsPolicy,
+    economics: &mut EconomicsRuntime,
+) -> crate::Result<()> {
+    apply_scheduled_assignments(state, ts, &options.assignments);
     let instruments: Vec<_> = state
         .registry
         .iter()
@@ -35,76 +79,364 @@ pub fn apply_bar_lifecycle(state: &mut GlobalState, ts: OffsetDateTime) {
             continue;
         };
         let position = state.positions.get(ix).copied().unwrap_or(Decimal::ZERO);
-        if should_liquidate(state, ix, &meta, mid, position) {
-            liquidate_position(state, ix, &meta, mid);
+        if let Some(shortfall) = liquidation_shortfall(state, ix, &meta, mid, position) {
+            liquidate_position(state, ts, ix, &meta, mid, shortfall);
             continue;
         }
-        apply_cash_flow(state, ts, ix, &meta, mid, position);
+        apply_scheduled_cash_flow(state, ts, ix, &meta, mid, position, economics)?;
+    }
+    if let Some(model) = &options.short_margin {
+        liquidate_short_option_maintenance(state, ts, model);
+    }
+    economics.apply_daily(state, ts)
+}
+
+/// Equity short-selling sweeps after a bar at `ts`: daily borrow-fee accrual, then
+/// maintenance-breach forced covers. No-op unless the policy is enabled and the state's
+/// [`crate::state::ShortLedger`] is active.
+pub fn apply_short_lifecycle(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    policy: &ShortSellingPolicy,
+) {
+    if !policy.enabled || !state.short.is_active() {
+        return;
+    }
+    accrue_borrow_costs(state, ts, policy);
+    liquidate_short_maintenance(state, ts, policy);
+}
+
+/// `act360_daily_close` borrow accrual: once per elapsed UTC day, charge
+/// `annual_rate_bps / 10_000 / 360 x borrowed_qty x close mark` per day via a
+/// [`CashFlowKind::BorrowFee`] debit. `last_accrual_date` guards single application; a
+/// borrow opened intraday starts accruing at the next day rollover.
+fn accrue_borrow_costs(state: &mut GlobalState, ts: OffsetDateTime, policy: &ShortSellingPolicy) {
+    let today = ts.date();
+    let rows: Vec<(usize, InstrumentId, InstrumentMeta)> = state
+        .registry
+        .iter()
+        .filter(|(_, _, meta)| meta.asset_class == AssetClass::Equity)
+        .map(|(ix, id, meta)| (ix.0, id.clone(), meta.clone()))
+        .collect();
+    for (ix, id, meta) in rows {
+        let borrowed = state.short.borrowed_qty(ix);
+        if borrowed.is_zero() {
+            // Keep the accrual clock current so a later re-short never back-charges days
+            // during which nothing was borrowed.
+            if let Some(row) = state.short.row_mut(ix) {
+                row.last_accrual_date = Some(today);
+            }
+            continue;
+        }
+        let Some(mid) = state.mid_or_last_ix(ix) else {
+            continue;
+        };
+        let Some(terms) = policy.terms_for(&id) else {
+            continue;
+        };
+        let daily = terms.annual_rate_bps / Decimal::from(10_000u64) / Decimal::from(360u64)
+            * borrowed
+            * mid;
+        let Some(row) = state.short.row_mut(ix) else {
+            continue;
+        };
+        let days = match row.last_accrual_date {
+            None => {
+                row.last_accrual_date = Some(today);
+                0
+            }
+            Some(prev) if prev < today => {
+                row.last_accrual_date = Some(today);
+                (today - prev).whole_days()
+            }
+            Some(_) => 0,
+        };
+        if days <= 0 {
+            continue;
+        }
+        let amount = daily * Decimal::from(days);
+        if amount.is_zero() {
+            continue;
+        }
+        row.accrued_borrow_cost += amount;
+        state.short.record(
+            ts,
+            id.clone(),
+            BorrowEventKind::Accrual,
+            amount,
+            BORROW_ACCRUAL_MODEL,
+        );
+        state.apply_cash_flow(CashFlowRecord {
+            ts,
+            kind: CashFlowKind::BorrowFee,
+            instrument: Some(id),
+            asset: meta.quote.clone(),
+            amount: -amount,
+            model: BORROW_ACCRUAL_MODEL,
+        });
     }
 }
 
-fn should_liquidate(
-    state: &GlobalState,
+/// Maintenance sweep (`reg_t_simple`): a borrow row is deficient when its equity
+/// `restricted_proceeds - short_mv + (quote_free - sum(restricted_proceeds))` falls below
+/// `maintenance_pct x short_mv`. Deficient rows are force-covered fully through the fill
+/// path (`short_liquidation` blotter rows), ordered `largest_shortfall_first` with ties by
+/// registry index; the sweep repeats until no priced row is deficient (each cover changes
+/// the shared free-cash term).
+fn liquidate_short_maintenance(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    policy: &ShortSellingPolicy,
+) {
+    let maintenance_pct = policy.margin_model.maintenance_pct();
+    loop {
+        let restricted_total = state.short.restricted_total();
+        let mut worst: Option<(usize, Decimal)> = None;
+        for (ix, _, meta) in state.registry.iter() {
+            if meta.asset_class != AssetClass::Equity {
+                continue;
+            }
+            let borrowed = state.short.borrowed_qty(ix.0);
+            if borrowed.is_zero() {
+                continue;
+            }
+            let Some(mid) = state.mid_or_last_ix(ix.0) else {
+                continue;
+            };
+            let short_mv = borrowed * mid;
+            let quote_free = state
+                .balances
+                .get(&meta.quote)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            let row_equity =
+                state.short.restricted_proceeds(ix.0) - short_mv + (quote_free - restricted_total);
+            let shortfall = maintenance_pct * short_mv - row_equity;
+            if shortfall > Decimal::ZERO
+                && worst.is_none_or(|(_, worst_shortfall)| shortfall > worst_shortfall)
+            {
+                worst = Some((ix.0, shortfall));
+            }
+        }
+        let Some((ix, shortfall)) = worst else {
+            break;
+        };
+        force_cover_short(state, ts, ix, shortfall);
+    }
+}
+
+/// Fully cover one deficient short row at the current mark through the fill path: a
+/// synthesized Buy fill (`short_liquidation`) plus the matching base/quote balance deltas,
+/// so positions, balances, blotter, and the borrow ledger all update through
+/// [`GlobalState::apply_account`].
+fn force_cover_short(state: &mut GlobalState, ts: OffsetDateTime, ix: usize, shortfall: Decimal) {
+    let Some(meta) = state
+        .registry
+        .meta(crate::state::InstrumentIndex(ix))
+        .cloned()
+    else {
+        return;
+    };
+    let qty = state.short.borrowed_qty(ix);
+    let Some(mid) = state.mid_or_last_ix(ix) else {
+        return;
+    };
+    if qty.is_zero() {
+        return;
+    }
+    let instrument = row_id(state, ix);
+    state.liquidations.push(crate::state::LiquidationRecord {
+        ts,
+        instrument: instrument.clone(),
+        qty: -qty,
+        price: mid,
+        shortfall,
+        fee: Decimal::ZERO,
+        model: SHORT_LIQUIDATION_SIMULATION_MODEL,
+    });
+    state.last_event_ts.get_or_insert(ts);
+    // Synthetic id derives deterministically from the post-increment fill counter,
+    // mirroring `close_settled_row`.
+    let order_id = OrderId::from_synthetic_u64(state.fill_count + 1);
+    state.apply_account(&AccountEvent::Fill {
+        order_id,
+        instrument,
+        side: Side::Buy,
+        price: mid,
+        qty,
+        fee: Decimal::ZERO,
+        fee_asset: meta.quote.clone(),
+        client_order_id: None,
+        oco_group: None,
+        strategy_id: None,
+        simulation_model: Some(SHORT_LIQUIDATION_SIMULATION_MODEL.into()),
+        fee_schedule: None,
+        participation_model: None,
+        leg_group: None,
+    });
+    state.apply_balance_delta(&meta.base, qty);
+    state.apply_balance_delta(&meta.quote, -(mid * qty));
+}
+
+/// Maintenance shortfall (`required - equity`) when the row must liquidate, else `None`.
+fn liquidation_shortfall(
+    state: &mut GlobalState,
     ix: usize,
     meta: &InstrumentMeta,
     mid: Decimal,
     position: Decimal,
-) -> bool {
+) -> Option<Decimal> {
     if !matches!(meta.asset_class, AssetClass::Future | AssetClass::Perpetual)
         || position.is_zero()
         || meta
             .margin_initial_rate
             .is_none_or(|rate| rate >= Decimal::ONE)
     {
-        return false;
+        return None;
     }
-    state
-        .mark_to_market_equity_ix(ix)
-        .is_some_and(|equity| equity < maintenance_margin_required(meta, mid, position))
+    let maintenance = maintenance_margin(meta, mid, position);
+    // Name the maintenance model at its point of use (tiers, explicit rate, or the
+    // derived half-initial fallback).
+    state.record_economic_model("maintenance_margin", maintenance.model);
+    let equity = state.mark_to_market_equity_ix(ix)?;
+    (equity < maintenance.required).then(|| maintenance.required - equity)
 }
 
-fn apply_cash_flow(
+fn apply_scheduled_cash_flow(
     state: &mut GlobalState,
     ts: OffsetDateTime,
     ix: usize,
     meta: &InstrumentMeta,
     mid: Decimal,
     position: Decimal,
-) {
+    economics: &EconomicsRuntime,
+) -> crate::Result<()> {
     match meta.asset_class {
         AssetClass::Perpetual if !position.is_zero() && is_funding_time(ts) => {
-            settle_funding(state, meta, mid, position);
+            settle_funding(
+                state,
+                ts,
+                ix,
+                meta,
+                mid,
+                position,
+                economics.funding_series(ix),
+            )?;
         }
         AssetClass::Bond if is_coupon_date(ts, meta.coupon_payments_per_year.unwrap_or(2)) => {
-            settle_coupon(state, meta);
+            settle_coupon(state, ts, ix, meta);
         }
+        // Expiry settlement keys off the exact expiry instant: the first event at or after
+        // `expiry_ts` settles the position (auto-exercise vs worthless per the explicit
+        // threshold, mirrored onto shorts as assignment; cash or physical per contract).
         AssetClass::Option
-            if meta.option_exercise_style == Some(OptionExerciseStyle::European)
-                && option_expired_on(ts, meta.expiry.as_deref())
-                && !position.is_zero() =>
+            if !position.is_zero()
+                && meta
+                    .option_expiry_ts
+                    .is_some_and(|expiry_ts| ts >= expiry_ts) =>
         {
-            if let Some(underlying_mid) = meta
-                .option_underlying
-                .as_ref()
-                .and_then(|underlying| state.mid_or_last(underlying))
-            {
-                settle_option(state, ix, meta, underlying_mid, position);
-            }
+            settle_option_at_expiry(state, ts, ix);
+        }
+        // Dated futures cash-settle at the first event at-or-after the resolved expiry
+        // instant; the placement gate rejects new orders from the same instant.
+        AssetClass::Future
+            if !position.is_zero()
+                && meta
+                    .future_expiry_ts
+                    .is_some_and(|expiry_ts| ts >= expiry_ts) =>
+        {
+            settle_future_at_expiry(state, ts, ix, meta, mid);
         }
         _ => {}
     }
+    Ok(())
 }
 
-fn settle_funding(state: &mut GlobalState, meta: &InstrumentMeta, mid: Decimal, position: Decimal) {
+/// Cash-settle an expired dated future at the final mark: realize
+/// `(mark - average_entry) x position x multiplier` to quote cash
+/// ([`CashFlowKind::FuturesSettlement`], model [`FUTURES_EXPIRY_MARK_MODEL`]) and close
+/// the position through the fill path (blotter row
+/// [`FUTURES_EXPIRY_CASH_SIMULATION_MODEL`]), mirroring the liquidation bookkeeping so
+/// equity is conserved at the settlement instant.
+fn settle_future_at_expiry(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    ix: usize,
+    meta: &InstrumentMeta,
+    mid: Decimal,
+) {
+    let position = state.positions[ix];
+    let entry = state.average_entry_price[ix].unwrap_or(mid);
+    let multiplier = meta.contract_multiplier.unwrap_or(Decimal::ONE);
+    let realized = (mid - entry) * position * multiplier;
+    if !realized.is_zero() {
+        state.apply_cash_flow(CashFlowRecord {
+            ts,
+            kind: CashFlowKind::FuturesSettlement,
+            instrument: Some(row_id(state, ix)),
+            asset: meta.quote.clone(),
+            amount: realized,
+            model: FUTURES_EXPIRY_MARK_MODEL,
+        });
+    }
+    state.close_settled_quantity(
+        ts,
+        ix,
+        meta,
+        SettledClose {
+            qty_signed: position,
+            price: mid,
+            multiplier,
+            simulation_model: FUTURES_EXPIRY_CASH_SIMULATION_MODEL,
+        },
+    );
+    state.average_entry_price[ix] = None;
+}
+
+/// Instrument id for a registry row (rows come from the registry, so the id must exist).
+fn row_id(state: &GlobalState, ix: usize) -> InstrumentId {
+    state
+        .registry
+        .id(crate::state::InstrumentIndex(ix))
+        .cloned()
+        .expect("lifecycle rows come from the registry")
+}
+
+/// Settle one funding boundary. With a configured series the boundary consumes the LAST
+/// rate at-or-before its instant (`historical_funding_csv`; no rate yet = run error in
+/// both economics modes); otherwise the named constant default applies. The rate is per
+/// 8h interval; longs pay a positive rate, shorts receive it.
+fn settle_funding(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    ix: usize,
+    meta: &InstrumentMeta,
+    mid: Decimal,
+    position: Decimal,
+    series: Option<&DecimalSeries>,
+) -> crate::Result<()> {
     let multiplier = meta.contract_multiplier.unwrap_or(Decimal::ONE);
     let notional = mid * position.abs() * multiplier;
-    let funding = apply_perp_funding(position, notional, default_perp_funding_rate_8h());
+    let (rate, model) = match series {
+        Some(series) => (series.required_at(ts)?, PERP_FUNDING_HISTORICAL_MODEL),
+        None => (default_perp_funding_rate_8h(), PERP_FUNDING_CONSTANT_MODEL),
+    };
+    state.record_economic_model("perp_funding", model);
+    let funding = apply_perp_funding(position, notional, rate);
     if !funding.is_zero() {
-        state.apply_balance_delta(&meta.quote, funding);
+        state.apply_cash_flow(CashFlowRecord {
+            ts,
+            kind: CashFlowKind::Funding,
+            instrument: Some(row_id(state, ix)),
+            asset: meta.quote.clone(),
+            amount: funding,
+            model,
+        });
     }
+    Ok(())
 }
 
-fn settle_coupon(state: &mut GlobalState, meta: &InstrumentMeta) {
+fn settle_coupon(state: &mut GlobalState, ts: OffsetDateTime, ix: usize, meta: &InstrumentMeta) {
     let face = meta.face_value.unwrap_or(Decimal::from(1000u64));
     let rate = meta.coupon_rate.unwrap_or(Decimal::new(5, 2));
     let payments = meta.coupon_payments_per_year.unwrap_or(2);
@@ -114,48 +446,80 @@ fn settle_coupon(state: &mut GlobalState, meta: &InstrumentMeta) {
         .copied()
         .unwrap_or(Decimal::ZERO);
     if held > Decimal::ZERO {
-        state.apply_balance_delta(&meta.quote, bond_coupon_cash(rate, face, payments) * held);
+        state.apply_cash_flow(CashFlowRecord {
+            ts,
+            kind: CashFlowKind::Coupon,
+            instrument: Some(row_id(state, ix)),
+            asset: meta.quote.clone(),
+            amount: bond_coupon_cash(rate, face, payments) * held,
+            model: "semiannual_fixed",
+        });
     }
-}
-
-fn settle_option(
-    state: &mut GlobalState,
-    ix: usize,
-    meta: &InstrumentMeta,
-    underlying_mid: Decimal,
-    position: Decimal,
-) {
-    let (Some(kind), Some(strike)) = (meta.option_kind, meta.option_strike) else {
-        return;
-    };
-    let intrinsic = if should_exercise_european(kind, underlying_mid, strike) {
-        crate::instrument::option_intrinsic_value(kind, underlying_mid, strike)
-    } else {
-        Decimal::ZERO
-    };
-    if !intrinsic.is_zero() {
-        let multiplier = meta.contract_multiplier.unwrap_or(Decimal::ONE);
-        state.apply_balance_delta(&meta.quote, intrinsic * position * multiplier);
-    }
-    state.positions[ix] = Decimal::ZERO;
-    state.balances.insert(meta.base.clone(), Decimal::ZERO);
 }
 
 /// Close a leveraged derivative position at `mid`, realizing its mark-to-market exposure into the
-/// quote balance and zeroing the base/position rows. Mirrors the bookkeeping used for option
-/// exercise so equity is conserved at the instant of liquidation.
-fn liquidate_position(state: &mut GlobalState, ix: usize, meta: &InstrumentMeta, mid: Decimal) {
+/// quote balance and closing exactly this row's base/position quantities. Mirrors the bookkeeping
+/// used for option exercise so equity is conserved at the instant of liquidation. A configured
+/// `liquidation_fee_bps` additionally debits the penalty (bps of liquidated notional) once per
+/// forced liquidation via [`CashFlowKind::LiquidationFee`].
+fn liquidate_position(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    ix: usize,
+    meta: &InstrumentMeta,
+    mid: Decimal,
+    shortfall: Decimal,
+) {
     let position = state.positions[ix];
     let entry = state.average_entry_price[ix].unwrap_or(mid);
     let mult = meta.contract_multiplier.unwrap_or(Decimal::ONE);
     let realized = (mid - entry) * position * mult;
+    let instrument = row_id(state, ix);
     if !realized.is_zero() {
-        state.apply_balance_delta(&meta.quote, realized);
+        state.apply_cash_flow(CashFlowRecord {
+            ts,
+            kind: CashFlowKind::Liquidation,
+            instrument: Some(instrument.clone()),
+            asset: meta.quote.clone(),
+            amount: realized,
+            model: MID_PRICE_LIQUIDATION_MODEL,
+        });
     }
-    state.balances.insert(meta.base.clone(), Decimal::ZERO);
-    if let Some(p) = state.positions.get_mut(ix) {
-        *p = Decimal::ZERO;
+    let mut charged_fee = Decimal::ZERO;
+    if let Some(fee_bps) = meta.liquidation_fee_bps {
+        let fee = mid * position.abs() * mult * fee_bps / Decimal::from(10_000u64);
+        if !fee.is_zero() {
+            charged_fee = fee;
+            state.apply_cash_flow(CashFlowRecord {
+                ts,
+                kind: CashFlowKind::LiquidationFee,
+                instrument: Some(instrument.clone()),
+                asset: meta.quote.clone(),
+                amount: -fee,
+                model: LIQUIDATION_FEE_MODEL,
+            });
+        }
     }
+    state.liquidations.push(crate::state::LiquidationRecord {
+        ts,
+        instrument,
+        qty: position,
+        price: mid,
+        shortfall,
+        fee: charged_fee,
+        model: MID_PRICE_LIQUIDATION_MODEL,
+    });
+    state.close_settled_quantity(
+        ts,
+        ix,
+        meta,
+        SettledClose {
+            qty_signed: position,
+            price: mid,
+            multiplier: mult,
+            simulation_model: MARGIN_LIQUIDATION_SIMULATION_MODEL,
+        },
+    );
     state.average_entry_price[ix] = None;
 }
 
@@ -178,28 +542,19 @@ fn is_coupon_date(ts: OffsetDateTime, payments_per_year: u32) -> bool {
     }
 }
 
-fn option_expired_on(ts: OffsetDateTime, expiry: Option<&str>) -> bool {
-    let Some(exp) = expiry else {
-        return false;
-    };
-    let fmt = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok();
-    let Some(fmt) = fmt else {
-        return false;
-    };
-    Date::parse(exp, &fmt).ok().is_some_and(|d| ts.date() >= d)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::instrument::{InstrumentRegistry, OptionContractMeta, OptionKind};
-    use crate::types::Asset;
+    use crate::instrument::Asset;
+    use crate::instrument::{
+        InstrumentRegistry, OptionContractMeta, OptionExerciseStyle, OptionKind,
+    };
     use std::collections::HashMap;
 
     #[test]
     fn bond_coupon_credits_quote_on_june_first() {
         let mut map = HashMap::new();
-        let id = crate::types::InstrumentId::new("treasury", "UST10Y");
+        let id = crate::instrument::InstrumentId::new("treasury", "UST10Y");
         map.insert(
             id.clone(),
             InstrumentMeta::bond(
@@ -222,7 +577,11 @@ mod tests {
             Decimal::from(101u64),
         ));
         state.bar_close[0] = Some(Decimal::from(100u64));
-        apply_bar_lifecycle(&mut state, time::macros::datetime!(2024-06-01 00:00:00 UTC));
+        apply_bar_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-01 00:00:00 UTC),
+            &OptionsPolicy::default(),
+        );
         let usd = state.balances.get(&Asset("USD".into())).copied().unwrap();
         assert!(usd > Decimal::from(10_000u64));
     }
@@ -231,11 +590,11 @@ mod tests {
         underlying_mid: Decimal,
         legs: &[(&str, OptionKind, u64, Decimal)],
     ) -> GlobalState {
-        let underlying = crate::types::InstrumentId::new("test", "SPY");
+        let underlying = crate::instrument::InstrumentId::new("test", "SPY");
         let mut map = HashMap::from([(underlying.clone(), InstrumentMeta::spot("SPY", "USD"))]);
         for (symbol, kind, strike, _) in legs {
             map.insert(
-                crate::types::InstrumentId::new("test", *symbol),
+                crate::instrument::InstrumentId::new("test", *symbol),
                 InstrumentMeta::option_meta(
                     *symbol,
                     "USD",
@@ -244,10 +603,17 @@ mod tests {
                         tick_size: Decimal::new(1, 2),
                         margin_initial_rate: None,
                         expiry: "2024-06-03".into(),
+                        expiry_ts: time::macros::datetime!(2024-06-03 20:00:00 UTC),
                         exercise_style: OptionExerciseStyle::European,
+                        settlement: crate::instrument::OptionSettlement::Cash,
+                        deliverable_qty: None,
+                        premium_currency: Asset::new("USD"),
+                        auto_exercise_threshold: Decimal::new(1, 2),
                         kind: *kind,
                         strike: Decimal::from(*strike),
                         underlying: underlying.clone(),
+                        effective_ts: OffsetDateTime::UNIX_EPOCH,
+                        provenance: "test".into(),
                     },
                 ),
             );
@@ -262,7 +628,7 @@ mod tests {
             underlying_mid,
         ));
         for (symbol, _, _, qty) in legs {
-            let instrument = crate::types::InstrumentId::new("test", *symbol);
+            let instrument = crate::instrument::InstrumentId::new("test", *symbol);
             let ix = state.registry.index_of(&instrument).unwrap().0;
             state.positions[ix] = *qty;
             state.l1[ix] = Some((
@@ -285,7 +651,11 @@ mod tests {
                 ("PUT130", OptionKind::Put, 130, Decimal::ONE),
             ],
         );
-        apply_bar_lifecycle(&mut state, time::macros::datetime!(2024-06-03 20:00:00 UTC));
+        apply_bar_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-03 20:00:00 UTC),
+            &OptionsPolicy::default(),
+        );
         assert_eq!(
             state.balances.get(&Asset::new("USD")),
             Some(&Decimal::from(13_000u64))
@@ -305,7 +675,11 @@ mod tests {
         state
             .balances
             .insert(Asset::new("SPY"), Decimal::from(100u64));
-        apply_bar_lifecycle(&mut state, time::macros::datetime!(2024-06-03 20:00:00 UTC));
+        apply_bar_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-03 20:00:00 UTC),
+            &OptionsPolicy::default(),
+        );
         assert_eq!(
             state.balances.get(&Asset::new("USD")),
             Some(&Decimal::from(11_000u64))
@@ -318,7 +692,7 @@ mod tests {
 
     fn perp_state(qty: Decimal, usd: Decimal, mid: Decimal) -> (GlobalState, usize) {
         let mut map = HashMap::new();
-        let id = crate::types::InstrumentId::new("test", "BTCUSDT");
+        let id = crate::instrument::InstrumentId::new("test", "BTCUSDT");
         map.insert(
             id.clone(),
             InstrumentMeta::perpetual("BTC", "USD", None, Some(Decimal::new(1, 1))), // 10% initial
@@ -348,6 +722,7 @@ mod tests {
         apply_bar_lifecycle(
             &mut off_state,
             time::macros::datetime!(2024-06-03 09:30:00 UTC),
+            &OptionsPolicy::default(),
         );
         let usd_off = off_state
             .balances
@@ -362,6 +737,7 @@ mod tests {
         apply_bar_lifecycle(
             &mut on_state,
             time::macros::datetime!(2024-06-03 08:00:00 UTC),
+            &OptionsPolicy::default(),
         );
         let usd_on = on_state
             .balances
@@ -379,7 +755,11 @@ mod tests {
             Decimal::from(50u64),
             Decimal::from(200u64),
         );
-        apply_bar_lifecycle(&mut state, time::macros::datetime!(2024-06-03 09:30:00 UTC));
+        apply_bar_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-03 09:30:00 UTC),
+            &OptionsPolicy::default(),
+        );
         assert_eq!(state.positions[ix], Decimal::ZERO);
         assert_eq!(
             state.balances.get(&Asset("BTC".into())).copied().unwrap(),
@@ -392,7 +772,11 @@ mod tests {
         // Long 1, $1000 cash, mid 100 -> equity 1100, well above maintenance -> untouched.
         let (mut state, ix) =
             perp_state(Decimal::ONE, Decimal::from(1_000u64), Decimal::from(100u64));
-        apply_bar_lifecycle(&mut state, time::macros::datetime!(2024-06-03 09:30:00 UTC));
+        apply_bar_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-03 09:30:00 UTC),
+            &OptionsPolicy::default(),
+        );
         assert_eq!(state.positions[ix], Decimal::ONE);
     }
 }

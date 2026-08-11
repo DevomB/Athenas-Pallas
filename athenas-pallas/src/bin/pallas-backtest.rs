@@ -54,34 +54,72 @@ struct Args {
     cache_dir: PathBuf,
     #[arg(long)]
     yes: bool,
-    #[arg(long, default_value = "test:EXAMPLE")]
-    instrument: String,
+    #[arg(long, help = "EXCHANGE:SYMBOL (default test:EXAMPLE)")]
+    instrument: Option<String>,
     #[arg(long = "initial-balance", value_parser = parse_balance)]
     initial_balance: Vec<(String, String)>,
     #[arg(long)]
     strategy: Option<PathBuf>,
-    #[arg(long, default_value = "python")]
-    python: String,
     #[arg(
         long,
-        default_value = "auto",
-        help = "Input layout: auto, ohlcv, fx, or jsonl"
+        help = "Python interpreter for external strategies (default python)"
     )]
-    data_format: String,
-    #[arg(long, default_value = "equity")]
-    asset_class: String,
-    #[arg(long, default_value = "10")]
-    fee_bps: u64,
-    #[arg(long, default_value = "5")]
-    slippage_bps: u64,
-    #[arg(long, default_value = "5")]
-    half_spread_bps: u64,
+    python: Option<String>,
+    #[arg(long, help = "Input layout: auto (default), ohlcv, fx, or jsonl")]
+    data_format: Option<String>,
+    #[arg(long, help = "Primary asset class (default equity)")]
+    asset_class: Option<String>,
+    #[arg(long, help = "Taker fee in basis points (default 10)")]
+    fee_bps: Option<u64>,
+    #[arg(long, help = "Slippage in basis points (default 5)")]
+    slippage_bps: Option<u64>,
+    #[arg(long, help = "Synthetic half-spread in basis points (default 5)")]
+    half_spread_bps: Option<u64>,
     #[arg(long, value_parser = parse_positive_decimal)]
     buy_and_hold_qty: Option<Decimal>,
     #[arg(long = "param", value_name = "KEY=JSON", value_parser = parse_strategy_parameter)]
     strategy_parameter: Vec<(String, serde_json::Value)>,
     #[arg(long, value_parser = parse_positive_f64)]
     periods_per_year: Option<f64>,
+    #[arg(
+        long,
+        help = "NAV reporting currency; required when instruments quote in more than one asset"
+    )]
+    reporting_currency: Option<String>,
+    #[arg(
+        long,
+        help = "Bars of additional intent latency beyond next-bar-open (default 0)"
+    )]
+    latency_bars: Option<u32>,
+    #[arg(long, help = "OCO sibling-cancel trigger: full_fill or first_fill")]
+    oco_trigger: Option<String>,
+    #[arg(long, help = "Day-order expiry model: day_utc or day_session")]
+    day_expiry: Option<String>,
+    #[arg(
+        long,
+        help = "Enable equity short selling (reg_t_simple 0.50/0.30 defaults); borrow terms come from [short_selling] in --config TOML, and symbols without borrow terms fail closed"
+    )]
+    short_selling: bool,
+    #[arg(
+        long,
+        help = "Enable option analytics (reporting only); sourced rate/div_yield/vol come from [analytics] in --config TOML and missing sources fail closed"
+    )]
+    analytics: bool,
+    #[arg(
+        long,
+        help = "Emit the streaming portfolio risk report section (off by default for report-shape stability); stress scenarios and the gross-exposure cap come from [risk] in --config TOML"
+    )]
+    risk_report: bool,
+    #[arg(
+        long,
+        help = "Emit the research metrics, cost-attribution, and side-attribution report sections (off by default for report-shape stability); same gate as [research] metrics = true in --config TOML"
+    )]
+    research_metrics: bool,
+    #[arg(
+        long,
+        help = "Economics mode: permissive (default; derived defaults allowed and named in the report) or strict (any derived economic default is a config error)"
+    )]
+    economics: Option<String>,
     #[arg(long)]
     output: Option<PathBuf>,
     #[arg(short, long)]
@@ -142,9 +180,9 @@ fn parse_balances(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let cli_balances = parse_balances(&args.initial_balance)?;
-    let requested_data_format = parse_data_format(&args.data_format)?;
+    let requested_data_format = parse_data_format(args.data_format.as_deref().unwrap_or("auto"))?;
     let mut cfg = build_config(&args, &cli_balances, requested_data_format)?;
-    apply_cli_overrides(&args, cli_balances, &mut cfg);
+    apply_cli_overrides(&args, cli_balances, &mut cfg)?;
     if configure_provider(&args, requested_data_format, &mut cfg)? {
         return Ok(());
     }
@@ -157,6 +195,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Base config: the TOML file when `--config` is given, else built-in defaults filled from
+/// CLI values. Either way, [`apply_cli_overrides`] then applies every explicitly-passed
+/// CLI flag on top, so CLI wins over TOML field by field.
 fn build_config(
     args: &Args,
     balances: &HashMap<athenas_pallas::types::Asset, Decimal>,
@@ -165,12 +206,12 @@ fn build_config(
     if let Some(path) = &args.config {
         return Ok(BacktestConfig::load_toml(path)?);
     }
-    let instrument = parse_instrument(&args.instrument)?;
+    let instrument = parse_instrument(args.instrument.as_deref().unwrap_or("test:EXAMPLE"))?;
     Ok(BacktestConfig {
         data_path: args.data.clone().unwrap_or_default(),
         data_format,
         instrument,
-        asset_class: parse_asset_class(&args.asset_class)?,
+        asset_class: parse_asset_class(args.asset_class.as_deref().unwrap_or("equity"))?,
         balances: if balances.is_empty() {
             HashMap::from([(
                 athenas_pallas::types::Asset::new("USD"),
@@ -179,26 +220,49 @@ fn build_config(
         } else {
             balances.clone()
         },
-        fee_bps: Decimal::from(args.fee_bps),
-        slippage_bps: Decimal::from(args.slippage_bps),
-        half_spread_bps: Decimal::from(args.half_spread_bps),
+        fee_bps: Decimal::from(args.fee_bps.unwrap_or(10)),
+        slippage_bps: Decimal::from(args.slippage_bps.unwrap_or(5)),
+        half_spread_bps: Decimal::from(args.half_spread_bps.unwrap_or(5)),
         buy_and_hold_qty: args.buy_and_hold_qty,
         strategy_path: args.strategy.clone(),
         strategy_parameters: args.strategy_parameter.iter().cloned().collect(),
-        python_exe: args.python.clone(),
+        python_exe: args.python.clone().unwrap_or_else(|| "python".to_string()),
         output_path: args.output.clone(),
         verbose: args.verbose,
         ..BacktestConfig::default()
     })
 }
 
+/// Apply every explicitly-passed CLI flag on top of `cfg` (CLI wins over `--config` TOML).
+/// Flags with built-in defaults are `Option` in [`Args`] so absence is detectable.
 fn apply_cli_overrides(
     args: &Args,
     balances: HashMap<athenas_pallas::types::Asset, Decimal>,
     cfg: &mut BacktestConfig,
-) {
+) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(data) = &args.data {
         cfg.data_path = data.clone();
+    }
+    if let Some(instrument) = &args.instrument {
+        cfg.instrument = parse_instrument(instrument)?;
+    }
+    if let Some(asset_class) = &args.asset_class {
+        cfg.asset_class = parse_asset_class(asset_class)?;
+    }
+    if let Some(data_format) = &args.data_format {
+        cfg.data_format = parse_data_format(data_format)?;
+    }
+    if let Some(fee_bps) = args.fee_bps {
+        cfg.fee_bps = Decimal::from(fee_bps);
+    }
+    if let Some(slippage_bps) = args.slippage_bps {
+        cfg.slippage_bps = Decimal::from(slippage_bps);
+    }
+    if let Some(half_spread_bps) = args.half_spread_bps {
+        cfg.half_spread_bps = Decimal::from(half_spread_bps);
+    }
+    if let Some(python) = &args.python {
+        cfg.python_exe = python.clone();
     }
     if !balances.is_empty() {
         cfg.balances = balances;
@@ -213,13 +277,46 @@ fn apply_cli_overrides(
         cfg.periods_per_year = periods_per_year;
         cfg.auto_periods_per_year = false;
     }
+    if let Some(reporting) = &args.reporting_currency {
+        cfg.reporting_currency = Some(athenas_pallas::types::Asset::new(reporting.as_str()));
+    }
     cfg.strategy_parameters
         .extend(args.strategy_parameter.iter().cloned());
-    if args.verbose {
-        cfg.verbose = true;
+    if let Some(latency_bars) = args.latency_bars {
+        cfg.latency_bars = latency_bars;
     }
+    if let Some(oco_trigger) = &args.oco_trigger {
+        cfg.oco_trigger = athenas_pallas::backtest::config::parse_oco_trigger(oco_trigger)?;
+    }
+    if let Some(day_expiry) = &args.day_expiry {
+        cfg.day_expiry = athenas_pallas::backtest::config::parse_day_expiry(day_expiry)?;
+    }
+    if let Some(economics) = &args.economics {
+        cfg.economics = athenas_pallas::backtest::parse_economics_mode(economics)?;
+    }
+    apply_cli_toggles(args, cfg);
     if let Some(output) = &args.output {
         cfg.output_path = Some(output.clone());
+    }
+    Ok(())
+}
+
+/// Boolean CLI switches that only ever turn a feature ON over the TOML config.
+fn apply_cli_toggles(args: &Args, cfg: &mut BacktestConfig) {
+    if args.short_selling {
+        cfg.short_selling.enabled = true;
+    }
+    if args.analytics {
+        cfg.analytics.enabled = true;
+    }
+    if args.risk_report {
+        cfg.risk.report = true;
+    }
+    if args.research_metrics {
+        cfg.research.metrics = true;
+    }
+    if args.verbose {
+        cfg.verbose = true;
     }
 }
 
@@ -258,23 +355,7 @@ fn configure_databento(
         return Err("databento manages its cache path; omit --data or --provider".into());
     }
     let fetch = databento_config(args)?;
-    let provider_format = if fetch.schema.is_ohlcv() {
-        DataFormat::Ohlcv
-    } else {
-        DataFormat::Jsonl
-    };
-    if !matches!(data_format, DataFormat::Auto) && data_format != provider_format {
-        return Err(format!(
-            "Databento schema '{}' requires --data-format {} or auto",
-            fetch.schema.as_str(),
-            match provider_format {
-                DataFormat::Ohlcv => "ohlcv",
-                DataFormat::Jsonl => "jsonl",
-                _ => unreachable!(),
-            }
-        )
-        .into());
-    }
+    let provider_format = databento_provider_format(&fetch, data_format)?;
     let planned_path = cache_path(&fetch);
     let result = ensure_cached_csv(&fetch)?;
     if args.estimate_only {
@@ -288,6 +369,49 @@ fn configure_databento(
         );
         return Ok(true);
     }
+    apply_databento_single_symbol(args, cfg, &fetch, result, provider_format)?;
+    if planned_path != cfg.data_path {
+        return Err("internal databento cache path mismatch".into());
+    }
+    Ok(false)
+}
+
+/// Data format implied by the Databento schema; a conflicting explicit `--data-format` errors.
+#[cfg(feature = "databento")]
+fn databento_provider_format(
+    fetch: &athenas_pallas::data::databento::DatabentoFetchConfig,
+    requested: DataFormat,
+) -> Result<DataFormat, Box<dyn std::error::Error>> {
+    let provider_format = if fetch.schema.is_ohlcv() {
+        DataFormat::Ohlcv
+    } else {
+        DataFormat::Jsonl
+    };
+    if !matches!(requested, DataFormat::Auto) && requested != provider_format {
+        return Err(format!(
+            "Databento schema '{}' requires --data-format {} or auto",
+            fetch.schema.as_str(),
+            match provider_format {
+                DataFormat::Ohlcv => "ohlcv",
+                DataFormat::Jsonl => "jsonl",
+                _ => unreachable!(),
+            }
+        )
+        .into());
+    }
+    Ok(provider_format)
+}
+
+/// Point the config at the cached single-symbol data: path, format, optional definitions, and
+/// the `databento:<symbol>` instrument when the user left the default.
+#[cfg(feature = "databento")]
+fn apply_databento_single_symbol(
+    args: &Args,
+    cfg: &mut BacktestConfig,
+    fetch: &athenas_pallas::data::databento::DatabentoFetchConfig,
+    result: athenas_pallas::data::databento::DatabentoCacheResult,
+    provider_format: DataFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
     let symbol = &fetch.symbols[0];
     cfg.data_path = result.cache_path;
     cfg.data_format = provider_format;
@@ -297,7 +421,7 @@ fn configure_databento(
             athenas_pallas::data::databento::load_definition_for_symbol(&path, symbol)?,
         )?;
     }
-    if args.instrument == "test:EXAMPLE" {
+    if args.instrument.is_none() {
         cfg.instrument = parse_instrument(&format!("databento:{symbol}"))?;
     }
     if cfg.verbose {
@@ -308,10 +432,7 @@ fn configure_databento(
         };
         eprintln!("{action} Databento data at {}", cfg.data_path.display());
     }
-    if planned_path != cfg.data_path {
-        return Err("internal databento cache path mismatch".into());
-    }
-    Ok(false)
+    Ok(())
 }
 
 #[cfg(feature = "databento")]
@@ -346,37 +467,7 @@ fn apply_databento_definition(
     cfg: &mut BacktestConfig,
     definition: athenas_pallas::data::databento::DatabentoInstrumentDefinition,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use athenas_pallas::backtest::config::parse_option_kind;
-
-    if definition.option_kind.is_some() {
-        return Err(athenas_pallas::Error::Invalid(
-            "Databento option definitions do not identify exercise style; replay requires explicit verified European-option metadata".into(),
-        )
-        .into());
-    }
-    cfg.asset_class = parse_asset_class(&definition.asset_class)?;
-    cfg.instrument =
-        athenas_pallas::types::InstrumentId::new("databento", definition.raw_symbol.clone());
-    cfg.base_asset = Some(definition.raw_symbol);
-    cfg.quote_asset = Some(definition.currency);
-    cfg.tick_size = Some(definition.tick_size.parse()?);
-    cfg.lot_size = Some(definition.lot_size.parse()?);
-    cfg.contract_multiplier = definition
-        .contract_multiplier
-        .map(|value| value.parse())
-        .transpose()?;
-    cfg.expiry = definition.expiration;
-    cfg.option_kind = definition
-        .option_kind
-        .map(|value| parse_option_kind(&value).map_err(athenas_pallas::Error::Invalid))
-        .transpose()?;
-    cfg.option_strike = definition
-        .option_strike
-        .map(|value| value.parse())
-        .transpose()?;
-    cfg.option_underlying = definition
-        .option_underlying
-        .map(|symbol| athenas_pallas::types::InstrumentId::new("databento", symbol));
+    athenas_pallas::data::databento::apply_definition_to_config(cfg, definition)?;
     Ok(())
 }
 
@@ -425,9 +516,9 @@ mod tests {
     fn config_from_args(args: &[&str]) -> BacktestConfig {
         let args = Args::try_parse_from(args).unwrap();
         let balances = HashMap::new();
-        let format = parse_data_format(&args.data_format).unwrap();
+        let format = parse_data_format(args.data_format.as_deref().unwrap_or("auto")).unwrap();
         let mut config = build_config(&args, &balances, format).unwrap();
-        apply_cli_overrides(&args, balances, &mut config);
+        apply_cli_overrides(&args, balances, &mut config).unwrap();
         config
     }
 
@@ -443,6 +534,19 @@ mod tests {
         let config = config_from_args(&["pallas-backtest", "--periods-per-year", "252"]);
         assert!(!config.auto_periods_per_year);
         assert_eq!(config.periods_per_year, 252.0);
+    }
+
+    #[test]
+    fn short_selling_flag_enables_policy_with_defaults() {
+        let config = config_from_args(&["pallas-backtest"]);
+        assert!(!config.short_selling.enabled);
+
+        let config = config_from_args(&["pallas-backtest", "--short-selling"]);
+        assert!(config.short_selling.enabled);
+        assert_eq!(config.short_selling.margin_model.name(), "reg_t_simple");
+        // No borrow terms and no general collateral: unknown symbols still fail closed.
+        assert!(config.short_selling.borrow.is_empty());
+        assert!(config.short_selling.general_collateral.is_none());
     }
 
     #[test]

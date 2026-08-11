@@ -1,18 +1,56 @@
 //! Authoritative in-memory book, balances, orders, and positions.
 
 mod account;
+pub mod cashflow;
+pub mod fx;
 mod market;
+pub mod oms;
+pub mod options;
+pub mod short;
 
 pub use crate::instrument::{InstrumentIndex, InstrumentMeta, InstrumentRegistry};
+pub use cashflow::{CashFlowKind, CashFlowLedger, CashFlowRecord};
+pub use fx::FxTable;
+pub use options::{OptionEvent, OptionEventKind, OptionLedger};
+pub use short::{BorrowEvent, BorrowEventKind, ShortLedger, ShortRowState};
 
+use self::oms::OrderStore;
 use crate::book::MboBook;
+use crate::events::StrategyId;
 use crate::events::{BookL2Snapshot, FillRecord, RejectionRecord};
-use crate::oms::OrderStore;
-use crate::types::{Asset, InstrumentId, StrategyId};
+use crate::instrument::{Asset, InstrumentId};
 use rust_decimal::Decimal;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use time::{Date, OffsetDateTime};
+
+/// One forced liquidation, recorded by every forced-liquidation path (derivative
+/// mid-price, equity-short maintenance, short-option maintenance) into
+/// [`GlobalState::liquidations`]. Futures-expiry settlement is scheduled contract
+/// mechanics, not a liquidation, and is deliberately excluded.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct LiquidationRecord {
+    /// Replay time the forced close was applied.
+    #[serde(with = "time::serde::rfc3339")]
+    pub ts: OffsetDateTime,
+    /// Instrument force-closed.
+    pub instrument: InstrumentId,
+    /// Signed position closed (negative = a short was bought back).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    /// Mark the close executed at.
+    #[serde(with = "rust_decimal::serde::str")]
+    pub price: Decimal,
+    /// Margin/collateral shortfall that triggered the liquidation (quote units of the
+    /// instrument, positive).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub shortfall: Decimal,
+    /// Liquidation penalty charged (zero when no fee model is configured).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub fee: Decimal,
+    /// Named model of the path that forced the close.
+    pub model: &'static str,
+}
 
 /// Central view updated serially by the engine.
 #[derive(Clone, Debug)]
@@ -23,7 +61,7 @@ pub struct GlobalState {
     pub last_trade: Vec<Option<(OffsetDateTime, Decimal)>>,
     /// Best bid/ask per row.
     pub l1: Vec<Option<(OffsetDateTime, Decimal, Decimal)>>,
-    /// Open orders by id (OMS surface, see [`crate::oms::OrderStore`]).
+    /// Open orders by id (OMS surface, see [`OrderStore`]).
     pub open_orders: OrderStore,
     /// Free balances.
     pub balances: HashMap<Asset, Decimal>,
@@ -46,7 +84,7 @@ pub struct GlobalState {
     /// Trading paused (risk/engine).
     pub paused: bool,
     /// Algorithmic trading enabled/disabled (distinct from operator [`Self::paused`]).
-    pub trading_state: crate::types::TradingState,
+    pub trading_state: crate::events::TradingState,
     /// Last bar close per row (fallback for mid).
     pub bar_close: Vec<Option<Decimal>>,
     /// Last bar high per row (intrabar fill checks).
@@ -63,12 +101,24 @@ pub struct GlobalState {
     pub fill_log: Vec<FillRecord>,
     /// Rejected order requests retained for strategy feedback and reporting.
     pub rejection_log: Vec<RejectionRecord>,
+    /// Forced liquidations across every path (derivative, equity short, short option),
+    /// oldest first (reported under the skip-if-empty `liquidations` section).
+    pub liquidations: Vec<LiquidationRecord>,
+    /// Append-only ledger of non-fill cash movements (funding, coupons, settlements, ...).
+    pub cash_flows: CashFlowLedger,
+    /// Equity short-borrow side-ledger (inert unless the short-selling policy is active).
+    pub short: ShortLedger,
+    /// Listed-option settlement ledger (exercise/assignment/worthless-expiry decisions).
+    pub options: OptionLedger,
     /// Risk rejection count.
     pub risk_rejection_count: u64,
     /// Execution rejection count.
     pub execution_rejection_count: u64,
     /// Half-spread for synthetic L1 from bar close (basis points).
     pub synthetic_half_spread_bps: Decimal,
+    /// Named economic models observed during the run (`key -> model`), collected at the
+    /// point of use and reported under `parameters.economic_models` when non-empty.
+    pub economic_models: std::collections::BTreeMap<String, String>,
 }
 
 impl GlobalState {
@@ -89,7 +139,7 @@ impl GlobalState {
             risk_day_anchor: None,
             daily_risk_quote: None,
             paused: false,
-            trading_state: crate::types::TradingState::Enabled,
+            trading_state: crate::events::TradingState::Enabled,
             bar_close: vec![None; n],
             bar_high: vec![None; n],
             bar_low: vec![None; n],
@@ -98,9 +148,37 @@ impl GlobalState {
             last_event_ts: None,
             fill_log: Vec::new(),
             rejection_log: Vec::new(),
+            liquidations: Vec::new(),
+            cash_flows: CashFlowLedger::default(),
+            short: ShortLedger::new(n),
+            options: OptionLedger::default(),
             risk_rejection_count: 0,
             execution_rejection_count: 0,
             synthetic_half_spread_bps: Decimal::from(5u64),
+            economic_models: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Record that `model` produced values for `key` during this run.
+    ///
+    /// A key already holding a different model keeps both, comma-joined in sorted order,
+    /// so a mixed run (e.g. one perp on historical funding, another on the constant
+    /// default) never hides a model that was actually used.
+    pub fn record_economic_model(&mut self, key: &str, model: &str) {
+        match self.economic_models.get_mut(key) {
+            None => {
+                self.economic_models
+                    .insert(key.to_owned(), model.to_owned());
+            }
+            Some(existing) => {
+                if existing.split(',').any(|entry| entry == model) {
+                    return;
+                }
+                let mut entries: Vec<&str> = existing.split(',').collect();
+                entries.push(model);
+                entries.sort_unstable();
+                *existing = entries.join(",");
+            }
         }
     }
 
@@ -109,7 +187,7 @@ impl GlobalState {
         std::mem::take(&mut self.fill_log)
     }
 
-    /// Refresh UTC-day equity anchor for [`crate::risk::MaxDailyLossQuote`] after rollover or first tick.
+    /// Refresh UTC-day equity anchor for [`crate::engine::risk::MaxDailyLossQuote`] after rollover or first tick.
     pub fn refresh_daily_risk_anchor(&mut self, now: OffsetDateTime) {
         let Some(ref quote) = self.daily_risk_quote else {
             return;
@@ -127,7 +205,7 @@ impl GlobalState {
     }
 
     /// Mark-to-market equity in `quote` using mids (open positions valued at [`Self::mid_or_last`]).
-    pub fn mark_equity_quote(&self, quote: &crate::types::Asset) -> Decimal {
+    pub fn mark_equity_quote(&self, quote: &crate::instrument::Asset) -> Decimal {
         self.portfolio_equity_for_quote(quote)
     }
 
@@ -135,6 +213,13 @@ impl GlobalState {
     pub fn apply_balance_delta(&mut self, asset: &Asset, delta: Decimal) {
         let entry = self.balances.entry(asset.clone()).or_insert(Decimal::ZERO);
         *entry += delta;
+    }
+
+    /// Apply one non-fill cash movement: move the balance and append the ledger record.
+    pub fn apply_cash_flow(&mut self, record: CashFlowRecord) {
+        let asset = record.asset.clone();
+        self.apply_balance_delta(&asset, record.amount);
+        self.cash_flows.push(record);
     }
 
     /// Portfolio mark-to-market in one quote currency (avoids double-counting shared cash).
@@ -158,15 +243,131 @@ impl GlobalState {
         total
     }
 
-    /// Total portfolio equity across all registered quote currencies.
+    /// Total portfolio equity for a single-quote registry.
+    ///
+    /// Numbers in different quote currencies are unlike units, so this must never fold across
+    /// quotes: multi-quote runs use [`Self::portfolio_equity_in`] with an explicit reporting
+    /// currency instead. Debug builds assert the registry has at most one quote asset.
     pub fn portfolio_equity(&self) -> Decimal {
-        self.registry
+        let quotes = self
+            .registry
             .iter()
             .map(|(_, _, meta)| &meta.quote)
-            .collect::<FxHashSet<_>>()
+            .collect::<FxHashSet<_>>();
+        debug_assert!(
+            quotes.len() <= 1,
+            "portfolio_equity sums unlike quote units; multi-quote registries must use portfolio_equity_in"
+        );
+        quotes
             .into_iter()
             .map(|q| self.portfolio_equity_for_quote(q))
             .fold(Decimal::ZERO, |a, b| a + b)
+    }
+
+    /// Portfolio equity in `reporting`, converting each quote-currency bucket at current FX mids.
+    ///
+    /// Fail-closed: a bucket with non-zero equity whose quote has no bound rate in `fx` is an
+    /// error naming the pair. Every asset is counted exactly once: quote-currency cash in its own
+    /// bucket, cash-regime holdings via their instrument mid unless the base is itself a bucket
+    /// currency (already counted as cash — e.g. the base of an FX conversion row), and margin
+    /// rows via unrealized PnL.
+    pub fn portfolio_equity_in(&self, reporting: &Asset, fx: &FxTable) -> crate::Result<Decimal> {
+        let quotes: std::collections::BTreeSet<&Asset> = self
+            .registry
+            .iter()
+            .map(|(_, _, meta)| &meta.quote)
+            .collect();
+        let mut total = Decimal::ZERO;
+        for quote in &quotes {
+            let mut bucket = self.balances.get(*quote).copied().unwrap_or(Decimal::ZERO);
+            for (ix, _, meta) in self.registry.iter() {
+                if &meta.quote != *quote {
+                    continue;
+                }
+                let cash_regime = !matches!(
+                    meta.asset_class,
+                    crate::instrument::AssetClass::Future
+                        | crate::instrument::AssetClass::Perpetual
+                );
+                if cash_regime && quotes.contains(&meta.base) {
+                    continue;
+                }
+                let mid = self.mid_or_last_ix(ix.0).unwrap_or(Decimal::ZERO);
+                bucket += self.position_value(ix.0, meta, mid);
+            }
+            if bucket.is_zero() {
+                continue;
+            }
+            let rate = fx.rate(self, quote, reporting).ok_or_else(|| {
+                crate::Error::Invalid(format!(
+                    "portfolio equity in {reporting}: no FX rate for {quote}->{reporting}"
+                ))
+            })?;
+            total += bucket * rate;
+        }
+        Ok(total)
+    }
+
+    /// Debug-build invariant: `balances[base]` matches `positions[ix]` for every cash-regime row
+    /// (asset classes outside Future/Perpetual) whose base asset no other cash-regime row shares.
+    ///
+    /// Cash-regime rows keep base inventory in `balances`, so the two views must agree after
+    /// every settlement point. Rows whose base is itself a registry quote currency are exempt:
+    /// that balance is shared cash (see [`Self::portfolio_equity_in`]), not the row's position
+    /// authority. Compiled out of release builds.
+    pub fn debug_assert_reconciled(&self) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let cash_regime = |meta: &InstrumentMeta| {
+            !matches!(
+                meta.asset_class,
+                crate::instrument::AssetClass::Future | crate::instrument::AssetClass::Perpetual
+            )
+        };
+        let quotes: FxHashSet<&Asset> = self
+            .registry
+            .iter()
+            .map(|(_, _, meta)| &meta.quote)
+            .collect();
+        let mut base_rows: FxHashMap<&Asset, usize> = FxHashMap::default();
+        for (_, _, meta) in self.registry.iter() {
+            if cash_regime(meta) {
+                *base_rows.entry(&meta.base).or_insert(0) += 1;
+            }
+        }
+        for (ix, id, meta) in self.registry.iter() {
+            if !cash_regime(meta)
+                || base_rows.get(&meta.base) != Some(&1)
+                || quotes.contains(&meta.base)
+            {
+                continue;
+            }
+            let balance = self
+                .balances
+                .get(&meta.base)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            assert_eq!(
+                balance, self.positions[ix.0],
+                "unreconciled {id}: balances[{}] != positions[{}]",
+                meta.base, ix.0
+            );
+        }
+        if self.short.is_active() {
+            for (ix, id, meta) in self.registry.iter() {
+                if meta.asset_class != crate::instrument::AssetClass::Equity {
+                    continue;
+                }
+                let expected = (-self.positions[ix.0]).max(Decimal::ZERO);
+                assert_eq!(
+                    self.short.borrowed_qty(ix.0),
+                    expected,
+                    "unreconciled short ledger {id}: borrowed_qty != max(-positions[{}], 0)",
+                    ix.0
+                );
+            }
+        }
     }
 
     fn position_exposure(meta: &InstrumentMeta, base: Decimal, mid: Decimal) -> Decimal {
@@ -200,7 +401,7 @@ impl GlobalState {
 
     /// Mid price or last trade fallback.
     pub fn mid_or_last(&self, inst: &InstrumentId) -> Option<Decimal> {
-        let ix = self.registry.index_of(inst)?.0;
+        let ix = self.ix_of(inst)?;
         if let Some(Some((_, bid, ask))) = self.l1.get(ix) {
             Some((*bid + *ask) / Decimal::from(2u64))
         } else if let Some(Some((_, p))) = self.last_trade.get(ix) {
@@ -212,15 +413,14 @@ impl GlobalState {
 
     /// Net base position for an instrument (zero if unregistered).
     pub fn position_qty(&self, inst: &InstrumentId) -> Decimal {
-        self.registry
-            .index_of(inst)
-            .and_then(|ix| self.positions.get(ix.0).copied())
+        self.ix_of(inst)
+            .and_then(|ix| self.positions.get(ix).copied())
             .unwrap_or(Decimal::ZERO)
     }
 
     /// Attributed net base position for a sub-strategy on an instrument.
     pub fn strategy_position_qty(&self, inst: &InstrumentId, strategy_id: &StrategyId) -> Decimal {
-        let Some(ix) = self.registry.index_of(inst).map(|i| i.0) else {
+        let Some(ix) = self.ix_of(inst) else {
             return Decimal::ZERO;
         };
         self.strategy_positions
@@ -254,7 +454,7 @@ impl GlobalState {
 
     /// Mark-to-market equity in quote using mid or last trade.
     pub fn mark_to_market_equity(&self, inst: &InstrumentId) -> Option<Decimal> {
-        let ix = self.registry.index_of(inst)?.0;
+        let ix = self.ix_of(inst)?;
         self.mark_to_market_equity_ix(ix)
     }
 
@@ -268,14 +468,14 @@ impl GlobalState {
 mod tests {
     use super::*;
     use crate::events::AccountEvent;
-    use crate::types::Asset;
-    use crate::types::{OrderId, Side, StrategyId};
+    use crate::events::{OrderId, Side, StrategyId};
+    use crate::instrument::Asset;
     use rust_decimal::Decimal;
     use std::collections::HashMap;
 
     #[test]
     fn apply_bar_uses_configured_synthetic_spread() {
-        let i = crate::types::InstrumentId::new("test", "BTCUSDT");
+        let i = crate::instrument::InstrumentId::new("test", "BTCUSDT");
         let mut inst = HashMap::new();
         inst.insert(
             i.clone(),
@@ -283,8 +483,8 @@ mod tests {
         );
         let reg = InstrumentRegistry::from_instruments(inst);
         let mut state = GlobalState::new(reg, HashMap::new());
-        let tick = crate::bar::default_tick_size();
-        let bar = crate::bar::Bar {
+        let tick = crate::series::bar::default_tick_size();
+        let bar = crate::series::bar::Bar {
             ts_unix_nanos: time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
             open_ticks: 9_900_000_000,
             high_ticks: 10_200_000_000,
@@ -300,7 +500,7 @@ mod tests {
 
     #[test]
     fn mark_equity_includes_cash() {
-        let i = crate::types::InstrumentId::new("test", "BTCUSDT");
+        let i = crate::instrument::InstrumentId::new("test", "BTCUSDT");
         let mut inst = HashMap::new();
         inst.insert(
             i.clone(),
@@ -318,7 +518,7 @@ mod tests {
 
     #[test]
     fn strategy_positions_from_tagged_fills() {
-        let i = crate::types::InstrumentId::new("test", "BTCUSDT");
+        let i = crate::instrument::InstrumentId::new("test", "BTCUSDT");
         let mut inst = HashMap::new();
         inst.insert(
             i.clone(),
@@ -344,6 +544,7 @@ mod tests {
             simulation_model: None,
             fee_schedule: None,
             participation_model: None,
+            leg_group: None,
         });
         st.apply_account(&AccountEvent::Fill {
             order_id: OrderId::new_v4(),
@@ -359,6 +560,7 @@ mod tests {
             simulation_model: None,
             fee_schedule: None,
             participation_model: None,
+            leg_group: None,
         });
         assert_eq!(st.position_qty(&i), Decimal::new(5, 2));
         assert_eq!(st.strategy_position_qty(&i, &sid_a), Decimal::new(1, 1));

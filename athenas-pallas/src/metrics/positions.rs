@@ -1,8 +1,8 @@
 //! Attributed position reporting from engine state.
 
-use crate::instrument::InstrumentIndex;
+use crate::events::StrategyId;
+use crate::instrument::{InstrumentId, InstrumentIndex};
 use crate::state::GlobalState;
-use crate::types::{InstrumentId, StrategyId};
 use rust_decimal::Decimal;
 
 /// One non-zero attributed net base position.

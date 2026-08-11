@@ -1,6 +1,6 @@
 use athenas_pallas::backtest::{BacktestConfig, DataFormat};
+use athenas_pallas::instrument::Asset;
 use athenas_pallas::instrument::AssetClass;
-use athenas_pallas::types::Asset;
 use rust_decimal::Decimal;
 
 #[test]

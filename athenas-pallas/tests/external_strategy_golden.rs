@@ -3,16 +3,12 @@
 mod common;
 
 use athenas_pallas::backtest::{BacktestConfig, BacktestRunner, DataFormat};
+use athenas_pallas::instrument::Asset;
 use athenas_pallas::instrument::AssetClass;
 use athenas_pallas::strategy::ExternalStrategy;
-use athenas_pallas::types::Asset;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::path::PathBuf;
-
-fn sample_csv() -> PathBuf {
-    common::fixture("BTCUSDT_1d.csv")
-}
 
 fn strategy_py() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -41,7 +37,7 @@ fn python_sma_matches_golden() {
     balances.insert(Asset("USDT".into()), Decimal::new(10_000, 0));
 
     let cfg = BacktestConfig {
-        data_path: sample_csv(),
+        data_path: common::fixture("BTCUSDT_1d.csv"),
         data_format: DataFormat::Ohlcv,
         instrument: instrument.clone(),
         asset_class: AssetClass::Crypto,

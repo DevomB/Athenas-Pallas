@@ -1,5 +1,294 @@
 # Changelog
 
+## 5.0.0
+
+### Breaking
+
+- Strategy wire protocol v3 (`PROTOCOL_VERSION = 3`): `ready` must echo `protocol_version`;
+  the engine refuses v2 clients with an error naming both versions
+  ("strategy speaks protocol 2; engine requires 3 — update trading/_sdk"). Order intents accept
+  optional `time_in_force` (`gtc`/`day`/`ioc`/`fok`) and `reduce_only`; new `kind: "cancel"` and
+  `kind: "replace"` intents map to the engine's cancel and atomic cancel/replace paths (replace
+  successors inherit unoverridden fields and carry `replaces` lineage). Snapshots expose
+  per-order `remaining_qty`, `status` (incl. `partially_filled`), `time_in_force`,
+  `reduce_only`, and `placed_at`. RESERVED for the options phase and rejected until then:
+  `exercise` intents and `leg_group` (both since ACTIVATED additively by the options entries
+  below); reserved account fields are documented in `trading/protocol.md` with an
+  additive-evolution policy so later activation is not a break.
+  Python/C++ SDKs (version echo, tif/reduce-only parameters, cancel/replace helpers,
+  partial-fill status helpers) and both conformance probes updated; wire lock `wire_v3.json`
+  added while `wire_v2.json` stays frozen for the refusal test. SMA golden metrics unchanged.
+- Config precedence: `--config` TOML now composes with the CLI — every explicitly-passed flag
+  overrides the TOML value instead of most flags being silently discarded (`--fee-bps`,
+  `--slippage-bps`, `--half-spread-bps`, `--asset-class`, `--instrument`, `--data-format`,
+  `--python` join the previously composed flags; their `Args` fields are now `Option` so
+  explicit use is detectable, and the no-TOML defaults are unchanged). Setting
+  `fee_bps`/`slippage_bps` at both the TOML document root and `[backtest]` with different
+  values is now a hard config error naming both locations (`[backtest]` is the canonical
+  scope); equal values are accepted, and root-only/`[backtest]`-only forms keep working.
+
+### Added
+
+- Walk-forward purge, provenance seeds, and benchmark-relative metrics
+  (`pallas-walkforward` / `pallas-sweep`). Per-fold `purge_days` (schedule TOML;
+  `--purge-days` sets the default for folds that omit it; default 0): the train slice now
+  ends at `effective_train_end = min(train_end, test_start - embargo_days - purge_days)` —
+  the embargo validation (`test_start >= train_end + embargo_days`) is unchanged and purge
+  composes on top by trimming the TRAIN side; the exact algebra is recorded verbatim in
+  provenance (`window_algebra`, with `purge_days` and `train_effective_end`, emitted only
+  when a fold purges so no-purge provenance stays byte-identical), and a purge that
+  empties the train window is a named validation error. Optional `seed: u64`
+  (walkforward schedule TOML + `--seed`; sweep TOML top-level `seed` + `--seed`; CLI wins)
+  is recorded in the walkforward provenance JSON and as a `# seed = N` comment above the
+  sweep CSV header — a PROVENANCE STAMP ONLY: the engine replay is deterministic and
+  consumes no randomness; the seed exists for future stochastic components. Walkforward
+  `benchmark = { data = "path.csv" }` (schedule TOML; loaded through the same OHLCV
+  reader; a missing file or an empty test-window slice fails closed) computes the per-fold
+  close-to-close benchmark return over the locked test window and reports `excess_return
+  = test pnl_pct - benchmark_return` as ONE TRAILING fold-CSV column (column-prefix
+  compatible; benchmark-less outputs stay byte-identical) plus
+  `benchmark_return`/`excess_return` in provenance under the named
+  `excess_return_close_to_close` methodology — alpha/beta/tracking error are intentionally
+  omitted (they need per-period strategy/benchmark alignment this tool does not build).
+  Failed test runs never carry a fabricated excess, and a regression test pins that failed
+  training runs are never selected as winners (`select_winner` skips error rows and
+  hard-errors when every row failed).
+- Research metrics, cost and side attribution, and capsule input hashes. New `[research]
+  metrics = true` gate (CLI `--research-metrics`; DEFAULT FALSE so default report shapes —
+  and the golden fixtures hashed into reproducibility capsules — stay byte-stable) emits
+  three skip-if-none report sections, every value beside its stable methodology name:
+  `research_metrics` with CAGR (`cagr_calendar_days`: `(last/first)^(365/days) - 1` over
+  the fractional calendar-day span between the first and last equity samples), annualized
+  volatility (`ann_vol_sqrt_t`: sample stdev of per-period returns x
+  `sqrt(periods_per_year)`), Calmar (`calmar_cagr_over_max_dd`; `None` when the drawdown
+  is zero — never infinity), and historical VaR/ES at 0.95 and 0.99 over the full return
+  sample (`historical_var` / `historical_es`: sort returns ascending, `k = ceil((1 -
+  confidence) x n)` clamped to >= 1 with an epsilon guard, VaR = negated k-th worst
+  return, ES = negated mean of the k tail returns; empty when `record_equity_curve =
+  false` — streaming accumulators cannot honestly produce empirical quantiles, while
+  CAGR/vol/Calmar stream from `RollingMetrics`, which now tracks first/last sample
+  timestamps). `cost_attribution` (`fill_fees_plus_cash_flow_ledger`) aggregates BOTH cost
+  substrates — fill fees live on `FillRecord::fee`, never in the cash-flow ledger — as
+  fees by instrument x strategy plus `CashFlowLedger` amounts by kind x instrument, with
+  exact Decimal conservation identities documented on the type and pinned by test:
+  `total_fill_fees` == the fee-row sum == the report's `total_fees`; `cash_flow_credits -
+  cash_flow_debits` == the signed cash-row sum == the ledger's signed sum; `total_cost =
+  total_fill_fees + cash_flow_debits - cash_flow_credits`. `attribution`
+  (`avg_cost_side_before_fill`) reruns the shared average-cost engine per (instrument,
+  strategy) sub-book and splits realized PnL long vs short by the position sign BEFORE
+  each closing fill (a reversal books its realized portion against the old side), rows
+  `{instrument, strategy_id?, side, realized_pnl, closed_qty}`; the row sum partitions the
+  per-sub-book ledger total exactly (tested). The reproducibility capsule gains
+  skip-if-empty `economic_models` (a copy of the report's `parameters.economic_models` —
+  single source), `reporting_currency` (closing the P0 deferral), and
+  `auxiliary_input_hashes` `{role, path, sha256}` for EVERY path-configured economic input
+  enumerated from the run config — per-instrument perp `funding_source` CSVs (primary then
+  extras), `[fx.financing]` long/short rate CSVs, and `[analytics]` rate/div_yield/vol CSV
+  series — hashed via the shared `sha256_file` at capsule time (a missing file is skipped;
+  the run already fails closed at load when a configured source cannot serve). Two
+  identical runs produce identical capsules including aux hashes; touching an input CSV
+  changes only its hash entry (tested). Default runs are byte-identical (golden-gated).
+  New `tests/research_metrics.rs` covers all of the above with hand-computed numbers.
+- Portfolio accounting and risk reporting. `[risk] report = true` (CLI `--risk-report`;
+  DEFAULT FALSE so default report shapes stay byte-stable) turns on a streaming
+  `ExposureTracker` sampled at every equity-record point (RollingMetrics pattern: running
+  LAST + per-metric MAX, constant memory, zero cost when off) and emits a skip-if-none
+  `risk` report section `{ currency, last, peak }` with gross/net exposure, leverage,
+  concentration, working-order exposure (`|remaining x limit-or-mark x multiplier|` over
+  open orders), initial/maintenance margin, restricted collateral, and collateral
+  utilization — EVERY number in ONE declared currency (multi-quote registries require
+  `reporting_currency` and convert at current FX mids, fail-closed on unbound pairs).
+  Margin numbers reuse the engine's named models (futures/perp `margin_required` /
+  `maintenance_margin`, equity-short `reg_t_simple`, short-option
+  `premium_plus_pct_underlying` via the shared collateral classification — never a
+  re-derivation). When `[analytics]` is enabled and valid, the section adds per-underlying
+  position-weighted delta/gamma/vega sums (`greeks: { status: "ok", per_underlying }`;
+  otherwise `status: "unavailable"` with the exact analytics failure), plus
+  `defined_risk_structures` reported straight from the P3 collateral classification
+  (vertical / covered_call / cash_secured_put with qty, max_loss, and margin relief vs the
+  naked requirement). `[[risk.stress]] { name, spot_shift_pct, vol_shift_abs? }` runs
+  deterministic FINISH-TIME revaluation of the final portfolio: linear rows at the shifted
+  mid, option rows through the P4 models when analytics is enabled+valid (vol shift
+  applies) else at intrinsic under the shifted spot with `intrinsic_only` noted per row —
+  reported as `{ name, pnl, equity_after, model_notes }`. Every forced-liquidation path
+  (derivative `mid_price_liquidation`, equity-short `short_liquidation`, short-option
+  `short_option_liquidation`; futures expiry is scheduled settlement, NOT a liquidation)
+  now appends a unified `LiquidationRecord { ts, instrument, qty, price, shortfall, fee,
+  model }` on `GlobalState` and the report gains a skip-if-empty `liquidations` section.
+  New `MaxGrossExposure` risk check (`[risk] max_gross_exposure`, reporting-currency
+  units): at intent time, projected gross exposure INCLUDING working orders and the intent
+  rejects on breach (engine-sourced closes bypass), sharing the tracker's exposure
+  arithmetic so gate and report always agree. `RollingMetrics` now tracks the max-drawdown
+  episode (peak/trough/recovery timestamps; ties keep the FIRST deepest episode, recovery
+  = first sample at-or-above the episode peak): `max_drawdown_duration_days` and
+  `max_drawdown_recovery_days` are computed on every run but EMITTED only when
+  `[risk] report = true` — golden report stability is worth more than two always-on
+  fields, so default shapes stay byte-identical (`RollingMetrics::record` now takes the
+  sample timestamp). The active risk section records
+  `parameters.economic_models.risk_currency` naming its currency.
+- Strict economics mode plus derivative economics hardening: historical perp funding,
+  maintenance tiers, liquidation fees, dated-futures expiry settlement, opt-in daily
+  variation margin, and opt-in FX financing. Top-level `economics = "permissive" | "strict"`
+  (TOML + `--economics`; permissive default): strict HARD-ERRORS at validation on every
+  derived economic default a run would consume — perps without an explicit `funding_source`,
+  derivative rows without an explicit `margin_initial_rate` (the legacy no-margin fill
+  branch) or riding the derived maintenance = 0.5 x initial fallback, and dated futures
+  without an explicit expiry instant + named `settlement = "cash"` (`physical` is a named
+  unsupported error). Permissive keeps current behavior but COLLECTS every derived model
+  used into a new skip-if-empty report section `parameters.economic_models`
+  (`perp_funding -> constant_1bp_8h`, `maintenance_margin -> maintenance_half_initial`,
+  `margin_check -> no_margin_rate_legacy`, `futures_expiry_time -> expiry_midnight_utc`,
+  `variation_margin -> mark_at_close_no_daily_settle`, `fx_financing -> none`, ...).
+  Historical perp funding: per-instrument `funding_source = "csv:<path>"` (`ts,rate` rows,
+  rate PER 8H INTERVAL) — each 00/08/16 UTC boundary consumes the LAST rate at-or-before its
+  instant (model `historical_funding_csv`); a configured source that cannot serve fails the
+  run in both modes. Maintenance margin gains named precedence via
+  `instrument::maintenance_margin`: `margin_tiers` (`{ notional_ceiling, maintenance_rate }`
+  rows, smallest-ceiling-first, first ceiling >= |notional| applies, above the top ceiling
+  the top rate applies) over an explicit flat `margin_maintenance_rate` over the derived
+  half-initial fallback; `liquidation_fee_bps` charges a
+  `CashFlowKind::LiquidationFee` penalty once per forced liquidation. Dated futures with a
+  resolved expiry instant (`expiry_ts`, `expiry` + `expiry_time_utc`, or permissive
+  date-only midnight UTC) cash-settle at the first event at-or-after expiry THROUGH THE FILL
+  PATH (blotter `futures_expiry_cash`, cash flow `FuturesSettlement` /
+  `futures_expiry_cash_mark`) and reject new orders from that instant ("instrument expired
+  ..."); scheduled rolls before expiry are unaffected. `[futures] variation_margin =
+  "daily_mark_settlement"` realizes the mark move since the previous settle to quote cash at
+  each UTC-day rollover and resets the average entry to the settle mark (equity conserved at
+  the settlement instant, asserted by test). `[fx.financing]` takes `long_rate_source` +
+  `short_rate_source` together (ANNUAL bps CSVs, `act360_daily`: rate/10_000/360 x
+  |position x mid| per elapsed UTC day via `CashFlowKind::FinancingFx`; absent = none). The
+  shared `ts,value` CSV reader moved to `series/values.rs` (domain layer) and
+  `analytics/inputs.rs` now consumes it — one parser, no duplication. New
+  `tests/derivatives_hardening.rs` covers all of the above with hand-computed cash flows;
+  default runs are byte-identical (golden-gated).
+
+- Option analytics: BSM/Black-76/CRR pricing, implied volatility, put-call parity, and a
+  quote-driven vol surface — execution-independent by construction. New engine-layer
+  `athenas-pallas/src/analytics/` module (f64 throughout; Decimal settlement untouched;
+  imports instrument/events only, and a layering-guard test walks `src/` asserting no
+  `crate::analytics` import under `execution/`, `engine/`, or `state/`): A&S 7.1.26
+  `norm_cdf`/`norm_pdf` (documented 1.5e-7 max error, tested to 1e-7), BSM and Black-76
+  (caller supplies the forward) price + delta/gamma/vega/theta/rho (theta per YEAR), CRR
+  binomial American pricing (steps 1..=2000, default 200, model name
+  `crr_binomial_{steps}`), implied vol via bracketed bisection [1e-4, 5.0] + Newton polish
+  (tol 1e-8, max_iter 100, typed `OutOfBounds`/`NoConvergence`/`ArbitrageViolation`
+  errors), spot/forward parity checks (`ParityReport{holds, lhs, rhs, deviation}`), and a
+  `VolSurface` keyed `(expiry_ts, strike, kind)` under the one named
+  `linear_strike_nearest_expiry` policy (NO extrapolation — typed error). All model inputs
+  are SOURCED (`SourcedF64{value, source}`): the new `[analytics]` TOML table (disabled by
+  default; `--analytics` on the CLI) takes rate/div_yield/vol as inline
+  `{ value, source }` or `{ csv }` `ts,value` series resolved last-at-or-before each
+  evaluation instant, and missing sources fail closed with named errors — never a default.
+  Integration is REPORTING ONLY, evaluated once at replay finish: a skip-if-none
+  `analytics` report section with per-option rows `{instrument, model, value, delta,
+  gamma, vega, theta, rho, vol_source, rate_source}` plus recorded (never silent)
+  per-row failures, and the reserved v3 `analytics_greeks` snapshot block is ACTIVATED for
+  external strategies when enabled and resolvable (additive per `trading/protocol.md`, no
+  version bump; conformance probes cover it). New `benches/analytics.rs` criterion bench
+  (1000 IV solves, 1000-quote surface build; reported, not gated). No new dependencies;
+  theoretical values never feed fills, margin, or settlement.
+
+- Short-option margin, covered/secured structures, and NAMED multi-leg policies. The margin
+  regime is now a three-way split (`Cash` | `FuturesStyle` | `PremiumStyle`): options keep
+  premium cash-regime settlement, but sells beyond inventory require the configured
+  `[options] short_margin_model = "premium_plus_pct_underlying"` (simplified broker-style,
+  NOT regulation-exact: initial = premium + `max(a x U x mult - OTM_amount, b x U x mult)`
+  per contract, explicit `short_margin_a`/`short_margin_b` defaulting 0.20/0.10; missing
+  model keeps short options REJECTED, fail closed). Maintenance = the same formula
+  recomputed at current marks; breaches force-cover through the fill path
+  (`short_option_liquidation`, ordered `largest_shortfall_first`). Deterministic structural
+  collateral (greedy, registry order, no double-cover): covered calls reserve the
+  deliverable underlying (`covered_underlying`; reserved shares cannot be sold out from
+  under the call), cash-secured puts restrict `strike x deliverable x contracts` of free
+  cash the way P2 restricted proceeds work (`cash_secured_strike`; cash stays in balances,
+  buying power shrinks), and defined-risk verticals (same underlying + expiry + kind) carry
+  `max_loss_of_structure` = strike-diff x mult x qty. Multi-leg `leg_group` is ACTIVATED on
+  v3 order intents (plus optional `net_limit`): `multi_leg = "legs_sequential_same_bar"`
+  (default; per-leg fills/fees, group id stamped on every `FillRecord`) or
+  `"all_or_none_net_debit"` (whole-group pre-check at submission: every leg marked and net
+  debit within the smallest declared `net_limit`, else ALL legs rejected with one record per
+  leg) — never a synthetic combined instrument. Reports gain a skip-if-absent `options`
+  section (margin model + params, exercise/assignment/worthless counts and records,
+  multi-leg policy, leg groups seen); SDK `order_intent` helpers accept
+  `leg_group`/`net_limit` and both conformance probes carry a multi-leg case.
+
+- Executable listed options: exercise, assignment, worthless expiry, and cash/physical
+  settlement. Expiry settlement keys off the exact `expiry_ts` instant (first event at or
+  after it) instead of a date compare, and orders on expired option rows are rejected at
+  placement ("instrument expired ...", one compare per placement). At expiry, longs
+  auto-exercise iff intrinsic >= the explicit `auto_exercise_threshold`, else expire
+  worthless (`option_expired_worthless` blotter row, zero cash, ledger event — no
+  zero-amount cash-flow noise); shorts are assigned by the mirrored decision. Cash
+  settlement pays `intrinsic x qty x multiplier` through the cash-flow ledger (named
+  `european_cash_intrinsic` / `american_cash_intrinsic` per style) with per-leg
+  `option_exercise_cash` / `option_assignment_cash` blotter rows; physical settlement moves
+  `deliverable_qty x contracts` of the underlying at the strike by synthesizing underlying
+  fills through the normal fill path (`option_exercise_physical` /
+  `option_assignment_physical`), preserving cash-regime invariants, with the named
+  `exercise_shortfall = "cash_settle_intrinsic"` fallback (config, default) when the
+  delivery leg cannot be funded or sourced — never a silent failure. American contracts are
+  fully executable: the v3 `exercise` intent is ACTIVATED (long American early exercise;
+  invalid requests are hard errors) and early assignment of shorts happens only via the
+  explicit `[[options.assignments]]` TOML schedule (no behavioral model; missing schedule =
+  never early-assigned). New `[options]` TOML table (`exercise_shortfall`, assignments);
+  every settlement decision is recorded in a new `GlobalState::options` ledger. SDKs gain
+  `exercise_intent` helpers (Python + C++), conformance probes exercise an American option,
+  and `trading/protocol.md` documents the activation (additive, no version bump).
+
+- Complete fail-closed option contract metadata: `OptionContractMeta` now carries explicit
+  `settlement` (`cash`/`physical`, no default), `deliverable_qty` (required iff physical),
+  `premium_currency` (validated equal to the option row's quote asset),
+  `auto_exercise_threshold` (explicit positive intrinsic-per-unit), a full `expiry_ts`
+  instant, and `effective_ts`/`provenance` point-in-time columns (`toml` for TOML-configured
+  contracts; Unix-epoch `effective_ts` = statically configured). All fields mirror onto
+  `InstrumentMeta` `option_*` columns and the flat TOML surface (`option_settlement`,
+  `option_deliverable_qty`, `option_premium_currency`, `option_auto_exercise_threshold`,
+  `option_exercise_style`, `expiry_ts = "RFC3339"` or legacy date-only `expiry` plus the new
+  `expiry_time_utc = "HH:MM:SS"` — a date alone is now a config error for options with an
+  actionable message). `validate_instruments` fails closed per field; both `european` and
+  `american` are accepted at the metadata level while American EXECUTION stays gated behind
+  a clear error until the exercise/assignment paths ship. Config-level option economics move
+  into a nested `BacktestConfig::option` / `ExtraInstrument::option` (`OptionEconomics`)
+  block; the Databento definitions path still rejects options (exercise style absent from
+  definitions). No behavioral change for non-option runs (golden report byte-identical).
+
+- Real equity short selling behind an off-by-default policy (`[short_selling]` TOML table,
+  `--short-selling` CLI flag): shorts stay cash-regime (negative `balances[base]` is the
+  borrowed-share liability) with a `ShortLedger` side-vector on `GlobalState` tracking
+  `borrowed_qty`, restricted short-sale proceeds, and accrued borrow cost. Named economics
+  throughout: `reg_t_simple` margin model (simplified, not regulation-exact; initial 0.50 /
+  maintenance 0.30 by default) gates both order intents (`ShortMarginCheck`, replacing
+  `RejectShort` only when enabled, and including working sell-order exposure) and fills
+  (borrow availability + free-collateral check in settlement; restricted proceeds reduce
+  buying power). Missing economics fail closed: no borrow entry and no explicit
+  `general_collateral_rate_bps` fallback rejects the short. Lifecycle: daily borrow accrual
+  (`act360_daily_close`, `CashFlowKind::BorrowFee`), maintenance-breach forced covers
+  through the fill path (`short_liquidation`, ordered largest-shortfall-first), and lender
+  recalls executed as `OrderIntentSource::ForcedBuyIn` market buys (exempt from
+  pause/daily-loss gates like `Flatten`). Shorts pay dividends via the existing signed
+  corporate-action path. Reports gain a skip-if-absent `short_selling` section (model,
+  rates, borrow events, total borrow cost, dividends paid short, forced buy-ins,
+  liquidation count) and parameter echoes; protocol v3 activates the reserved
+  `borrowed_qty` / `restricted_proceeds` / `free_collateral` / `margin_required` snapshot
+  fields while the policy is on (additive, no version bump; Python SDK `Ctx` extended and
+  conformance probes updated). Disabled runs are byte-identical to the previous engine.
+
+### Removed
+
+- `instrument::pricing::should_exercise_european` (exercise decisions now compare intrinsic
+  against the explicit per-contract `auto_exercise_threshold`) and the
+  `OPTION_EXPIRY_SIMULATION_MODEL` (`option_expiry_cash`) blotter label, replaced by the
+  per-leg `option_exercise_cash` / `option_assignment_cash` models.
+- Dead public API with no callers: `risk::TradingDisabledCheck` (the
+  `TradingState::Disabled` gate lives in engine dispatch), `strategy::CompositeStrategy`,
+  `metrics::summarize_with_fills` (use `summarize_with_fills_and_rf`),
+  `OrderStore::{pollable_ids, orders_for_instrument}` (candidate pruning is internal;
+  working-order queries remain via `working_orders`/`instrument_order_count`),
+  `MboBook::queue_model` (use `book::VOID_POSITION_SIMULATION_MODEL`), and
+  `instrument::pricing::position_notional` (internal to margin helpers).
+- `BookSide::taken_by(Side)` is the single owner of the aggressor-to-book-side mapping.
+
 ## 4.0.0
 
 ### Features / correctness

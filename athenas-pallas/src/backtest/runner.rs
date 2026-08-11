@@ -1,98 +1,53 @@
 //! Synchronous backtest driver.
 
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::capsule::ReproducibilityCapsule;
 use super::config::{
-    instrument_meta_from_config, instrument_meta_from_extra, validate_instruments, BacktestConfig,
-    DataFormat,
+    instrument_meta_from_config, instrument_metas, validate_instruments,
+    validate_reporting_currency, validate_risk_settings, BacktestConfig, DataFormat, DayExpiryMode,
 };
-use super::corp_actions::{CorpActionLedger, CorpActionSettlement};
-use super::lifecycle::apply_bar_lifecycle;
+use super::corp_actions::{CorpActionKind, CorpActionLedger};
+use super::economics::EconomicsRuntime;
+use super::lifecycle::{
+    apply_bar_lifecycle_with_economics, apply_short_lifecycle, SHORT_LIQUIDATION_SIMULATION_MODEL,
+};
 use super::merge::merge_sources_iter;
 use super::report::{
-    report_from_summary, BacktestParameters, BacktestReport, DataMetadata, DataSourceMetadata,
-    FinalPosition, PendingOrder, ReportDetails,
+    finalize_report, report_costs, report_data, report_final_positions, report_pending_orders,
+    AnalyticsReport, BacktestParameters, BacktestReport, OptionsReport, ReportDetails, RiskReport,
+    ShortSellingReport,
 };
 use super::source_loader::{load_all_sources, load_source, resolve_format};
-use crate::bar::{default_tick_size, BarSeries, BarSeriesSource};
-use crate::calendar::{is_session_open, SessionFilter};
+use crate::engine::risk::{
+    MaxDailyLossQuote, MaxGrossExposure, MaxPositionSize, PauseCheck, ReduceOnlyCheck, RiskEngine,
+    ShortMarginCheck,
+};
 use crate::engine::{
     collect_replay_bar_intents_sync, collect_replay_event_intents_sync, dispatch_replay_sync,
     finalize_strategy_sync, poll_replay_market_instrument_sync,
     process_pending_intents_for_instrument_sync,
 };
-use crate::events::{Event, FillRecord, MarketEvent, OrderIntent};
-use crate::execution::{FeeSchedule, PaperConfig, PaperExecution, ParticipationModel};
-use crate::instrument::{apply_due_rolls, DatedFuturesRollPolicy, RollLedger};
-use crate::interval::periods_per_year_from_interval_for_class;
-use crate::metrics::{summarize_with_fills_and_rf, RollingMetrics};
-use crate::risk::{MaxDailyLossQuote, MaxPositionSize, RiskEngine};
-use crate::state::{GlobalState, InstrumentRegistry};
-use crate::strategy::{Strategy, StrategyContext};
-use crate::types::{EquityPoint, ExchangeId, InstrumentId, OrderType, Side, Symbol};
-
-/// Built-in buy-on-first-bar strategy when no external script is given.
-pub struct BuyAndHold {
-    instrument: InstrumentId,
-    done: bool,
-    qty: Decimal,
-}
-
-impl BuyAndHold {
-    /// Buy `qty` base on the first bar with a price.
-    pub fn new(instrument: InstrumentId, qty: Decimal) -> Self {
-        Self {
-            instrument,
-            done: false,
-            qty,
-        }
-    }
-}
-
-impl BuyAndHold {
-    fn maybe_buy(&mut self, ctx: &StrategyContext, out: &mut Vec<OrderIntent>) {
-        if self.done || ctx.state.mid_or_last(&self.instrument).is_none() {
-            return;
-        }
-        self.done = true;
-        out.push(OrderIntent {
-            instrument: self.instrument.clone(),
-            side: Side::Buy,
-            order_type: OrderType::Market,
-            price: None,
-            stop_price: None,
-            qty: self.qty,
-            client_order_id: None,
-            oco_group: None,
-            source: crate::events::OrderIntentSource::User,
-            strategy_id: None,
-        });
-    }
-}
-
-impl Strategy for BuyAndHold {
-    fn on_event(&mut self, ctx: &StrategyContext, _event: &Event, out: &mut Vec<OrderIntent>) {
-        self.maybe_buy(ctx, out);
-    }
-
-    fn on_replay_event(
-        &mut self,
-        ctx: &StrategyContext<'_>,
-        _event: &crate::events::ReplayEvent<'_>,
-        out: &mut Vec<OrderIntent>,
-    ) {
-        self.maybe_buy(ctx, out);
-    }
-
-    fn uses_tick_replay(&self) -> bool {
-        true
-    }
-}
+use crate::events::{EquityPoint, OrderId, OrderIntentSource, OrderType, Side, TimeInForce};
+use crate::events::{Event, MarketEvent, OrderIntent};
+use crate::execution::{
+    FeeSchedule, PaperConfig, PaperExecution, ParticipationModel, SyncExecutionGateway,
+};
+use crate::instrument::calendar::{is_session_open, SessionFilter};
+use crate::instrument::Asset;
+use crate::instrument::{
+    apply_due_rolls, DatedFuturesRollPolicy, ExchangeId, InstrumentId, RollLedger, Symbol,
+};
+use crate::metrics::{
+    defined_risk_structures, greeks_exposure, stress_scenarios, ExposureTracker, RollingMetrics,
+};
+use crate::series::bar::{default_tick_size, BarSeries, BarSeriesSource};
+use crate::series::interval::periods_per_year_from_interval_for_class;
+use crate::state::{FxTable, GlobalState, InstrumentRegistry};
+use crate::strategy::{BuyAndHold, Strategy};
 
 /// Orchestrates one replay run.
 pub struct BacktestRunner;
@@ -168,7 +123,9 @@ impl BacktestRunner {
             }
         }
         run.finish_strategy(strategy)?;
-        Ok(run.finish(strategy.diagnostics()))
+        let analytics = run.analytics_report()?;
+        let risk = run.risk_report(analytics.as_ref())?;
+        Ok(run.finish(strategy.diagnostics(), analytics, risk))
     }
 }
 
@@ -187,8 +144,13 @@ struct ReplayRun<'a> {
     equity: Vec<EquityPoint>,
     metrics: RollingMetrics,
     intents: Vec<OrderIntent>,
-    pending_bar_intents: Vec<OrderIntent>,
+    /// Deferred-execution latency queue: slot 0 releases at the next bar open, the back slot
+    /// collects intents emitted on the current bar (`latency_bars + 1` slots; a single slot
+    /// is the classic next-bar-open contract).
+    pending_bar_intents: VecDeque<Vec<OrderIntent>>,
     ready_intents: Vec<OrderIntent>,
+    /// Last UTC date swept for Day-order expiry.
+    day_expiry_swept: Option<time::Date>,
     primary_ix: usize,
     processed_events: u64,
     first_event_ts: Option<time::OffsetDateTime>,
@@ -200,50 +162,52 @@ struct ReplayRun<'a> {
     roll_policy: Option<DatedFuturesRollPolicy>,
     roll_ledger: RollLedger,
     rolls_applied_through: usize,
+    /// `Some` only for multi-quote registries: reporting currency plus the bound FX table.
+    reporting_fx: Option<(Asset, FxTable)>,
+    /// Risk-section currency plus FX table, resolved when any `[risk]` feature is active.
+    risk_fx: Option<(Asset, FxTable)>,
+    /// Streaming exposure tracker (`[risk] report = true` only; zero cost when off).
+    exposure: Option<ExposureTracker>,
+    /// True when tracker equity must fold across quotes itself (multi-quote registry whose
+    /// equity samples come from the single-instrument primary-row path).
+    risk_equity_needs_fold: bool,
+    /// Loaded economics sources plus the daily settlement clocks.
+    economics: EconomicsRuntime,
 }
 
 impl<'a> ReplayRun<'a> {
     fn new(cfg: &'a BacktestConfig) -> crate::Result<Self> {
         let meta = instrument_meta_from_config(cfg);
-        let mut instruments = HashMap::new();
-        instruments.insert(cfg.instrument.clone(), meta.clone());
-        instruments.extend(
-            cfg.extra_instruments
-                .iter()
-                .map(|extra| (extra.instrument.clone(), instrument_meta_from_extra(extra))),
-        );
+        let instruments = instrument_metas(cfg);
         validate_instruments(cfg, &instruments)?;
-        let balances = if cfg.balances.is_empty() {
-            cfg.default_balances()
-        } else {
-            cfg.balances.clone()
-        };
-        let mut state =
-            GlobalState::new(InstrumentRegistry::from_instruments(instruments), balances);
+        let mut state = GlobalState::new(
+            InstrumentRegistry::from_instruments(instruments),
+            cfg.opening_balances(),
+        );
         let primary_ix = state
             .registry
             .index_of(&cfg.instrument)
             .expect("primary instrument was inserted")
             .0;
         state.synthetic_half_spread_bps = cfg.half_spread_bps;
-        let risk = configure_risk(cfg, &meta, &mut state);
+        if cfg.short_selling.enabled {
+            let model = &cfg.short_selling.margin_model;
+            state
+                .short
+                .activate(model.name(), model.initial_pct(), model.maintenance_pct());
+        }
+        let multi_instrument = cfg.extra_instruments.iter().any(|e| e.data_path.is_some());
+        let reporting_fx = resolve_reporting_fx(cfg, &state.registry, multi_instrument)?;
+        let risk = configure_risk(cfg, &meta, &mut state)?;
+        let risk_runtime = RiskRuntime::resolve(cfg, &state.registry, reporting_fx.is_some())?;
         let format = resolve_format(&cfg.data_path, cfg.data_format)?;
         let series = load_bar_series(cfg, format)?;
         let periods_per_year = resolve_periods_per_year(cfg, series.as_ref());
         let capacity = series.as_ref().map_or(1, BarSeries::len);
         let mut corp_actions = CorpActionLedger::new();
         corp_actions.schedule(cfg.corp_actions.iter().cloned());
-        if let Some(policy) = &cfg.roll_policy {
-            policy.validate()?;
-            for leg in &policy.legs {
-                if state.registry.index_of(&leg.instrument).is_none() {
-                    return Err(crate::Error::Invalid(format!(
-                        "dated futures roll '{}': leg {} is not registered; add it via --instrument / [[instruments]]",
-                        policy.root, leg.instrument
-                    )));
-                }
-            }
-        }
+        validate_run_policies(cfg, &state)?;
+        let economics = load_economics(cfg, &mut state)?;
         Ok(Self {
             cfg,
             session: cfg
@@ -258,7 +222,7 @@ impl<'a> ReplayRun<'a> {
             symbol: Symbol::new(cfg.instrument.symbol.as_str()),
             format,
             series,
-            multi_instrument: cfg.extra_instruments.iter().any(|e| e.data_path.is_some()),
+            multi_instrument,
             periods_per_year,
             equity: if cfg.record_equity_curve {
                 Vec::with_capacity(capacity)
@@ -267,8 +231,11 @@ impl<'a> ReplayRun<'a> {
             },
             metrics: RollingMetrics::new(),
             intents: Vec::with_capacity(4),
-            pending_bar_intents: Vec::with_capacity(4),
+            pending_bar_intents: (0..=cfg.latency_bars)
+                .map(|_| Vec::with_capacity(4))
+                .collect(),
             ready_intents: Vec::with_capacity(4),
+            day_expiry_swept: None,
             primary_ix,
             processed_events: 0,
             first_event_ts: None,
@@ -280,6 +247,11 @@ impl<'a> ReplayRun<'a> {
             roll_policy: cfg.roll_policy.clone(),
             roll_ledger: RollLedger::default(),
             rolls_applied_through: 0,
+            reporting_fx,
+            risk_fx: risk_runtime.fx,
+            exposure: risk_runtime.tracker,
+            risk_equity_needs_fold: risk_runtime.equity_needs_fold,
+            economics,
         })
     }
 
@@ -296,30 +268,22 @@ impl<'a> ReplayRun<'a> {
         let tick = series.tick_size();
         let mut source = BarSeriesSource::new(series, self.exchange.clone(), self.symbol.clone());
         let mut bar_ix = 0;
+        let instrument = self.cfg.instrument.clone();
         while let Some((bar, ts)) = source.next_bar() {
             if !self.accept(ts, &mut bar_ix, cancel)? {
                 continue;
             }
             self.track_event(ts);
+            self.expire_day_orders(ts)?;
             self.state
                 .apply_bar_open(self.primary_ix, &bar, tick, self.cfg.half_spread_bps);
-            process_pending_intents_for_instrument_sync(
-                &mut self.state,
-                &self.risk,
-                &self.execution,
-                &self.cfg.instrument,
-                &mut self.pending_bar_intents,
-                &mut self.ready_intents,
-            );
+            self.open_bar_pending(&instrument);
+            self.advance_latency();
             self.state
                 .apply_bar(self.primary_ix, &bar, tick, self.cfg.half_spread_bps);
             self.state.refresh_daily_risk_anchor(ts);
             let event = source.bar_to_replay_event(&bar, ts);
-            poll_replay_market_instrument_sync(
-                &mut self.state,
-                &self.execution,
-                &self.cfg.instrument,
-            )?;
+            poll_replay_market_instrument_sync(&mut self.state, &self.execution, &instrument)?;
             collect_replay_bar_intents_sync(
                 &mut self.state,
                 strategy,
@@ -327,12 +291,11 @@ impl<'a> ReplayRun<'a> {
                 &self.execution,
                 &event,
                 &mut self.intents,
-                &mut self.pending_bar_intents,
+                self.pending_bar_intents
+                    .back_mut()
+                    .expect("latency queue keeps latency_bars + 1 slots"),
             )?;
-            self.corp_actions.apply_due(&mut self.state, ts);
-            self.apply_due_rolls(ts)?;
-            apply_bar_lifecycle(&mut self.state, ts);
-            self.record_equity(ts);
+            self.settle_bar(ts)?;
         }
         Ok(())
     }
@@ -350,19 +313,14 @@ impl<'a> ReplayRun<'a> {
                 continue;
             }
             self.track_event(ts);
+            self.expire_day_orders(ts)?;
             if let Event::Market(MarketEvent::Bar {
                 instrument, open, ..
             }) = &event
             {
                 self.state.apply_bar_event_open(instrument, ts, *open);
-                process_pending_intents_for_instrument_sync(
-                    &mut self.state,
-                    &self.risk,
-                    &self.execution,
-                    instrument,
-                    &mut self.pending_bar_intents,
-                    &mut self.ready_intents,
-                );
+                self.open_bar_pending(instrument);
+                self.advance_latency();
                 if let Event::Market(market) = &event {
                     self.state.apply_market(market);
                 }
@@ -375,26 +333,18 @@ impl<'a> ReplayRun<'a> {
                     &self.execution,
                     &event,
                     &mut self.intents,
-                    &mut self.pending_bar_intents,
+                    self.pending_bar_intents
+                        .back_mut()
+                        .expect("latency queue keeps latency_bars + 1 slots"),
                 )?;
-                self.corp_actions.apply_due(&mut self.state, ts);
-                self.apply_due_rolls(ts)?;
-                apply_bar_lifecycle(&mut self.state, ts);
-                self.record_equity(ts);
+                self.settle_bar(ts)?;
                 continue;
             }
             if let Event::Market(ref market) = event {
                 self.state.apply_market(market);
                 self.state.refresh_daily_risk_anchor(ts);
                 if let Some(instrument) = event.instrument() {
-                    process_pending_intents_for_instrument_sync(
-                        &mut self.state,
-                        &self.risk,
-                        &self.execution,
-                        instrument,
-                        &mut self.pending_bar_intents,
-                        &mut self.ready_intents,
-                    );
+                    self.open_bar_pending(instrument);
                 }
             }
             dispatch_replay_sync(
@@ -406,9 +356,204 @@ impl<'a> ReplayRun<'a> {
                 &mut self.intents,
             )?;
             self.apply_due_rolls(ts)?;
-            self.record_equity(ts);
+            // Non-bar streams (e.g. FX L1 replay) never reach `settle_bar`, so the
+            // daily economics step (variation margin, FX financing) runs here; the
+            // per-day clocks make it idempotent across both paths.
+            self.economics.apply_daily(&mut self.state, ts)?;
+            self.record_equity(ts)?;
         }
         Ok(())
+    }
+
+    /// Release due prior-bar orders for `instrument` (latency slot 0) against its just-opened
+    /// bar.
+    fn open_bar_pending(&mut self, instrument: &InstrumentId) {
+        process_pending_intents_for_instrument_sync(
+            &mut self.state,
+            &self.risk,
+            &self.execution,
+            instrument,
+            self.pending_bar_intents
+                .front_mut()
+                .expect("latency queue keeps latency_bars + 1 slots"),
+            &mut self.ready_intents,
+        );
+    }
+
+    /// Rotate the latency queue at bar open: the released front slot cycles to the back while
+    /// any unreleased intents (other instruments) stay eligible at the new front. A single
+    /// slot (latency 0) never rotates, preserving the classic next-bar-open contract.
+    fn advance_latency(&mut self) {
+        if self.pending_bar_intents.len() <= 1 {
+            return;
+        }
+        let mut leftovers = self
+            .pending_bar_intents
+            .pop_front()
+            .expect("latency queue is non-empty");
+        let front = self
+            .pending_bar_intents
+            .front_mut()
+            .expect("latency queue keeps latency_bars + 1 slots");
+        // Oldest first: unreleased leftovers precede the newly promoted slot.
+        leftovers.append(front);
+        std::mem::swap(&mut leftovers, front);
+        self.pending_bar_intents.push_back(leftovers);
+    }
+
+    /// Cancel Day orders placed on an earlier trading day before the new day's events can
+    /// fill them.
+    ///
+    /// `day_utc` compares UTC dates directly. `day_session` requires a session filter, so
+    /// only in-session events reach this sweep and the first bar of the next session day is
+    /// the expiry point; both modes therefore compare accepted-event UTC dates.
+    fn expire_day_orders(&mut self, ts: time::OffsetDateTime) -> crate::Result<()> {
+        let today = ts.date();
+        if self.day_expiry_swept == Some(today) {
+            return Ok(());
+        }
+        self.day_expiry_swept = Some(today);
+        if self.state.open_orders.is_empty() {
+            return Ok(());
+        }
+        let mut expired: Vec<OrderId> = self
+            .state
+            .open_orders
+            .values()
+            .filter(|order| {
+                order.time_in_force == TimeInForce::Day && order.placed_at.date() < today
+            })
+            .map(|order| order.id.clone())
+            .collect();
+        expired.sort_by_key(|order_id| order_id.0);
+        for order_id in expired {
+            let events = self.execution.cancel(&self.state, order_id)?;
+            for event in events {
+                self.state.apply_account(&event);
+            }
+        }
+        Ok(())
+    }
+
+    /// Post-bar settlement shared by both replay loops: corporate actions, dated-futures
+    /// rolls, lifecycle expiry, the debug reconciliation check, and the equity sample.
+    fn settle_bar(&mut self, ts: time::OffsetDateTime) -> crate::Result<()> {
+        self.corp_actions.apply_due(&mut self.state, ts);
+        self.apply_due_rolls(ts)?;
+        apply_bar_lifecycle_with_economics(
+            &mut self.state,
+            ts,
+            &self.cfg.options,
+            &mut self.economics,
+        )?;
+        if self.cfg.short_selling.enabled {
+            apply_short_lifecycle(&mut self.state, ts, &self.cfg.short_selling);
+            self.apply_short_recalls(ts);
+        }
+        self.state.debug_assert_reconciled();
+        self.record_equity(ts)
+    }
+
+    /// Lender recalls: on each UTC day, recalls due since the previous sweep synthesize
+    /// [`OrderIntentSource::ForcedBuyIn`] market buys covering `min(recalled, borrowed)`,
+    /// executed through the standard risk/execution path (rejections are recorded like any
+    /// other intent). Rows are visited in registry order for determinism.
+    fn apply_short_recalls(&mut self, ts: time::OffsetDateTime) {
+        let today = ts.date();
+        let prev = self.state.short.last_recall_sweep();
+        if prev == Some(today) {
+            return;
+        }
+        self.state.short.set_recall_sweep(today);
+        for (ix, intent) in self.collect_recall_buyins(ts, prev) {
+            let instrument = intent.instrument.clone();
+            let borrowed_before = self.state.short.borrowed_qty(ix);
+            let mut pending = vec![intent];
+            process_pending_intents_for_instrument_sync(
+                &mut self.state,
+                &self.risk,
+                &self.execution,
+                &instrument,
+                &mut pending,
+                &mut self.ready_intents,
+            );
+            let covered = borrowed_before - self.state.short.borrowed_qty(ix);
+            if covered > Decimal::ZERO {
+                self.state.short.record(
+                    ts,
+                    instrument,
+                    crate::state::BorrowEventKind::ForcedBuyIn,
+                    covered,
+                    "recall_forced_buyin",
+                );
+            }
+        }
+    }
+
+    /// Recalls newly due since `prev` (registry order): each records a `Recall` event and,
+    /// when a borrow is open, yields a `ForcedBuyIn` market intent for `min(due, borrowed)`.
+    fn collect_recall_buyins(
+        &mut self,
+        ts: time::OffsetDateTime,
+        prev: Option<time::Date>,
+    ) -> Vec<(usize, OrderIntent)> {
+        let today = ts.date();
+        let policy = &self.cfg.short_selling;
+        let equity_rows: Vec<(usize, InstrumentId)> = self
+            .state
+            .registry
+            .iter()
+            .filter(|(_, _, meta)| meta.asset_class == crate::instrument::AssetClass::Equity)
+            .map(|(ix, id, _)| (ix.0, id.clone()))
+            .collect();
+        let mut buyins: Vec<(usize, OrderIntent)> = Vec::new();
+        for (ix, id) in equity_rows {
+            let Some(terms) = policy.terms_for(&id) else {
+                continue;
+            };
+            let due: Decimal = terms
+                .recalls
+                .iter()
+                .filter(|recall| {
+                    recall.date <= today && prev.is_none_or(|swept| recall.date > swept)
+                })
+                .map(|recall| recall.qty)
+                .sum();
+            if due <= Decimal::ZERO {
+                continue;
+            }
+            self.state.short.record(
+                ts,
+                id.clone(),
+                crate::state::BorrowEventKind::Recall,
+                due,
+                "borrow_recall",
+            );
+            let cover = due.min(self.state.short.borrowed_qty(ix));
+            if cover <= Decimal::ZERO {
+                continue;
+            }
+            buyins.push((
+                ix,
+                OrderIntent {
+                    instrument: id,
+                    side: Side::Buy,
+                    order_type: OrderType::Market,
+                    price: None,
+                    stop_price: None,
+                    qty: cover,
+                    client_order_id: None,
+                    oco_group: None,
+                    source: OrderIntentSource::ForcedBuyIn,
+                    time_in_force: TimeInForce::Gtc,
+                    reduce_only: false,
+                    strategy_id: None,
+                    leg_group: None,
+                    net_limit: None,
+                },
+            ));
+        }
+        buyins
     }
 
     fn apply_due_rolls(&mut self, ts: time::OffsetDateTime) -> crate::Result<()> {
@@ -451,11 +596,13 @@ impl<'a> ReplayRun<'a> {
             &mut self.intents,
         )?;
         if cancel_deferred {
-            self.pending_bar_intents.clear();
+            for slot in &mut self.pending_bar_intents {
+                slot.clear();
+            }
         }
         if changed {
             if let Some(ts) = self.last_event_ts {
-                self.record_equity(ts);
+                self.record_equity(ts)?;
             }
         }
         Ok(())
@@ -482,46 +629,196 @@ impl<'a> ReplayRun<'a> {
         Ok(true)
     }
 
-    fn record_equity(&mut self, ts: time::OffsetDateTime) {
+    fn record_equity(&mut self, ts: time::OffsetDateTime) -> crate::Result<()> {
         if self.first_fill_event.is_none() && !self.state.fill_log.is_empty() {
             self.first_fill_event = Some(self.processed_events);
             self.first_fill_ts = Some(ts);
         }
-        let Some(equity) = record_equity(&self.state, self.multi_instrument, self.primary_ix)
-        else {
-            return;
+        let equity = record_equity(
+            &self.state,
+            self.multi_instrument,
+            self.primary_ix,
+            self.reporting_fx.as_ref(),
+        )?;
+        let Some(equity) = equity else {
+            return Ok(());
         };
-        self.metrics.record(equity, self.periods_per_year);
+        self.metrics.record(ts, equity, self.periods_per_year);
+        let tracker_equity = match (&self.exposure, self.risk_equity_needs_fold) {
+            (None, _) => None,
+            (Some(_), false) => Some(equity),
+            (Some(_), true) => {
+                let (currency, fx) = self
+                    .risk_fx
+                    .as_ref()
+                    .expect("exposure tracker requires resolved risk currency");
+                Some(self.state.portfolio_equity_in(currency, fx)?)
+            }
+        };
+        if let (Some(tracker), Some(tracker_equity)) = (self.exposure.as_mut(), tracker_equity) {
+            tracker.record(&self.state, tracker_equity)?;
+        }
         if self.cfg.record_equity_curve {
             self.equity.push(EquityPoint {
                 ts,
                 equity_quote: equity,
             });
         }
+        Ok(())
+    }
+
+    /// Option analytics evaluated ONCE at replay finish (v1 contract: the last accepted
+    /// event instant; per-sample greeks are a later phase). `None` when disabled, when no
+    /// events were accepted, or when no option rows are registered. REPORTING ONLY —
+    /// theoretical values never feed execution, which has already completed by this point.
+    fn analytics_report(&self) -> crate::Result<Option<AnalyticsReport>> {
+        let (Some(ts), true) = (self.last_event_ts, self.cfg.analytics.enabled) else {
+            return Ok(None);
+        };
+        let analytics = crate::metrics::option_analytics(&self.state, &self.cfg.analytics, ts)?;
+        Ok(analytics.map(|analytics| AnalyticsReport {
+            evaluated_ts: ts,
+            rows: analytics.rows,
+            failures: analytics.failures,
+        }))
+    }
+
+    /// Build the report `risk` section plus its `risk_currency` economic-model entry.
+    ///
+    /// `None` (section omitted) unless `[risk] report = true` or stress scenarios are
+    /// configured. The greeks block appears only when option rows are registered; the
+    /// defined-risk block requires the short-option margin model that classification runs
+    /// under; stress revalues the FINAL portfolio at the last accepted event instant.
+    fn risk_report(
+        &mut self,
+        analytics: Option<&AnalyticsReport>,
+    ) -> crate::Result<Option<RiskReport>> {
+        let stress_configured = !self.cfg.risk.stress.is_empty();
+        if !self.cfg.risk.report && !stress_configured {
+            return Ok(None);
+        }
+        let (currency, fx) = self
+            .risk_fx
+            .clone()
+            .expect("risk_fx is resolved whenever a risk feature is active");
+        self.state
+            .record_economic_model("risk_currency", &currency.to_string());
+        let has_options = self
+            .state
+            .registry
+            .iter()
+            .any(|(_, _, meta)| meta.asset_class == crate::instrument::AssetClass::Option);
+        let greeks = (self.cfg.risk.report && has_options).then(|| {
+            greeks_exposure(
+                &self.state,
+                self.cfg.analytics.enabled,
+                analytics.map(|report| report.rows.as_slice()),
+                analytics.map_or(&[][..], |report| report.failures.as_slice()),
+            )
+        });
+        let structures = if self.cfg.risk.report {
+            self.cfg
+                .options
+                .short_margin
+                .map(|model| defined_risk_structures(&self.state, &model))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let stress = if stress_configured {
+            let base_equity = self.final_equity_in(&currency, &fx)?;
+            stress_scenarios(
+                &self.state,
+                &self.cfg.risk.stress,
+                &self.cfg.analytics,
+                self.last_event_ts,
+                &currency,
+                &fx,
+                base_equity,
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok(Some(RiskReport {
+            currency: currency.to_string(),
+            last: self
+                .exposure
+                .as_ref()
+                .and_then(|tracker| tracker.last_metrics()),
+            peak: self
+                .exposure
+                .as_ref()
+                .and_then(|tracker| tracker.peak_metrics()),
+            greeks,
+            defined_risk_structures: structures,
+            stress,
+        }))
+    }
+
+    /// Final portfolio equity in the risk currency (multi-quote registries fold through
+    /// FX; single-quote registries reuse the equity-sample path).
+    fn final_equity_in(&self, currency: &Asset, fx: &FxTable) -> crate::Result<Decimal> {
+        if registry_quote_count(&self.state.registry) > 1 {
+            self.state.portfolio_equity_in(currency, fx)
+        } else {
+            record_equity(
+                &self.state,
+                self.multi_instrument,
+                self.primary_ix,
+                self.reporting_fx.as_ref(),
+            )
+            .map(|equity| equity.unwrap_or(Decimal::ZERO))
+        }
     }
 
     fn finish(
         mut self,
         strategy_diagnostics: serde_json::Map<String, serde_json::Value>,
+        analytics: Option<AnalyticsReport>,
+        risk: Option<RiskReport>,
     ) -> BacktestReport {
         let fills = self.state.take_fill_log();
-        let corp_settlements = self.corp_actions.settlements().to_vec();
-        let roll_ledger = self.roll_ledger.clone();
-        let details = build_report_details(
+        let (total_fees, turnover) = report_costs(&fills, &self.state);
+        let short_selling = short_selling_report(
             self.cfg,
-            self.format,
-            self.processed_events,
-            self.first_event_ts,
-            self.last_event_ts,
             &self.state,
-            &self.pending_bar_intents,
-            fills,
-            self.first_fill_event,
-            self.first_fill_ts,
-            strategy_diagnostics,
-            corp_settlements,
-            roll_ledger,
+            &fills,
+            self.corp_actions.settlements(),
         );
+        let options = options_report(self.cfg, &self.state, &fills);
+        let deferred: Vec<OrderIntent> =
+            self.pending_bar_intents.iter().flatten().cloned().collect();
+        let mut parameters = BacktestParameters::from_config(self.cfg);
+        parameters.economic_models = self.state.economic_models.clone();
+        let details = ReportDetails {
+            parameters,
+            data: report_data(
+                self.cfg,
+                self.format,
+                self.processed_events,
+                self.first_event_ts,
+                self.last_event_ts,
+            ),
+            fills,
+            total_fees: total_fees.to_string(),
+            turnover: turnover.to_string(),
+            risk_rejection_count: self.state.risk_rejection_count,
+            execution_rejection_count: self.state.execution_rejection_count,
+            rejections: self.state.rejection_log.clone(),
+            pending_orders: report_pending_orders(&self.state, &deferred),
+            final_positions: report_final_positions(&self.state),
+            first_fill_event: self.first_fill_event,
+            first_fill_ts: self.first_fill_ts,
+            strategy_diagnostics,
+            corp_action_settlements: self.corp_actions.settlements().to_vec(),
+            roll_ledger: self.roll_ledger.clone(),
+            cash_flows: self.state.cash_flows.records().to_vec(),
+            short_selling,
+            options,
+            analytics,
+            risk,
+            liquidations: self.state.liquidations.clone(),
+        };
         finalize_report(
             self.cfg,
             self.equity,
@@ -531,6 +828,162 @@ impl<'a> ReplayRun<'a> {
             self.started,
         )
     }
+}
+
+/// Build the `short_selling` report section: named model and rates, borrow-event ledger,
+/// total borrow cost, dividends paid while short, forced buy-in and liquidation counts.
+/// `None` (omitted from the report) when the policy is disabled.
+fn short_selling_report(
+    cfg: &BacktestConfig,
+    state: &GlobalState,
+    fills: &[crate::events::FillRecord],
+    settlements: &[super::corp_actions::CorpActionSettlement],
+) -> Option<ShortSellingReport> {
+    if !cfg.short_selling.enabled {
+        return None;
+    }
+    let model = &cfg.short_selling.margin_model;
+    let dividends_paid_short: Decimal = settlements
+        .iter()
+        .filter(|settlement| {
+            settlement.position_before < Decimal::ZERO
+                && matches!(
+                    settlement.kind,
+                    CorpActionKind::CashDividend { .. } | CorpActionKind::SpecialCash { .. }
+                )
+        })
+        .map(|settlement| -settlement.cash_delta)
+        .sum();
+    let forced_buyins = state
+        .short
+        .events
+        .iter()
+        .filter(|event| event.kind == crate::state::BorrowEventKind::ForcedBuyIn)
+        .count();
+    let liquidations = fills
+        .iter()
+        .filter(|fill| fill.simulation_model.as_deref() == Some(SHORT_LIQUIDATION_SIMULATION_MODEL))
+        .count();
+    Some(ShortSellingReport {
+        margin_model: model.name().into(),
+        initial_pct: model.initial_pct().to_string(),
+        maintenance_pct: model.maintenance_pct().to_string(),
+        total_borrow_cost: state.short.total_borrow_cost().to_string(),
+        dividends_paid_short: dividends_paid_short.to_string(),
+        forced_buyins,
+        liquidations,
+        borrow_events: state.short.events.clone(),
+    })
+}
+
+/// Build the `options` report section: margin model plus parameters, settlement decision
+/// counts and records, multi-leg policy, and the leg groups seen on fills. `None` (omitted
+/// from the report) when no option rows are registered.
+fn options_report(
+    cfg: &BacktestConfig,
+    state: &GlobalState,
+    fills: &[crate::events::FillRecord],
+) -> Option<OptionsReport> {
+    use crate::state::OptionEventKind;
+    let has_options = state
+        .registry
+        .iter()
+        .any(|(_, _, meta)| meta.asset_class == crate::instrument::AssetClass::Option);
+    if !has_options {
+        return None;
+    }
+    let count = |kind: OptionEventKind| {
+        state
+            .options
+            .events
+            .iter()
+            .filter(|event| event.kind == kind)
+            .count()
+    };
+    let mut leg_groups: Vec<String> = Vec::new();
+    for fill in fills {
+        if let Some(group) = &fill.leg_group {
+            if !leg_groups.iter().any(|seen| seen == group) {
+                leg_groups.push(group.clone());
+            }
+        }
+    }
+    let short_option_liquidations = fills
+        .iter()
+        .filter(|fill| {
+            fill.simulation_model.as_deref()
+                == Some(crate::state::options::SHORT_OPTION_LIQUIDATION_SIMULATION_MODEL)
+        })
+        .count();
+    Some(OptionsReport {
+        short_margin_model: cfg
+            .options
+            .short_margin
+            .map(|model| model.name().to_owned()),
+        short_margin_a: cfg.options.short_margin.map(|model| model.a().to_string()),
+        short_margin_b: cfg.options.short_margin.map(|model| model.b().to_string()),
+        exercise_shortfall: cfg.options.exercise_shortfall.name().to_owned(),
+        multi_leg: cfg.options.multi_leg.name().to_owned(),
+        exercises: count(OptionEventKind::Exercise),
+        assignments: count(OptionEventKind::Assignment),
+        worthless_expiries: count(OptionEventKind::WorthlessExpiry),
+        early_exercises: count(OptionEventKind::EarlyExercise),
+        scheduled_assignments: count(OptionEventKind::ScheduledAssignment),
+        short_option_liquidations,
+        events: state.options.events.clone(),
+        leg_groups,
+    })
+}
+
+/// Load every configured economics source before replay (fail closed in both modes) and
+/// record the run-shape economic models up front (variation margin, fx financing, derived
+/// defaults); per-use models are recorded at their point of use.
+fn load_economics(
+    cfg: &BacktestConfig,
+    state: &mut GlobalState,
+) -> crate::Result<EconomicsRuntime> {
+    let economics = EconomicsRuntime::from_config(cfg, &state.registry)?;
+    economics.record_run_models(cfg, state);
+    Ok(economics)
+}
+
+/// Fail closed on every run-policy misconfiguration before replay: order lifecycle, roll
+/// policy legs, `[analytics]` sourced inputs (a missing input is a named config error,
+/// never a defaulted number), and `[risk]` settings.
+fn validate_run_policies(cfg: &BacktestConfig, state: &GlobalState) -> crate::Result<()> {
+    validate_order_policies(cfg)?;
+    validate_roll_policy(cfg, state)?;
+    cfg.analytics
+        .validate()
+        .map_err(|error| crate::Error::Invalid(format!("analytics: {error}")))?;
+    validate_risk_settings(cfg)
+}
+
+/// Reject order-lifecycle policies whose prerequisites are missing.
+fn validate_order_policies(cfg: &BacktestConfig) -> crate::Result<()> {
+    if cfg.day_expiry == DayExpiryMode::DaySession && cfg.session_filter.is_none() {
+        return Err(crate::Error::Invalid(
+            "day_expiry = day_session requires a session_filter".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject roll policies naming legs that are not registered for this run.
+fn validate_roll_policy(cfg: &BacktestConfig, state: &GlobalState) -> crate::Result<()> {
+    let Some(policy) = &cfg.roll_policy else {
+        return Ok(());
+    };
+    policy.validate()?;
+    for leg in &policy.legs {
+        if state.registry.index_of(&leg.instrument).is_none() {
+            return Err(crate::Error::Invalid(format!(
+                "dated futures roll '{}': leg {} is not registered; add it via --instrument / [[instruments]]",
+                policy.root, leg.instrument
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn paper_config_from_backtest(cfg: &BacktestConfig) -> crate::Result<PaperConfig> {
@@ -556,16 +1009,131 @@ fn paper_config_from_backtest(cfg: &BacktestConfig) -> crate::Result<PaperConfig
         market_slippage_bps: cfg.slippage_bps,
         fee_schedule: Some(fee_schedule),
         participation,
+        oco_trigger: cfg.oco_trigger,
+        short_selling: cfg.short_selling.clone(),
+        options: cfg.options.clone(),
         ..PaperConfig::default()
     })
+}
+
+/// Reporting currency plus bound FX table for runs that sample portfolio-level NAV.
+///
+/// Only multi-instrument replays fold per-quote equities, so they must fail closed on
+/// multi-quote registries without a reporting currency and bound FX pairs. Single-instrument
+/// runs mark the primary row only and never fold across quotes, so they stay untouched.
+fn resolve_reporting_fx(
+    cfg: &BacktestConfig,
+    registry: &InstrumentRegistry,
+    multi_instrument: bool,
+) -> crate::Result<Option<(Asset, FxTable)>> {
+    if !multi_instrument {
+        return Ok(None);
+    }
+    let fx = validate_reporting_currency(cfg, registry)?;
+    let distinct_quotes = registry
+        .iter()
+        .map(|(_, _, meta)| &meta.quote)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    Ok((distinct_quotes > 1).then(|| {
+        let reporting = cfg
+            .reporting_currency
+            .clone()
+            .expect("multi-quote registries were validated to name a reporting currency");
+        (reporting, fx)
+    }))
+}
+
+/// Resolved `[risk]` runtime pieces: section currency + FX, the optional tracker, and
+/// whether tracker equity must fold across quotes itself.
+struct RiskRuntime {
+    fx: Option<(Asset, FxTable)>,
+    tracker: Option<ExposureTracker>,
+    equity_needs_fold: bool,
+}
+
+impl RiskRuntime {
+    /// Resolve the risk currency/FX when any `[risk]` feature is active and build the
+    /// exposure tracker when the report is enabled (zero cost otherwise).
+    fn resolve(
+        cfg: &BacktestConfig,
+        registry: &InstrumentRegistry,
+        has_reporting_fx: bool,
+    ) -> crate::Result<Self> {
+        let risk_active = cfg.risk.report || !cfg.risk.stress.is_empty();
+        let fx = if risk_active {
+            Some(resolve_risk_currency(cfg, registry)?)
+        } else {
+            None
+        };
+        let tracker = cfg.risk.report.then(|| {
+            let (currency, table) = fx
+                .clone()
+                .expect("risk_fx is resolved whenever a risk feature is active");
+            ExposureTracker::new(currency, table, cfg.options.short_margin)
+        });
+        let equity_needs_fold =
+            fx.is_some() && !has_reporting_fx && registry_quote_count(registry) > 1;
+        Ok(Self {
+            fx,
+            tracker,
+            equity_needs_fold,
+        })
+    }
+}
+
+/// Distinct quote assets across the registry.
+fn registry_quote_count(registry: &InstrumentRegistry) -> usize {
+    registry
+        .iter()
+        .map(|(_, _, meta)| &meta.quote)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+/// Risk-feature currency plus bound FX table: multi-quote registries require a configured
+/// `reporting_currency` with bindable pairs (fail-closed); single-quote registries use
+/// their one quote asset and need no FX.
+fn resolve_risk_currency(
+    cfg: &BacktestConfig,
+    registry: &InstrumentRegistry,
+) -> crate::Result<(Asset, FxTable)> {
+    let fx = validate_reporting_currency(cfg, registry)?;
+    let quotes: std::collections::BTreeSet<&Asset> =
+        registry.iter().map(|(_, _, meta)| &meta.quote).collect();
+    let currency = if quotes.len() > 1 {
+        cfg.reporting_currency
+            .clone()
+            .expect("multi-quote registries were validated to name a reporting currency")
+    } else {
+        quotes
+            .into_iter()
+            .next()
+            .cloned()
+            .expect("registry always holds the primary instrument")
+    };
+    Ok((currency, fx))
 }
 
 fn configure_risk(
     cfg: &BacktestConfig,
     meta: &crate::instrument::InstrumentMeta,
     state: &mut GlobalState,
-) -> RiskEngine {
-    let mut risk = RiskEngine::default();
+) -> crate::Result<RiskEngine> {
+    // With the short-selling policy enabled, the blanket `RejectShort` is swapped for the
+    // named `reg_t_simple` initial-margin gate; disabled runs keep the default engine (and
+    // its rejection message) untouched.
+    let mut risk = if cfg.short_selling.enabled {
+        RiskEngine::new(vec![
+            Box::new(PauseCheck),
+            Box::new(ShortMarginCheck {
+                initial_pct: cfg.short_selling.margin_model.initial_pct(),
+            }),
+            Box::new(ReduceOnlyCheck),
+        ])
+    } else {
+        RiskEngine::default()
+    };
     if let Some(max_abs) = cfg.max_position_abs {
         risk = risk.with_max_position(MaxPositionSize {
             instrument: cfg.instrument.clone(),
@@ -577,7 +1145,15 @@ fn configure_risk(
         state.daily_risk_quote = Some(quote.clone());
         risk = risk.with_max_daily_loss(MaxDailyLossQuote { quote, max_loss });
     }
-    risk
+    if let Some(limit) = cfg.risk.max_gross_exposure {
+        let (currency, fx) = resolve_risk_currency(cfg, &state.registry)?;
+        risk = risk.with_max_gross_exposure(MaxGrossExposure {
+            limit,
+            currency,
+            fx,
+        });
+    }
+    Ok(risk.with_multi_leg(cfg.options.multi_leg))
 }
 
 fn load_bar_series(cfg: &BacktestConfig, format: DataFormat) -> crate::Result<Option<BarSeries>> {
@@ -587,237 +1163,6 @@ fn load_bar_series(cfg: &BacktestConfig, format: DataFormat) -> crate::Result<Op
             .map_err(crate::Error::Io)
     } else {
         Ok(None)
-    }
-}
-
-/// Build the report from either the recorded equity curve or streamed [`RollingMetrics`].
-///
-/// When `record_equity_curve` is false, `equity` is empty and metrics come from the O(1)
-/// streaming accumulator instead of a materialized `Vec<EquityPoint>`.
-fn finalize_report(
-    cfg: &BacktestConfig,
-    equity: Vec<EquityPoint>,
-    metrics: &RollingMetrics,
-    periods_per_year: f64,
-    mut details: ReportDetails,
-    started: Instant,
-) -> BacktestReport {
-    details.parameters.periods_per_year = periods_per_year;
-    let fills = &details.fills;
-    let summary = if cfg.record_equity_curve {
-        summarize_with_fills_and_rf(equity, periods_per_year, fills, cfg.risk_free_annual)
-    } else {
-        metrics.streaming_summary(periods_per_year, fills, cfg.risk_free_annual)
-    };
-    let mut report = report_from_summary(summary, started.elapsed().as_millis() as u64, details);
-    if report.max_drawdown == 0.0 {
-        report.max_drawdown = metrics.max_drawdown();
-    }
-    report.reproducibility = Some(ReproducibilityCapsule::from_run(cfg, &report));
-    report
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_report_details(
-    cfg: &BacktestConfig,
-    format: DataFormat,
-    processed_events: u64,
-    start: Option<time::OffsetDateTime>,
-    end: Option<time::OffsetDateTime>,
-    state: &GlobalState,
-    deferred: &[OrderIntent],
-    fills: Vec<FillRecord>,
-    first_fill_event: Option<u64>,
-    first_fill_ts: Option<time::OffsetDateTime>,
-    strategy_diagnostics: serde_json::Map<String, serde_json::Value>,
-    corp_action_settlements: Vec<CorpActionSettlement>,
-    roll_ledger: RollLedger,
-) -> ReportDetails {
-    let (total_fees, turnover) = report_costs(&fills, state);
-    ReportDetails {
-        parameters: report_parameters(cfg),
-        data: report_data(cfg, format, processed_events, start, end),
-        fills,
-        total_fees: total_fees.to_string(),
-        turnover: turnover.to_string(),
-        risk_rejection_count: state.risk_rejection_count,
-        execution_rejection_count: state.execution_rejection_count,
-        rejections: state.rejection_log.clone(),
-        pending_orders: report_pending_orders(state, deferred),
-        final_positions: report_final_positions(state),
-        first_fill_event,
-        first_fill_ts,
-        strategy_diagnostics,
-        corp_action_settlements,
-        roll_ledger,
-    }
-}
-
-fn report_parameters(cfg: &BacktestConfig) -> BacktestParameters {
-    let balances = if cfg.balances.is_empty() {
-        cfg.default_balances()
-    } else {
-        cfg.balances.clone()
-    };
-    BacktestParameters {
-        fee_bps: cfg.fee_bps.to_string(),
-        slippage_bps: cfg.slippage_bps.to_string(),
-        half_spread_bps: cfg.half_spread_bps.to_string(),
-        buy_and_hold_qty: cfg.buy_and_hold_qty.map(|value| value.to_string()),
-        periods_per_year: cfg.periods_per_year,
-        bar_interval: cfg.bar_interval.clone(),
-        session_filter: cfg.session_filter.clone(),
-        risk_free_annual: cfg.risk_free_annual,
-        max_position_abs: cfg.max_position_abs.map(|value| value.to_string()),
-        max_daily_loss_quote: cfg.max_daily_loss_quote.map(|value| value.to_string()),
-        margin_initial_rate: cfg.margin_initial_rate.map(|value| value.to_string()),
-        record_equity_curve: cfg.record_equity_curve,
-        strategy_path: cfg
-            .strategy_path
-            .as_ref()
-            .map(|path| path.display().to_string()),
-        strategy_parameters: cfg.strategy_parameters.clone(),
-        initial_balances: balances
-            .into_iter()
-            .map(|(asset, amount)| (asset.to_string(), amount.to_string()))
-            .collect(),
-        fee_schedule: cfg.fee_schedule.clone(),
-        maker_fee_bps: cfg.maker_fee_bps.map(|value| value.to_string()),
-        taker_fee_bps: cfg.taker_fee_bps.map(|value| value.to_string()),
-        max_bar_participation: cfg.max_bar_participation.map(|value| value.to_string()),
-    }
-}
-
-fn report_data(
-    cfg: &BacktestConfig,
-    format: DataFormat,
-    processed_events: u64,
-    start: Option<time::OffsetDateTime>,
-    end: Option<time::OffsetDateTime>,
-) -> DataMetadata {
-    let mut sources = vec![DataSourceMetadata {
-        instrument: cfg.instrument.clone(),
-        path: Some(cfg.data_path.display().to_string()),
-        manifest_path: adjacent_manifest(&cfg.data_path),
-        adjustment_mode: adjacent_adjustment_mode(&cfg.data_path),
-        format: data_format_name(format).into(),
-    }];
-    sources.extend(cfg.extra_instruments.iter().map(|extra| {
-        let configured = extra.data_format.unwrap_or(DataFormat::Auto);
-        let format = extra
-            .data_path
-            .as_deref()
-            .and_then(|path| resolve_format(path, configured).ok())
-            .unwrap_or(configured);
-        DataSourceMetadata {
-            instrument: extra.instrument.clone(),
-            path: extra
-                .data_path
-                .as_ref()
-                .map(|path| path.display().to_string()),
-            manifest_path: extra.data_path.as_deref().and_then(adjacent_manifest),
-            adjustment_mode: extra
-                .data_path
-                .as_deref()
-                .and_then(adjacent_adjustment_mode),
-            format: data_format_name(format).into(),
-        }
-    }));
-    DataMetadata {
-        sources,
-        processed_events,
-        start,
-        end,
-    }
-}
-
-fn adjacent_manifest(path: &std::path::Path) -> Option<String> {
-    let manifest = path.with_extension("manifest.json");
-    manifest.is_file().then(|| manifest.display().to_string())
-}
-
-fn adjacent_adjustment_mode(path: &std::path::Path) -> Option<String> {
-    let manifest = path.with_extension("manifest.json");
-    let value: serde_json::Value =
-        serde_json::from_reader(std::fs::File::open(manifest).ok()?).ok()?;
-    value
-        .get("adjustment_mode")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-}
-
-fn report_costs(fills: &[FillRecord], state: &GlobalState) -> (Decimal, Decimal) {
-    let total_fees = fills
-        .iter()
-        .filter_map(|fill| fill.fee.parse::<Decimal>().ok())
-        .sum::<Decimal>();
-    let turnover = fills
-        .iter()
-        .filter_map(|fill| {
-            let price = fill.price.parse::<Decimal>().ok()?;
-            let qty = fill.qty.parse::<Decimal>().ok()?;
-            let multiplier = state
-                .registry
-                .meta_by_id(&fill.instrument)
-                .and_then(|meta| meta.contract_multiplier)
-                .unwrap_or(Decimal::ONE);
-            Some(price.abs() * qty.abs() * multiplier)
-        })
-        .sum::<Decimal>();
-    (total_fees, turnover)
-}
-
-fn report_pending_orders(state: &GlobalState, deferred: &[OrderIntent]) -> Vec<PendingOrder> {
-    let mut pending_orders: Vec<_> = state
-        .open_orders
-        .values()
-        .map(|order| PendingOrder {
-            order_id: Some(order.id.clone()),
-            instrument: order.instrument.clone(),
-            side: order.side,
-            order_type: order.order_type,
-            qty: order.remaining_qty.to_string(),
-            price: order.price.map(|value| value.to_string()),
-            stop_price: order.stop_price.map(|value| value.to_string()),
-            client_order_id: order.client_order_id.clone(),
-            oco_group: order.oco_group.clone(),
-            strategy_id: order.strategy_id.clone(),
-            state: "working".into(),
-        })
-        .collect();
-    pending_orders.extend(deferred.iter().map(|intent| PendingOrder {
-        order_id: None,
-        instrument: intent.instrument.clone(),
-        side: intent.side,
-        order_type: intent.order_type,
-        qty: intent.qty.to_string(),
-        price: intent.price.map(|value| value.to_string()),
-        stop_price: intent.stop_price.map(|value| value.to_string()),
-        client_order_id: intent.client_order_id.clone(),
-        oco_group: intent.oco_group.clone(),
-        strategy_id: intent.strategy_id.clone(),
-        state: "awaiting_next_market".into(),
-    }));
-    pending_orders
-}
-
-fn report_final_positions(state: &GlobalState) -> Vec<FinalPosition> {
-    state
-        .registry
-        .iter()
-        .map(|(index, instrument, _)| FinalPosition {
-            instrument: instrument.clone(),
-            qty: state.positions[index.0].to_string(),
-        })
-        .collect()
-}
-
-fn data_format_name(format: DataFormat) -> &'static str {
-    match format {
-        DataFormat::Auto => "auto",
-        DataFormat::Ohlcv => "ohlcv",
-        DataFormat::Fx => "fx",
-        DataFormat::Jsonl => "jsonl",
     }
 }
 
@@ -840,11 +1185,21 @@ fn resolve_periods_per_year(cfg: &BacktestConfig, series: Option<&BarSeries>) ->
     cfg.periods_per_year
 }
 
-fn record_equity(state: &GlobalState, multi: bool, primary_ix: usize) -> Option<Decimal> {
+/// One NAV sample: multi-quote registries convert into the reporting currency (fail-closed on a
+/// missing rate); single-quote registries keep the existing fast paths byte-for-byte.
+fn record_equity(
+    state: &GlobalState,
+    multi: bool,
+    primary_ix: usize,
+    reporting_fx: Option<&(Asset, FxTable)>,
+) -> crate::Result<Option<Decimal>> {
+    if let Some((reporting, fx)) = reporting_fx {
+        return state.portfolio_equity_in(reporting, fx).map(Some);
+    }
     if multi {
-        Some(state.portfolio_equity())
+        Ok(Some(state.portfolio_equity()))
     } else {
-        state.mark_to_market_equity_ix(primary_ix)
+        Ok(state.mark_to_market_equity_ix(primary_ix))
     }
 }
 

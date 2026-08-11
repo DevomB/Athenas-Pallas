@@ -1,7 +1,7 @@
 use athenas_pallas::backtest::{BacktestConfig, BacktestRunner, BuyAndHold, DataFormat};
+use athenas_pallas::instrument::{Asset, InstrumentId};
 use athenas_pallas::instrument::{AssetClass, InstrumentMeta};
 use athenas_pallas::state::GlobalState;
-use athenas_pallas::types::{Asset, InstrumentId};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::io::Write;

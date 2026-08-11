@@ -2,11 +2,12 @@
 
 use athenas_pallas::dispatch_event_sync;
 use athenas_pallas::events::{AccountEvent, ControlEvent, Event, MarketEvent, OrderIntent};
+use athenas_pallas::events::{OrderId, OrderStatus, OrderType, Side};
 use athenas_pallas::execution::{PaperConfig, PaperExecution};
+use athenas_pallas::instrument::{Asset, InstrumentId};
 use athenas_pallas::risk::{PauseCheck, RiskEngine};
 use athenas_pallas::state::{GlobalState, InstrumentMeta, InstrumentRegistry};
 use athenas_pallas::strategy::{Strategy, StrategyContext};
-use athenas_pallas::types::{Asset, InstrumentId, OrderId, OrderStatus, OrderType, Side};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use time::OffsetDateTime;
@@ -47,6 +48,11 @@ fn flatten_closes_position_when_paused() {
         client_order_id: None,
         oco_group: None,
         strategy_id: None,
+        time_in_force: athenas_pallas::events::TimeInForce::Gtc,
+        reduce_only: false,
+        replaces: None,
+        leg_group: None,
+        placed_at: time::OffsetDateTime::UNIX_EPOCH,
     });
     state.paused = true;
 

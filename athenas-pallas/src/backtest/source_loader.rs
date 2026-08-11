@@ -5,10 +5,10 @@ use std::path::Path;
 use super::config::{BacktestConfig, DataFormat};
 use super::pbar::is_pbar_path;
 use super::sources::FxCsvSource;
-use crate::bar::{default_tick_size, BarSeries, BarSeriesSource};
 use crate::events::Event;
-use crate::source::HistoricalSource;
-use crate::types::{ExchangeId, Symbol};
+use crate::instrument::{ExchangeId, Symbol};
+use crate::series::bar::{default_tick_size, BarSeries, BarSeriesSource};
+use crate::series::source::HistoricalSource;
 
 pub(crate) fn load_all_sources(
     cfg: &BacktestConfig,
@@ -39,7 +39,7 @@ fn load_path(
     Ok(match fmt {
         DataFormat::Ohlcv => {
             let series = BarSeries::from_csv_path_or_pbar(path, default_tick_size())
-                .map_err(crate::error::Error::Io)?;
+                .map_err(crate::events::Error::Io)?;
             Box::new(BarSeriesSource::new(series, exchange, symbol))
         }
         DataFormat::Fx => Box::new(FxCsvSource::from_path(path, exchange, symbol)?),
@@ -72,6 +72,16 @@ pub(crate) fn resolve_format(path: &Path, configured: DataFormat) -> crate::Resu
     }
 }
 
+/// Stable report/capsule label for a data format.
+pub(crate) fn data_format_name(format: DataFormat) -> &'static str {
+    match format {
+        DataFormat::Auto => "auto",
+        DataFormat::Ohlcv => "ohlcv",
+        DataFormat::Fx => "fx",
+        DataFormat::Jsonl => "jsonl",
+    }
+}
+
 pub(crate) fn detect_format(path: &Path) -> crate::Result<DataFormat> {
     if is_pbar_path(path) {
         return Ok(DataFormat::Ohlcv);
@@ -81,12 +91,12 @@ pub(crate) fn detect_format(path: &Path) -> crate::Result<DataFormat> {
     }
 
     let mut rdr = csv::Reader::from_path(path).map_err(|e| {
-        crate::error::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        crate::events::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     })?;
     let headers = rdr
         .headers()
         .map_err(|e| {
-            crate::error::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            crate::events::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
         })?
         .clone();
     if headers.iter().any(|h| h == "bid") {
@@ -109,7 +119,7 @@ impl HistoricalSource for EventFileSource {
 mod tests {
     use super::*;
     use crate::events::{MarketDataProvenance, MarketEvent};
-    use crate::types::InstrumentId;
+    use crate::instrument::InstrumentId;
     use rust_decimal::Decimal;
     use time::macros::datetime;
 

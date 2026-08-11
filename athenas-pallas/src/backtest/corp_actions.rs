@@ -5,8 +5,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::{Date, OffsetDateTime};
 
+use crate::instrument::InstrumentId;
 use crate::state::GlobalState;
-use crate::types::InstrumentId;
 
 /// Kind of corporate action applied to a held position.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,7 +167,14 @@ fn settle_one(
     };
 
     if !cash_delta.is_zero() {
-        state.apply_balance_delta(&quote, cash_delta);
+        state.apply_cash_flow(crate::state::CashFlowRecord {
+            ts,
+            kind: crate::state::CashFlowKind::Dividend,
+            instrument: Some(action.instrument.clone()),
+            asset: quote.clone(),
+            amount: cash_delta,
+            model: "corp_action_schedule",
+        });
     }
     if !position_delta.is_zero() {
         apply_position_delta(state, ix, &base, position_delta, &action.kind);
@@ -187,7 +194,7 @@ fn settle_one(
 fn apply_position_delta(
     state: &mut GlobalState,
     ix: usize,
-    base: &crate::types::Asset,
+    base: &crate::instrument::Asset,
     position_delta: Decimal,
     kind: &CorpActionKind,
 ) {
@@ -196,71 +203,67 @@ fn apply_position_delta(
     }
     state.apply_balance_delta(base, position_delta);
 
-    // Strategy-attributed rows scale with the same factor / additive ratio as aggregate.
-    let keys: Vec<_> = state
-        .strategy_positions
-        .keys()
-        .filter(|(row, _)| *row == ix)
-        .cloned()
-        .collect();
     match kind {
         CorpActionKind::Split {
             numerator,
             denominator,
         } if !denominator.is_zero() => {
-            let factor = *numerator / *denominator;
-            for key in keys {
-                if let Some(qty) = state.strategy_positions.get_mut(&key) {
-                    *qty *= factor;
-                }
-            }
-            if let Some(entry) = state.average_entry_price.get_mut(ix) {
-                *entry = entry.map(|price| price / factor);
-            }
+            apply_split_attribution(state, ix, *numerator / *denominator);
         }
         CorpActionKind::StockDividend { shares_per_share } => {
-            for key in keys {
-                if let Some(qty) = state.strategy_positions.get_mut(&key) {
-                    *qty += *qty * *shares_per_share;
-                }
-            }
+            apply_stock_dividend_attribution(state, ix, *shares_per_share);
         }
         _ => {}
+    }
+}
+
+/// Strategy-attributed rows for instrument `ix` (aggregate and per-strategy stay in ratio).
+fn attributed_keys(state: &GlobalState, ix: usize) -> Vec<(usize, crate::events::StrategyId)> {
+    state
+        .strategy_positions
+        .keys()
+        .filter(|(row, _)| *row == ix)
+        .cloned()
+        .collect()
+}
+
+/// Split: scale per-strategy rows by `factor` and divide the average entry to keep cost basis.
+fn apply_split_attribution(state: &mut GlobalState, ix: usize, factor: Decimal) {
+    for key in attributed_keys(state, ix) {
+        if let Some(qty) = state.strategy_positions.get_mut(&key) {
+            *qty *= factor;
+        }
+    }
+    if let Some(entry) = state.average_entry_price.get_mut(ix) {
+        *entry = entry.map(|price| price / factor);
+    }
+}
+
+/// Stock dividend: add `shares_per_share` per held share to each per-strategy row.
+fn apply_stock_dividend_attribution(state: &mut GlobalState, ix: usize, shares_per_share: Decimal) {
+    for key in attributed_keys(state, ix) {
+        if let Some(qty) = state.strategy_positions.get_mut(&key) {
+            *qty += *qty * shares_per_share;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instrument::Asset;
     use crate::instrument::{InstrumentMeta, InstrumentRegistry};
-    use crate::types::Asset;
     use std::collections::HashMap;
     use time::Month;
 
     fn equity_state(shares: Decimal, cash: Decimal) -> (GlobalState, InstrumentId) {
         let id = InstrumentId::new("XNYS", "AAPL");
         let mut map = HashMap::new();
-        map.insert(
-            id.clone(),
-            InstrumentMeta {
-                base: Asset::new("AAPL"),
-                quote: Asset::new("USD"),
-                asset_class: crate::instrument::AssetClass::Equity,
-                lot_size: Some(Decimal::ONE),
-                contract_multiplier: None,
-                tick_size: Some(Decimal::new(1, 2)),
-                expiry: None,
-                margin_initial_rate: None,
-                face_value: None,
-                coupon_rate: None,
-                coupon_payments_per_year: None,
-                maturity: None,
-                option_kind: None,
-                option_exercise_style: None,
-                option_strike: None,
-                option_underlying: None,
-            },
-        );
+        let mut meta = InstrumentMeta::spot("AAPL", "USD");
+        meta.asset_class = crate::instrument::AssetClass::Equity;
+        meta.lot_size = Some(Decimal::ONE);
+        meta.tick_size = Some(Decimal::new(1, 2));
+        map.insert(id.clone(), meta);
         let mut bal = HashMap::new();
         bal.insert(Asset::new("USD"), cash);
         bal.insert(Asset::new("AAPL"), shares);
@@ -290,6 +293,38 @@ mod tests {
         );
         assert_eq!(state.positions[0], Decimal::from(100u64));
         assert_eq!(ledger.settlements()[0].cash_delta, Decimal::from(25u64));
+    }
+
+    #[test]
+    fn cash_dividend_debits_quote_for_short() {
+        // Signed position math: a short position PAYS the dividend on the ex-date.
+        let (mut state, id) = equity_state(-Decimal::from(10u64), Decimal::from(1_000u64));
+        state
+            .balances
+            .insert(Asset::new("AAPL"), -Decimal::from(10u64));
+        let mut ledger = CorpActionLedger::new();
+        ledger.schedule([CorpAction {
+            id: "div-short".into(),
+            instrument: id,
+            ex_date: Date::from_calendar_date(2024, Month::June, 3).unwrap(),
+            kind: CorpActionKind::CashDividend {
+                amount_per_share: Decimal::new(25, 2), // $0.25 x -10 shares = -$2.50
+            },
+        }]);
+        let n = ledger.apply_due(&mut state, time::macros::datetime!(2024-06-03 14:30:00 UTC));
+        assert_eq!(n, 1);
+        assert_eq!(
+            state.balances.get(&Asset::new("USD")).copied().unwrap(),
+            Decimal::new(9975, 1) // 1000 - 2.50
+        );
+        assert_eq!(state.positions[0], -Decimal::from(10u64));
+        let settlement = &ledger.settlements()[0];
+        assert_eq!(settlement.cash_delta, -Decimal::new(25, 1));
+        assert_eq!(settlement.position_before, -Decimal::from(10u64));
+        let flows = state.cash_flows.records();
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].kind, crate::state::CashFlowKind::Dividend);
+        assert_eq!(flows[0].amount, -Decimal::new(25, 1));
     }
 
     #[test]

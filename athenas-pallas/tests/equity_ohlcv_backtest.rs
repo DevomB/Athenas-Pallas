@@ -4,7 +4,7 @@ mod common;
 
 use athenas_pallas::backtest::{BacktestConfig, BacktestRunner, DataFormat};
 use athenas_pallas::instrument::AssetClass;
-use athenas_pallas::types::{Asset, InstrumentId};
+use athenas_pallas::instrument::{Asset, InstrumentId};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 

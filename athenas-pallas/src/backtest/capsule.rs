@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::config::{BacktestConfig, DataFormat};
+use super::config::BacktestConfig;
 use super::report::{BacktestParameters, BacktestReport, DataSourceMetadata};
-use crate::hash::{sha256_bytes, sha256_file};
-use crate::instrument::AssetClass;
-use crate::types::InstrumentId;
+use super::source_loader::data_format_name;
+use crate::data::hash::{sha256_bytes, sha256_file};
+use crate::instrument::InstrumentId;
 
 /// SHA-256 binding for one data-side `*.manifest.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -56,6 +56,27 @@ pub struct ResolvedRunConfig {
     pub taker_fee_bps: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_bar_participation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub participation_remainder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_bars: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oco_trigger: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day_expiry: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_selling_margin_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_selling_initial_pct: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_selling_maintenance_pct: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_selling_general_collateral_rate_bps: Option<String>,
+    /// Economics mode, recorded when non-default (`strict`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub economics: Option<String>,
 }
 
 /// Extra instrument as resolved for the capsule.
@@ -65,6 +86,18 @@ pub struct ResolvedExtraInstrument {
     pub asset_class: String,
     pub data_path: Option<String>,
     pub data_format: Option<String>,
+}
+
+/// SHA-256 binding for one path-configured auxiliary economic input (funding-rate CSVs,
+/// FX financing rate CSVs, analytics rate/div_yield/vol CSV series).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AuxiliaryInputHash {
+    /// What the input feeds, e.g. `funding_source:test:BTCUSD` or `analytics_rate`.
+    pub role: String,
+    /// Resolved file path as configured.
+    pub path: String,
+    /// Lowercase hex SHA-256 of the file bytes at capsule time.
+    pub sha256: String,
 }
 
 /// Complete reproducibility envelope attached to every backtest report.
@@ -80,6 +113,19 @@ pub struct ReproducibilityCapsule {
     pub engine_version: String,
     /// SHA-256 of the report JSON excluding the `reproducibility` field.
     pub report_hash: String,
+    /// Named economic models observed during the run (single source: a copy of the
+    /// report's `parameters.economic_models`; omitted when empty so default capsules are
+    /// byte-stable).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub economic_models: std::collections::BTreeMap<String, String>,
+    /// Configured NAV reporting currency, when one was named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reporting_currency: Option<String>,
+    /// SHA-256 bindings for every path-configured economic input in the run config
+    /// (config enumeration order; a file missing at capsule time is skipped — the run
+    /// already failed closed at load if a configured source could not serve).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub auxiliary_input_hashes: Vec<AuxiliaryInputHash>,
 }
 
 impl ReproducibilityCapsule {
@@ -99,20 +145,74 @@ impl ReproducibilityCapsule {
             strategy_source_hash,
             engine_version,
             report_hash,
+            economic_models: report.parameters.economic_models.clone(),
+            reporting_currency: cfg
+                .reporting_currency
+                .as_ref()
+                .map(std::string::ToString::to_string),
+            auxiliary_input_hashes: hash_auxiliary_inputs(cfg),
         }
     }
 }
 
+/// Enumerate every path-configured economic input from `cfg` and hash the files that
+/// exist: per-instrument perp `funding_source` CSVs (primary then extras, config order),
+/// `[fx.financing]` long/short rate CSVs, and `[analytics]` rate/div_yield/vol CSV
+/// series. Inline analytics constants carry no file and are skipped.
+fn hash_auxiliary_inputs(cfg: &BacktestConfig) -> Vec<AuxiliaryInputHash> {
+    let mut inputs: Vec<(String, String)> = Vec::new();
+    let mut funding = |instrument: &InstrumentId, source: &Option<String>| {
+        if let Some(path) = source.as_deref().and_then(csv_label_path) {
+            inputs.push((format!("funding_source:{instrument}"), path.to_owned()));
+        }
+    };
+    funding(&cfg.instrument, &cfg.instrument_economics.funding_source);
+    for extra in &cfg.extra_instruments {
+        funding(&extra.instrument, &extra.economics.funding_source);
+    }
+    if let Some(financing) = &cfg.fx_financing {
+        for (role, label) in [
+            ("fx_financing_long_rate_source", &financing.long_rate_source),
+            (
+                "fx_financing_short_rate_source",
+                &financing.short_rate_source,
+            ),
+        ] {
+            if let Some(path) = csv_label_path(label) {
+                inputs.push((role.to_owned(), path.to_owned()));
+            }
+        }
+    }
+    for (role, input) in [
+        ("analytics_rate", &cfg.analytics.rate),
+        ("analytics_div_yield", &cfg.analytics.div_yield),
+        ("analytics_vol", &cfg.analytics.vol),
+    ] {
+        if let Some(crate::analytics::InputSource::Series { source, .. }) = input {
+            if let Some(path) = csv_label_path(source) {
+                inputs.push((role.to_owned(), path.to_owned()));
+            }
+        }
+    }
+    inputs
+        .into_iter()
+        .filter_map(|(role, path)| {
+            let sha256 = sha256_file(Path::new(&path)).ok()?;
+            Some(AuxiliaryInputHash { role, path, sha256 })
+        })
+        .collect()
+}
+
+/// Path behind a `csv:<path>` source label (`None` for any other label form).
+fn csv_label_path(label: &str) -> Option<&str> {
+    label.trim().strip_prefix("csv:")
+}
+
 impl ResolvedRunConfig {
     fn from_run(cfg: &BacktestConfig, parameters: &BacktestParameters) -> Self {
-        let balances = if cfg.balances.is_empty() {
-            cfg.default_balances()
-        } else {
-            cfg.balances.clone()
-        };
         Self {
             instrument: cfg.instrument.clone(),
-            asset_class: asset_class_name(cfg.asset_class).into(),
+            asset_class: cfg.asset_class.name().into(),
             data_path: cfg.data_path.display().to_string(),
             data_format: data_format_name(cfg.data_format).into(),
             fee_bps: parameters.fee_bps.clone(),
@@ -130,16 +230,13 @@ impl ResolvedRunConfig {
             record_equity_curve: parameters.record_equity_curve,
             strategy_path: parameters.strategy_path.clone(),
             strategy_parameters: parameters.strategy_parameters.clone(),
-            initial_balances: balances
-                .into_iter()
-                .map(|(asset, amount)| (asset.to_string(), amount.to_string()))
-                .collect(),
+            initial_balances: parameters.initial_balances.clone(),
             extra_instruments: cfg
                 .extra_instruments
                 .iter()
                 .map(|extra| ResolvedExtraInstrument {
                     instrument: extra.instrument.clone(),
-                    asset_class: asset_class_name(extra.asset_class).into(),
+                    asset_class: extra.asset_class.name().into(),
                     data_path: extra
                         .data_path
                         .as_ref()
@@ -147,10 +244,22 @@ impl ResolvedRunConfig {
                     data_format: extra.data_format.map(data_format_name).map(str::to_owned),
                 })
                 .collect(),
-            fee_schedule: cfg.fee_schedule.clone(),
-            maker_fee_bps: cfg.maker_fee_bps.map(|value| value.to_string()),
-            taker_fee_bps: cfg.taker_fee_bps.map(|value| value.to_string()),
-            max_bar_participation: cfg.max_bar_participation.map(|value| value.to_string()),
+            fee_schedule: parameters.fee_schedule.clone(),
+            maker_fee_bps: parameters.maker_fee_bps.clone(),
+            taker_fee_bps: parameters.taker_fee_bps.clone(),
+            max_bar_participation: parameters.max_bar_participation.clone(),
+            participation_remainder: parameters.participation_remainder.clone(),
+            latency_bars: parameters.latency_bars,
+            latency_model: parameters.latency_model.clone(),
+            oco_trigger: parameters.oco_trigger.clone(),
+            day_expiry: parameters.day_expiry.clone(),
+            short_selling_margin_model: parameters.short_selling_margin_model.clone(),
+            short_selling_initial_pct: parameters.short_selling_initial_pct.clone(),
+            short_selling_maintenance_pct: parameters.short_selling_maintenance_pct.clone(),
+            short_selling_general_collateral_rate_bps: parameters
+                .short_selling_general_collateral_rate_bps
+                .clone(),
+            economics: parameters.economics.clone(),
         }
     }
 }
@@ -228,19 +337,29 @@ fn collect_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let file_type = entry.file_type()?;
-            if file_type.is_dir() {
-                if !is_generated_dir(&entry.file_name().to_string_lossy()) {
-                    stack.push(path);
-                }
-            } else if file_type.is_file() && !is_generated_file(&path) {
-                out.push(path);
-            }
+            classify_entry(&entry?, &mut stack, &mut out)?;
         }
     }
     Ok(out)
+}
+
+/// Route one directory entry: descend into source directories, keep source files, skip
+/// generated trees and build artifacts.
+fn classify_entry(
+    entry: &std::fs::DirEntry,
+    stack: &mut Vec<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    let path = entry.path();
+    let file_type = entry.file_type()?;
+    if file_type.is_dir() {
+        if !is_generated_dir(&entry.file_name().to_string_lossy()) {
+            stack.push(path);
+        }
+    } else if file_type.is_file() && !is_generated_file(&path) {
+        out.push(path);
+    }
+    Ok(())
 }
 
 fn is_generated_dir(name: &str) -> bool {
@@ -268,33 +387,11 @@ fn is_generated_file(path: &Path) -> bool {
             })
 }
 
-fn asset_class_name(class: AssetClass) -> &'static str {
-    match class {
-        AssetClass::Crypto => "crypto",
-        AssetClass::Equity => "equity",
-        AssetClass::Forex => "forex",
-        AssetClass::Future => "future",
-        AssetClass::Option => "option",
-        AssetClass::Perpetual => "perpetual",
-        AssetClass::Bond => "bond",
-        AssetClass::Hybrid => "hybrid",
-    }
-}
-
-fn data_format_name(format: DataFormat) -> &'static str {
-    match format {
-        DataFormat::Auto => "auto",
-        DataFormat::Ohlcv => "ohlcv",
-        DataFormat::Fx => "fx",
-        DataFormat::Jsonl => "jsonl",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backtest::report::{DataMetadata, FinalPosition};
-    use crate::types::InstrumentId;
+    use crate::instrument::InstrumentId;
     use rust_decimal::Decimal;
     use std::collections::HashMap;
     use std::io::Write;
@@ -331,6 +428,17 @@ mod tests {
             strategy_diagnostics: serde_json::Map::new(),
             corp_action_settlements: Vec::new(),
             roll_ledger: Default::default(),
+            cash_flows: Vec::new(),
+            short_selling: None,
+            options: None,
+            analytics: None,
+            risk: None,
+            liquidations: Vec::new(),
+            max_drawdown_duration_days: None,
+            max_drawdown_recovery_days: None,
+            research_metrics: None,
+            cost_attribution: None,
+            attribution: None,
             reproducibility: None,
         }
     }
@@ -460,7 +568,7 @@ mod tests {
         let parameters = BacktestParameters {
             fee_bps: "10".into(),
             periods_per_year: 252.0,
-            ..BacktestParameters::default()
+            ..BacktestParameters::from_config(&cfg)
         };
         let resolved = ResolvedRunConfig::from_run(&cfg, &parameters);
         assert_eq!(resolved.periods_per_year, 252.0);

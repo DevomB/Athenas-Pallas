@@ -1,7 +1,8 @@
-//! Engine: sync dispatch for backtest replay.
+//! Engine: sync dispatch for backtest replay and pre-execution risk checks.
 
 mod commands;
 mod replay;
+pub mod risk;
 mod sync;
 
 pub use replay::replay_events_sync;

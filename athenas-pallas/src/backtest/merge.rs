@@ -5,7 +5,7 @@ use std::collections::BinaryHeap;
 
 use crate::events::Event;
 
-use crate::source::HistoricalSource;
+use crate::series::source::HistoricalSource;
 
 fn event_ts(ev: &Event) -> time::OffsetDateTime {
     // Non-timestamped events sort to the front of the merge rather than reading wall-clock time.
@@ -15,12 +15,17 @@ fn event_ts(ev: &Event) -> time::OffsetDateTime {
 struct HeapItem {
     ts: time::OffsetDateTime,
     source_ix: usize,
+    /// Global arrival sequence, making `(ts, source_ix, arrival_seq)` a total order so ties
+    /// can never fall back to heap-internal (arbitrary) ordering.
+    arrival_seq: u64,
     event: Event,
 }
 
 impl PartialEq for HeapItem {
     fn eq(&self, other: &Self) -> bool {
-        self.ts == other.ts && self.source_ix == other.source_ix
+        self.ts == other.ts
+            && self.source_ix == other.source_ix
+            && self.arrival_seq == other.arrival_seq
     }
 }
 
@@ -34,10 +39,13 @@ impl PartialOrd for HeapItem {
 
 impl Ord for HeapItem {
     fn cmp(&self, other: &Self) -> Ordering {
+        // Reversed for the max-heap: earliest timestamp first, then lowest source index,
+        // then arrival order within a source.
         other
             .ts
             .cmp(&self.ts)
             .then_with(|| other.source_ix.cmp(&self.source_ix))
+            .then_with(|| other.arrival_seq.cmp(&self.arrival_seq))
     }
 }
 
@@ -45,23 +53,36 @@ impl Ord for HeapItem {
 pub struct MergedSources<'a> {
     sources: &'a mut [Box<dyn HistoricalSource>],
     heap: BinaryHeap<HeapItem>,
+    next_arrival_seq: u64,
 }
 
 impl<'a> MergedSources<'a> {
     /// Build a streaming merger with one pending event per source.
     pub fn new(sources: &'a mut [Box<dyn HistoricalSource>]) -> Self {
-        let mut heap = BinaryHeap::new();
-        for (ix, src) in sources.iter_mut().enumerate() {
-            if let Some(ev) = src.next_event() {
-                let ts = event_ts(&ev);
-                heap.push(HeapItem {
-                    ts,
-                    source_ix: ix,
-                    event: ev,
-                });
-            }
+        let mut merged = Self {
+            sources,
+            heap: BinaryHeap::new(),
+            next_arrival_seq: 0,
+        };
+        for ix in 0..merged.sources.len() {
+            merged.buffer_next(ix);
         }
-        Self { sources, heap }
+        merged
+    }
+
+    /// Pull the next event from source `ix` into the heap, stamping its arrival sequence.
+    fn buffer_next(&mut self, ix: usize) {
+        if let Some(ev) = self.sources[ix].next_event() {
+            let ts = event_ts(&ev);
+            let arrival_seq = self.next_arrival_seq;
+            self.next_arrival_seq += 1;
+            self.heap.push(HeapItem {
+                ts,
+                source_ix: ix,
+                arrival_seq,
+                event: ev,
+            });
+        }
     }
 }
 
@@ -70,14 +91,7 @@ impl Iterator for MergedSources<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let item = self.heap.pop()?;
-        if let Some(ev) = self.sources[item.source_ix].next_event() {
-            let ts = event_ts(&ev);
-            self.heap.push(HeapItem {
-                ts,
-                source_ix: item.source_ix,
-                event: ev,
-            });
-        }
+        self.buffer_next(item.source_ix);
         Some(item.event)
     }
 }
@@ -90,9 +104,9 @@ pub fn merge_sources_iter(sources: &mut [Box<dyn HistoricalSource>]) -> MergedSo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bar::{default_tick_size, BarSeries, BarSeriesSource};
     use crate::events::MarketEvent;
-    use crate::types::{ExchangeId, Symbol};
+    use crate::instrument::{ExchangeId, Symbol};
+    use crate::series::bar::{default_tick_size, BarSeries, BarSeriesSource};
     use std::path::{Path, PathBuf};
 
     fn source(base: &Path, file: &str, exchange: &str, symbol: &str) -> BarSeriesSource {
@@ -116,6 +130,50 @@ mod tests {
         assert!(merged
             .iter()
             .any(|e| matches!(e, Event::Market(MarketEvent::Bar { .. }))));
+    }
+
+    #[test]
+    fn equal_timestamp_events_keep_source_order() {
+        use crate::events::MarketEvent;
+        use crate::instrument::InstrumentId;
+        use rust_decimal::Decimal;
+
+        struct VecSource(std::vec::IntoIter<Event>);
+        impl HistoricalSource for VecSource {
+            fn next_event(&mut self) -> Option<Event> {
+                self.0.next()
+            }
+        }
+
+        let ts = |hour: u8| {
+            time::macros::datetime!(2024-01-02 00:00 UTC) + time::Duration::hours(i64::from(hour))
+        };
+        let bar = |symbol: &str, at: time::OffsetDateTime| {
+            Event::Market(MarketEvent::Bar {
+                instrument: InstrumentId::new("test", symbol),
+                ts: at,
+                open: Decimal::ONE,
+                high: Decimal::ONE,
+                low: Decimal::ONE,
+                close: Decimal::ONE,
+                volume: Decimal::ONE,
+            })
+        };
+        // Both sources share every timestamp; the lower source index must always win the tie.
+        let a =
+            VecSource(vec![bar("AAA", ts(0)), bar("AAA", ts(1)), bar("AAA", ts(2))].into_iter());
+        let b =
+            VecSource(vec![bar("BBB", ts(0)), bar("BBB", ts(1)), bar("BBB", ts(2))].into_iter());
+        let mut sources: Vec<Box<dyn HistoricalSource>> = vec![Box::new(a), Box::new(b)];
+
+        let symbols: Vec<String> = merge_sources_iter(&mut sources)
+            .map(|event| match event {
+                Event::Market(MarketEvent::Bar { instrument, .. }) => instrument.symbol.clone(),
+                _ => unreachable!("only bars were supplied"),
+            })
+            .collect();
+
+        assert_eq!(symbols, ["AAA", "BBB", "AAA", "BBB", "AAA", "BBB"]);
     }
 
     #[test]

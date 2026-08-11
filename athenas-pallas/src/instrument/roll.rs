@@ -7,11 +7,11 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::error::{Error, Result};
 use crate::events::FillRecord;
+use crate::events::{Error, Result};
+use crate::events::{OrderId, Side};
 use crate::instrument::registry::InstrumentId;
 use crate::state::GlobalState;
-use crate::types::{OrderId, Side};
 
 /// One dated contract in a roll chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +94,14 @@ pub const FUTURES_ROLL_SIMULATION_MODEL: &str = "futures_roll";
 impl DatedFuturesRollPolicy {
     /// Validate legs and transitions (non-empty, known ids, chronological, no duplicate instants).
     pub fn validate(&self) -> Result<()> {
+        let known = self.validate_legs()?;
+        self.validate_transitions(&known)
+    }
+
+    /// Leg invariants: non-empty root and legs, positive multipliers, unique instruments.
+    ///
+    /// Returns the set of known leg instruments for transition validation.
+    fn validate_legs(&self) -> Result<std::collections::BTreeSet<InstrumentId>> {
         if self.root.trim().is_empty() {
             return Err(Error::Invalid(
                 "dated futures roll policy requires a non-empty root".into(),
@@ -122,15 +130,20 @@ impl DatedFuturesRollPolicy {
                 )));
             }
         }
+        Ok(seen)
+    }
+
+    /// Transition invariants: known from/to legs, contract change, strictly increasing instants.
+    fn validate_transitions(&self, known: &std::collections::BTreeSet<InstrumentId>) -> Result<()> {
         let mut prev_at: Option<OffsetDateTime> = None;
         for transition in &self.transitions {
-            if !seen.contains(&transition.from) {
+            if !known.contains(&transition.from) {
                 return Err(Error::Invalid(format!(
                     "dated futures roll policy '{}': transition from unknown leg {}",
                     self.root, transition.from
                 )));
             }
-            if !seen.contains(&transition.to) {
+            if !known.contains(&transition.to) {
                 return Err(Error::Invalid(format!(
                     "dated futures roll policy '{}': transition to unknown leg {}",
                     self.root, transition.to
@@ -158,6 +171,11 @@ impl DatedFuturesRollPolicy {
     /// Active dated contract at `ts` (before the first roll → first leg; after a roll → its `to`).
     pub fn active_at(&self, ts: OffsetDateTime) -> Result<&InstrumentId> {
         self.validate()?;
+        self.active_at_validated(ts)
+    }
+
+    /// [`Self::active_at`] for a policy already checked by [`Self::validate`].
+    fn active_at_validated(&self, ts: OffsetDateTime) -> Result<&InstrumentId> {
         let mut active = &self.legs[0].instrument;
         for transition in &self.transitions {
             if ts < transition.roll_at {
@@ -177,7 +195,12 @@ impl DatedFuturesRollPolicy {
     /// Transition that fires exactly at `ts`, if any.
     pub fn transition_at(&self, ts: OffsetDateTime) -> Result<Option<&RollTransition>> {
         self.validate()?;
-        Ok(self.transitions.iter().find(|t| t.roll_at == ts))
+        Ok(self.transition_at_validated(ts))
+    }
+
+    /// [`Self::transition_at`] for a policy already checked by [`Self::validate`].
+    fn transition_at_validated(&self, ts: OffsetDateTime) -> Option<&RollTransition> {
+        self.transitions.iter().find(|t| t.roll_at == ts)
     }
 
     /// Leg metadata for `instrument`.
@@ -216,6 +239,25 @@ pub fn build_roll_entry(
     open_price: Decimal,
 ) -> Result<RollLedgerEntry> {
     policy.validate()?;
+    build_roll_entry_validated(
+        policy,
+        transition,
+        signed_qty,
+        average_entry,
+        close_price,
+        open_price,
+    )
+}
+
+/// [`build_roll_entry`] for a policy already checked by [`DatedFuturesRollPolicy::validate`].
+fn build_roll_entry_validated(
+    policy: &DatedFuturesRollPolicy,
+    transition: &RollTransition,
+    signed_qty: Decimal,
+    average_entry: Decimal,
+    close_price: Decimal,
+    open_price: Decimal,
+) -> Result<RollLedgerEntry> {
     if signed_qty.is_zero() {
         return Err(Error::Invalid(format!(
             "dated futures roll '{}': cannot roll a flat position",
@@ -299,7 +341,7 @@ pub fn apply_due_rolls(
                 ))
             })?;
         let open_price = price_for(&transition.to).unwrap_or(close_price);
-        if apply_scheduled_roll(
+        if apply_scheduled_roll_validated(
             state,
             ledger,
             policy,
@@ -329,7 +371,19 @@ pub fn apply_scheduled_roll(
     open_price: Decimal,
 ) -> Result<Option<usize>> {
     policy.validate()?;
-    let Some(transition) = policy.transition_at(ts)? else {
+    apply_scheduled_roll_validated(state, ledger, policy, ts, close_price, open_price)
+}
+
+/// [`apply_scheduled_roll`] for a policy already checked by [`DatedFuturesRollPolicy::validate`].
+fn apply_scheduled_roll_validated(
+    state: &mut GlobalState,
+    ledger: &mut RollLedger,
+    policy: &DatedFuturesRollPolicy,
+    ts: OffsetDateTime,
+    close_price: Decimal,
+    open_price: Decimal,
+) -> Result<Option<usize>> {
+    let Some(transition) = policy.transition_at_validated(ts) else {
         return Ok(None);
     };
     let from_ix = state.registry.index_of(&transition.from).ok_or_else(|| {
@@ -338,7 +392,7 @@ pub fn apply_scheduled_roll(
             policy.root, transition.from
         ))
     })?;
-    let to_ix = state.registry.index_of(&transition.to).ok_or_else(|| {
+    state.registry.index_of(&transition.to).ok_or_else(|| {
         Error::Invalid(format!(
             "dated futures roll '{}': next contract {} is not registered",
             policy.root, transition.to
@@ -349,7 +403,7 @@ pub fn apply_scheduled_roll(
         return Ok(None);
     }
     let average_entry = state.average_entry_price[from_ix.0].unwrap_or(close_price);
-    let entry = build_roll_entry(
+    let entry = build_roll_entry_validated(
         policy,
         transition,
         signed_qty,
@@ -358,21 +412,50 @@ pub fn apply_scheduled_roll(
         open_price,
     )?;
 
-    let (quote, from_mult, to_mult) = {
-        let from_meta = state.registry.meta(from_ix).ok_or_else(|| {
+    apply_roll_account_updates(state, policy, transition, &entry, signed_qty, open_price)?;
+
+    state.last_event_ts = Some(ts);
+    push_roll_fill(state, &entry.close, ts);
+    push_roll_fill(state, &entry.open, ts);
+
+    ledger.push(entry);
+    Ok(Some(ledger.len() - 1))
+}
+
+/// Book one validated roll into account state: realized-PnL cash flow, front/back position and
+/// average-entry rows, base-balance legs, and per-strategy attribution.
+///
+/// Fills keep base balances in step with positions (derivative fills push signed base deltas),
+/// so the roll's close/open legs must apply the same base-balance updates.
+fn apply_roll_account_updates(
+    state: &mut GlobalState,
+    policy: &DatedFuturesRollPolicy,
+    transition: &RollTransition,
+    entry: &RollLedgerEntry,
+    signed_qty: Decimal,
+    open_price: Decimal,
+) -> Result<()> {
+    let from_ix = state.registry.index_of(&transition.from).expect("checked");
+    let to_ix = state.registry.index_of(&transition.to).expect("checked");
+    let (quote, from_base, to_base, from_mult, to_mult) = {
+        let missing = |leg: &InstrumentId| {
             Error::Invalid(format!(
-                "dated futures roll '{}': missing meta for {}",
-                policy.root, transition.from
+                "dated futures roll '{}': missing meta for {leg}",
+                policy.root
             ))
-        })?;
-        let to_meta = state.registry.meta(to_ix).ok_or_else(|| {
-            Error::Invalid(format!(
-                "dated futures roll '{}': missing meta for {}",
-                policy.root, transition.to
-            ))
-        })?;
+        };
+        let from_meta = state
+            .registry
+            .meta(from_ix)
+            .ok_or_else(|| missing(&transition.from))?;
+        let to_meta = state
+            .registry
+            .meta(to_ix)
+            .ok_or_else(|| missing(&transition.to))?;
         (
             from_meta.quote.clone(),
+            from_meta.base.clone(),
+            to_meta.base.clone(),
             from_meta.contract_multiplier.unwrap_or(Decimal::ONE),
             to_meta.contract_multiplier.unwrap_or(Decimal::ONE),
         )
@@ -386,26 +469,55 @@ pub fn apply_scheduled_roll(
     }
 
     if !entry.realized_pnl.is_zero() {
-        state.apply_balance_delta(&quote, entry.realized_pnl);
+        state.apply_cash_flow(crate::state::CashFlowRecord {
+            ts: entry.roll_at,
+            kind: crate::state::CashFlowKind::RollPnl,
+            instrument: Some(transition.from.clone()),
+            asset: quote,
+            amount: entry.realized_pnl,
+            model: "close_open_roll",
+        });
     }
     state.positions[from_ix.0] = Decimal::ZERO;
     state.average_entry_price[from_ix.0] = None;
     state.positions[to_ix.0] = signed_qty;
     state.average_entry_price[to_ix.0] = Some(open_price);
+    state.apply_balance_delta(&from_base, -signed_qty);
+    state.apply_balance_delta(&to_base, signed_qty);
+    migrate_strategy_attribution(state, from_ix.0, to_ix.0);
+    Ok(())
+}
 
-    state.last_event_ts = Some(ts);
-    push_roll_fill(state, &entry.close, ts);
-    push_roll_fill(state, &entry.open, ts);
-
-    ledger.push(entry);
-    Ok(Some(ledger.len() - 1))
+/// Move per-strategy attribution rows from the closed contract to the opened one, the way
+/// corporate actions keep aggregate and per-strategy rows in ratio: the roll preserves each
+/// sleeve's exposure one-for-one on the new leg.
+fn migrate_strategy_attribution(state: &mut GlobalState, from_ix: usize, to_ix: usize) {
+    let keys: Vec<_> = state
+        .strategy_positions
+        .keys()
+        .filter(|(row, _)| *row == from_ix)
+        .cloned()
+        .collect();
+    for (row, strategy_id) in keys {
+        let Some(qty) = state.strategy_positions.remove(&(row, strategy_id.clone())) else {
+            continue;
+        };
+        if !qty.is_zero() {
+            *state
+                .strategy_positions
+                .entry((to_ix, strategy_id))
+                .or_insert(Decimal::ZERO) += qty;
+        }
+    }
 }
 
 fn push_roll_fill(state: &mut GlobalState, leg: &RollFillLeg, ts: OffsetDateTime) {
     state.fill_count += 1;
     state.fill_log.push(FillRecord {
         ts,
-        order_id: OrderId::new_v4(),
+        // Rolls execute outside the fill engine's placement sequence; the synthetic id
+        // derives deterministically from the post-increment fill counter.
+        order_id: OrderId::from_synthetic_u64(state.fill_count),
         instrument: leg.instrument.clone(),
         side: leg.side,
         qty: leg.qty.to_string(),
@@ -418,41 +530,74 @@ fn push_roll_fill(state: &mut GlobalState, leg: &RollFillLeg, ts: OffsetDateTime
         client_order_id: None,
         oco_group: None,
         strategy_id: None,
+        leg_group: None,
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instrument::Asset;
     use crate::instrument::{AssetClass, InstrumentMeta, InstrumentRegistry};
-    use crate::types::Asset;
     use rust_decimal::Decimal;
     use std::collections::HashMap;
     use time::macros::datetime;
 
+    fn leg(symbol: &str, expiry: &str) -> DatedContractLeg {
+        DatedContractLeg {
+            instrument: InstrumentId::new("cme", symbol),
+            contract_multiplier: Decimal::from(50u64),
+            expiry: Some(expiry.into()),
+        }
+    }
+
     fn es_policy() -> DatedFuturesRollPolicy {
-        let front = InstrumentId::new("cme", "ESZ4");
-        let back = InstrumentId::new("cme", "ESH5");
         DatedFuturesRollPolicy {
             root: "ES".into(),
-            legs: vec![
-                DatedContractLeg {
-                    instrument: front.clone(),
-                    contract_multiplier: Decimal::from(50u64),
-                    expiry: Some("2024-12-20".into()),
-                },
-                DatedContractLeg {
-                    instrument: back.clone(),
-                    contract_multiplier: Decimal::from(50u64),
-                    expiry: Some("2025-03-21".into()),
-                },
-            ],
+            legs: vec![leg("ESZ4", "2024-12-20"), leg("ESH5", "2025-03-21")],
             transitions: vec![RollTransition {
                 roll_at: datetime!(2024-12-13 0:00 UTC),
-                from: front,
-                to: back,
+                from: InstrumentId::new("cme", "ESZ4"),
+                to: InstrumentId::new("cme", "ESH5"),
             }],
         }
+    }
+
+    fn es_leg_meta(expiry: &str) -> InstrumentMeta {
+        InstrumentMeta::future(
+            "ES",
+            "USD",
+            Decimal::from(50u64),
+            Decimal::new(25, 2),
+            Some(Decimal::ONE),
+            Some(expiry.into()),
+        )
+    }
+
+    /// State long one front contract (entry 5000) with 5100/5110 closing marks and 100k USD.
+    fn two_leg_state(front: &InstrumentId, back: &InstrumentId) -> GlobalState {
+        let mut map = HashMap::new();
+        map.insert(front.clone(), es_leg_meta("2024-12-20"));
+        map.insert(back.clone(), es_leg_meta("2025-03-21"));
+        let registry = InstrumentRegistry::from_instruments(map);
+        let mut balances = HashMap::new();
+        balances.insert(Asset::new("USD"), Decimal::from(100_000u64));
+        let mut state = GlobalState::new(registry, balances);
+        let front_ix = state.registry.index_of(front).unwrap().0;
+        state.positions[front_ix] = Decimal::ONE;
+        state.average_entry_price[front_ix] = Some(Decimal::from(5000u64));
+        state.bar_close[front_ix] = Some(Decimal::from(5100u64));
+        let back_ix = state.registry.index_of(back).unwrap().0;
+        state.bar_close[back_ix] = Some(Decimal::from(5110u64));
+        state
+    }
+
+    /// Assert the entry sells `close_sym` and buys `open_sym` (long roll direction).
+    fn assert_close_open(entry: &RollLedgerEntry, close_sym: &str, open_sym: &str) {
+        assert_eq!(entry.close.instrument.symbol, close_sym);
+        assert_eq!(entry.close.side, Side::Sell);
+        assert_eq!(entry.open.instrument.symbol, open_sym);
+        assert_eq!(entry.open.side, Side::Buy);
     }
 
     #[test]
@@ -479,39 +624,9 @@ mod tests {
         let policy = es_policy();
         let front = InstrumentId::new("cme", "ESZ4");
         let back = InstrumentId::new("cme", "ESH5");
-        let mut map = HashMap::new();
-        map.insert(
-            front.clone(),
-            InstrumentMeta::future(
-                "ES",
-                "USD",
-                Decimal::from(50u64),
-                Decimal::new(25, 2),
-                Some(Decimal::ONE),
-                Some("2024-12-20".into()),
-            ),
-        );
-        map.insert(
-            back.clone(),
-            InstrumentMeta::future(
-                "ES",
-                "USD",
-                Decimal::from(50u64),
-                Decimal::new(25, 2),
-                Some(Decimal::ONE),
-                Some("2025-03-21".into()),
-            ),
-        );
-        let registry = InstrumentRegistry::from_instruments(map);
-        let mut balances = HashMap::new();
-        balances.insert(Asset::new("USD"), Decimal::from(100_000u64));
-        let mut state = GlobalState::new(registry, balances);
+        let mut state = two_leg_state(&front, &back);
         let front_ix = state.registry.index_of(&front).unwrap().0;
-        state.positions[front_ix] = Decimal::ONE;
-        state.average_entry_price[front_ix] = Some(Decimal::from(5000u64));
-        state.bar_close[front_ix] = Some(Decimal::from(5100u64));
         let back_ix = state.registry.index_of(&back).unwrap().0;
-        state.bar_close[back_ix] = Some(Decimal::from(5110u64));
 
         let mut ledger = RollLedger::default();
         let roll_at = datetime!(2024-12-13 0:00 UTC);
@@ -528,10 +643,7 @@ mod tests {
         assert_eq!(idx, Some(0));
         assert_eq!(ledger.len(), 1);
         let entry = &ledger.entries[0];
-        assert_eq!(entry.close.instrument.symbol, "ESZ4");
-        assert_eq!(entry.close.side, Side::Sell);
-        assert_eq!(entry.open.instrument.symbol, "ESH5");
-        assert_eq!(entry.open.side, Side::Buy);
+        assert_close_open(entry, "ESZ4", "ESH5");
         // (5100 - 5000) * 1 * 50
         assert_eq!(entry.realized_pnl, Decimal::from(5_000u64));
         assert_eq!(state.positions[front_ix], Decimal::ZERO);
@@ -587,39 +699,9 @@ mod tests {
         let policy = es_policy();
         let front = InstrumentId::new("cme", "ESZ4");
         let back = InstrumentId::new("cme", "ESH5");
-        let mut map = HashMap::new();
-        map.insert(
-            front.clone(),
-            InstrumentMeta::future(
-                "ES",
-                "USD",
-                Decimal::from(50u64),
-                Decimal::new(25, 2),
-                Some(Decimal::ONE),
-                Some("2024-12-20".into()),
-            ),
-        );
-        map.insert(
-            back.clone(),
-            InstrumentMeta::future(
-                "ES",
-                "USD",
-                Decimal::from(50u64),
-                Decimal::new(25, 2),
-                Some(Decimal::ONE),
-                Some("2025-03-21".into()),
-            ),
-        );
-        let registry = InstrumentRegistry::from_instruments(map);
-        let mut balances = HashMap::new();
-        balances.insert(Asset::new("USD"), Decimal::from(100_000u64));
-        let mut state = GlobalState::new(registry, balances);
+        let mut state = two_leg_state(&front, &back);
         let front_ix = state.registry.index_of(&front).unwrap().0;
-        state.positions[front_ix] = Decimal::ONE;
-        state.average_entry_price[front_ix] = Some(Decimal::from(5000u64));
-        state.bar_close[front_ix] = Some(Decimal::from(5100u64));
         let back_ix = state.registry.index_of(&back).unwrap().0;
-        state.bar_close[back_ix] = Some(Decimal::from(5110u64));
 
         let mut ledger = RollLedger::default();
         let mut applied = 0usize;

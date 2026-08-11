@@ -18,6 +18,9 @@
 
 namespace pallas {
 
+/// Wire protocol version this SDK speaks; echoed to the engine in `ready`.
+inline constexpr std::uint32_t kProtocolVersion = 3;
+
 struct InstrumentRef {
     std::string exchange;
     std::string symbol;
@@ -58,10 +61,42 @@ struct Intent {
     std::optional<std::string> strategy_id;
     std::optional<std::string> client_order_id;
     std::optional<std::string> oco_group;
+    /// "gtc" (default), "day", "ioc", or "fok".
+    std::string time_in_force = "gtc";
+    bool reduce_only = false;
+    /// Multi-leg structure id shared by sibling legs (per-leg fills).
+    std::optional<std::string> leg_group;
+    /// Net-debit cap for the leg group under all_or_none_net_debit (requires leg_group).
+    std::optional<std::string> net_limit;
+};
+
+/// `kind: cancel` intent targeting exactly one of the engine or client order id.
+struct CancelIntent {
+    std::optional<std::string> order_id;
+    std::optional<std::string> client_order_id;
+};
+
+/// `kind: replace` intent: cancel the target and place a successor inheriting every
+/// unoverridden field (qty defaults to the target's remaining quantity).
+struct ReplaceIntent {
+    std::optional<std::string> target_order_id;
+    std::optional<std::string> target_client_order_id;
+    std::optional<std::string> qty;
+    std::optional<std::string> price;
+    std::optional<std::string> stop_price;
+};
+
+/// `kind: exercise` intent: exercise `qty` contracts of a long American option now.
+struct ExerciseIntent {
+    InstrumentRef instrument;
+    std::string qty;
 };
 
 struct Response {
     std::vector<Intent> intents;
+    std::vector<CancelIntent> cancels;
+    std::vector<ReplaceIntent> replaces;
+    std::vector<ExerciseIntent> exercises;
     std::vector<std::string> cancel_order_ids;
     std::vector<std::string> cancel_client_order_ids;
     bool cancel_all = false;
@@ -297,16 +332,32 @@ inline Ctx context_from_json(std::string_view json) {
     };
 }
 
+namespace detail {
+
+inline void write_optional_string_member(
+    std::ostream& out,
+    std::string_view key,
+    const std::optional<std::string>& value
+) {
+    if (value) {
+        out << ',';
+        write_string(out, key, *value);
+    }
+}
+
+}  // namespace detail
+
 inline void write_response(
     std::uint64_t seq,
     const Response& response
 ) {
     std::cout << "{\"msg\":\"intents\",\"seq\":" << seq << ",\"intents\":[";
-    for (std::size_t index = 0; index < response.intents.size(); ++index) {
-        if (index != 0) {
+    bool first = true;
+    for (const auto& intent : response.intents) {
+        if (!first) {
             std::cout << ',';
         }
-        const auto& intent = response.intents[index];
+        first = false;
         std::cout << "{\"instrument\":{";
         detail::write_string(std::cout, "exchange", intent.instrument.exchange);
         std::cout << ',';
@@ -347,6 +398,54 @@ inline void write_response(
         } else {
             std::cout << "null";
         }
+        if (intent.time_in_force != "gtc") {
+            std::cout << ',';
+            detail::write_string(std::cout, "time_in_force", intent.time_in_force);
+        }
+        if (intent.reduce_only) {
+            std::cout << ",\"reduce_only\":true";
+        }
+        detail::write_optional_string_member(std::cout, "leg_group", intent.leg_group);
+        detail::write_optional_string_member(std::cout, "net_limit", intent.net_limit);
+        std::cout << '}';
+    }
+    for (const auto& cancel : response.cancels) {
+        if (!first) {
+            std::cout << ',';
+        }
+        first = false;
+        std::cout << "{\"kind\":\"cancel\"";
+        detail::write_optional_string_member(std::cout, "order_id", cancel.order_id);
+        detail::write_optional_string_member(
+            std::cout, "client_order_id", cancel.client_order_id);
+        std::cout << '}';
+    }
+    for (const auto& replace : response.replaces) {
+        if (!first) {
+            std::cout << ',';
+        }
+        first = false;
+        std::cout << "{\"kind\":\"replace\"";
+        detail::write_optional_string_member(
+            std::cout, "target_order_id", replace.target_order_id);
+        detail::write_optional_string_member(
+            std::cout, "target_client_order_id", replace.target_client_order_id);
+        detail::write_optional_string_member(std::cout, "qty", replace.qty);
+        detail::write_optional_string_member(std::cout, "price", replace.price);
+        detail::write_optional_string_member(std::cout, "stop_price", replace.stop_price);
+        std::cout << '}';
+    }
+    for (const auto& exercise : response.exercises) {
+        if (!first) {
+            std::cout << ',';
+        }
+        first = false;
+        std::cout << "{\"kind\":\"exercise\",\"instrument\":{";
+        detail::write_string(std::cout, "exchange", exercise.instrument.exchange);
+        std::cout << ',';
+        detail::write_string(std::cout, "symbol", exercise.instrument.symbol);
+        std::cout << "},";
+        detail::write_string(std::cout, "qty", exercise.qty);
         std::cout << '}';
     }
     std::cout << "],\"cancel_order_ids\":[";
@@ -388,6 +487,12 @@ inline std::optional<Bar> bar_from_event(const Event& event) {
 inline std::optional<double> bar_close(const Event& event) {
     const auto bar = bar_from_event(event);
     return bar ? std::optional<double>(bar->close) : std::nullopt;
+}
+
+/// True when a `pending_orders` entry has partial executions (v3 `status` field).
+inline bool order_partially_filled(std::string_view order_json) {
+    const auto status = detail::optional_string_field(order_json, "status");
+    return status && *status == "partially_filled";
 }
 
 class RollingSma {
@@ -436,6 +541,12 @@ inline void run(
     if (detail::string_field(line, "msg") != "init") {
         throw std::runtime_error("expected init message");
     }
+    const std::uint64_t engine_version = detail::uint_field(line, "protocol_version");
+    if (engine_version != kProtocolVersion) {
+        throw std::runtime_error(
+            "engine speaks protocol " + std::to_string(engine_version) +
+            "; SDK requires " + std::to_string(kProtocolVersion));
+    }
     const InstrumentRef instrument{
         detail::string_field(line, "exchange"),
         detail::string_field(line, "symbol"),
@@ -443,7 +554,8 @@ inline void run(
     if (on_init) {
         on_init(line);
     }
-    std::cout << "{\"msg\":\"ready\",\"capabilities\":[\"finish\"]}\n";
+    std::cout << "{\"msg\":\"ready\",\"protocol_version\":" << kProtocolVersion
+              << ",\"capabilities\":[\"finish\"]}\n";
     std::cout.flush();
 
     while (std::getline(std::cin, line)) {

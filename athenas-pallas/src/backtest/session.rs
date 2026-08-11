@@ -1,13 +1,10 @@
 //! Library API for loading config and running backtests.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use super::config::{
-    instrument_meta_from_config, instrument_meta_from_extra, validate_instruments, BacktestConfig,
-};
+use super::config::{instrument_metas, validate_instruments, BacktestConfig};
 use super::cpp_build::build_cpp_strategy;
 use super::report::BacktestReport;
 use super::runner::BacktestRunner;
@@ -41,22 +38,12 @@ pub fn run_external_backtest_with_cancel(
     strategy_path: &Path,
     cancel: Option<Arc<AtomicBool>>,
 ) -> crate::Result<BacktestReport> {
-    let meta = instrument_meta_from_config(cfg);
-    let mut instruments = HashMap::new();
-    instruments.insert(cfg.instrument.clone(), meta.clone());
-    instruments.extend(
-        cfg.extra_instruments
-            .iter()
-            .map(|extra| (extra.instrument.clone(), instrument_meta_from_extra(extra))),
-    );
+    let instruments = instrument_metas(cfg);
     validate_instruments(cfg, &instruments)?;
-    let balances = if cfg.balances.is_empty() {
-        cfg.default_balances()
-    } else {
-        cfg.balances.clone()
-    };
+    let balances = cfg.opening_balances();
 
     let mut ext = spawn_external_strategy(cfg, strategy_path)?;
+    ext.enable_analytics(cfg.analytics.clone());
     ext.handshake_with_context(
         cfg.instrument.clone(),
         &instruments,
@@ -89,7 +76,7 @@ fn spawn_external_strategy(
 mod tests {
     use super::*;
     use crate::backtest::DataFormat;
-    use crate::types::Asset;
+    use crate::instrument::Asset;
     use rust_decimal::Decimal;
     use std::path::PathBuf;
 

@@ -1,10 +1,11 @@
 use athenas_pallas::dispatch_event_sync;
 use athenas_pallas::events::{Event, MarketEvent, OrderIntent, OrderIntentSource};
+use athenas_pallas::events::{OrderType, Side};
 use athenas_pallas::execution::{PaperConfig, PaperExecution};
+use athenas_pallas::instrument::{Asset, InstrumentId};
 use athenas_pallas::risk::{PauseCheck, RiskEngine};
 use athenas_pallas::state::{GlobalState, InstrumentMeta, InstrumentRegistry};
 use athenas_pallas::strategy::{Strategy, StrategyContext};
-use athenas_pallas::types::{Asset, InstrumentId, OrderType, Side};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use time::OffsetDateTime;
@@ -33,7 +34,11 @@ impl Strategy for OneShot {
                 client_order_id: None,
                 oco_group: None,
                 source: OrderIntentSource::User,
+                time_in_force: Default::default(),
+                reduce_only: false,
                 strategy_id: None,
+                leg_group: None,
+                net_limit: None,
             });
         }
     }

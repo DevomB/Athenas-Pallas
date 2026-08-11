@@ -53,3 +53,7 @@ criterion = "0.5"
 [[bench]]
 name = "backtest_hotpath"
 harness = false
+
+[[bench]]
+name = "analytics"
+harness = false

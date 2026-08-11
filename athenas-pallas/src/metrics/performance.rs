@@ -1,8 +1,8 @@
 //! Equity-curve and fill-ledger performance statistics.
 
 use super::ledger::trade_ledger_from_fills;
+use crate::events::EquityPoint;
 use crate::events::FillRecord;
-use crate::types::EquityPoint;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
@@ -29,6 +29,13 @@ pub struct PerformanceSummary {
     pub profit_factor: f64,
     /// Count of fills that closed all or part of an open position.
     pub closed_trades: usize,
+    /// Peak-to-trough duration of the MAX drawdown in days (`None` without a drawdown).
+    ///
+    /// Filled by [`RollingMetrics::streaming_summary`]; the curve-based summaries leave it
+    /// `None` (the runner always feeds the streaming tracker and reads it from there).
+    pub max_drawdown_duration_days: Option<f64>,
+    /// Trough-to-recovery duration of the MAX drawdown in days (`None` while unrecovered).
+    pub max_drawdown_recovery_days: Option<f64>,
 }
 
 /// O(1) rolling drawdown and Welford return stats during replay.
@@ -40,9 +47,20 @@ pub struct PerformanceSummary {
 #[derive(Clone, Debug, Default)]
 pub struct RollingMetrics {
     peak: Decimal,
+    peak_ts: Option<time::OffsetDateTime>,
     max_drawdown: f64,
+    /// `(peak_value, peak_ts, trough_ts)` of the episode holding the max drawdown.
+    ///
+    /// Ties keep the FIRST deepest episode (strict `dd > max` comparison); a later,
+    /// strictly deeper drawdown replaces the episode and clears any recorded recovery.
+    max_dd_episode: Option<(Decimal, time::OffsetDateTime, time::OffsetDateTime)>,
+    /// First sample at-or-above the episode's peak value after its trough (`>=` — touching
+    /// the old peak counts as recovered).
+    max_dd_recovery_ts: Option<time::OffsetDateTime>,
     prev: Option<Decimal>,
     first: Option<Decimal>,
+    first_ts: Option<time::OffsetDateTime>,
+    last_ts: Option<time::OffsetDateTime>,
     last: Decimal,
     n_returns: usize,
     mean: f64,
@@ -58,21 +76,35 @@ impl RollingMetrics {
         Self::default()
     }
 
-    /// Record one equity sample.
-    pub fn record(&mut self, equity: Decimal, _periods_per_year: f64) {
+    /// Record one equity sample at `ts` (samples must arrive in non-decreasing ts order).
+    pub fn record(&mut self, ts: time::OffsetDateTime, equity: Decimal, _periods_per_year: f64) {
         let e = equity.to_f64().unwrap_or(0.0);
         if self.first.is_none() {
             self.first = Some(equity);
+            self.first_ts = Some(ts);
         }
+        self.last_ts = Some(ts);
         self.last = equity;
         if equity > self.peak {
             self.peak = equity;
+            self.peak_ts = Some(ts);
         }
         let peak_f = self.peak.to_f64().unwrap_or(e);
         if peak_f > 0.0 {
             let dd = (peak_f - e) / peak_f;
             if dd > self.max_drawdown {
                 self.max_drawdown = dd;
+                if let Some(peak_ts) = self.peak_ts {
+                    self.max_dd_episode = Some((self.peak, peak_ts, ts));
+                    self.max_dd_recovery_ts = None;
+                }
+            }
+        }
+        if self.max_dd_recovery_ts.is_none() {
+            if let Some((peak_value, _, trough_ts)) = self.max_dd_episode {
+                if ts > trough_ts && equity >= peak_value {
+                    self.max_dd_recovery_ts = Some(ts);
+                }
             }
         }
         if let Some(prev) = self.prev {
@@ -101,9 +133,48 @@ impl RollingMetrics {
         self.max_drawdown
     }
 
+    /// Peak-to-trough duration of the max drawdown in days (`None` without a drawdown).
+    pub fn max_drawdown_duration_days(&self) -> Option<f64> {
+        self.max_dd_episode
+            .map(|(_, peak_ts, trough_ts)| (trough_ts - peak_ts).as_seconds_f64() / 86_400.0)
+    }
+
+    /// Trough-to-recovery duration of the max drawdown in days (`None` while unrecovered
+    /// or without a drawdown).
+    pub fn max_drawdown_recovery_days(&self) -> Option<f64> {
+        let (_, _, trough_ts) = self.max_dd_episode?;
+        self.max_dd_recovery_ts
+            .map(|recovery_ts| (recovery_ts - trough_ts).as_seconds_f64() / 86_400.0)
+    }
+
     /// Annualized Sharpe from Welford stats.
     pub fn sharpe(&self, periods_per_year: f64) -> f64 {
         self.sharpe_excess(periods_per_year, 0.0)
+    }
+
+    /// Streaming CAGR (methodology `cagr_calendar_days`): `(last/first)^(365/days) - 1`
+    /// where `days` is the fractional calendar-day span between the first and last equity
+    /// samples. `None` without a positive first equity, a positive elapsed span, or a
+    /// positive last equity (a wiped-out account has no compoundable growth rate).
+    pub fn cagr(&self) -> Option<f64> {
+        let first = self.first?.to_f64().unwrap_or(0.0);
+        let last = self.last.to_f64().unwrap_or(0.0);
+        let days = ((self.last_ts? - self.first_ts?).as_seconds_f64() / 86_400.0).max(0.0);
+        if first <= 0.0 || last <= 0.0 || days <= 0.0 {
+            return None;
+        }
+        Some((last / first).powf(365.0 / days) - 1.0)
+    }
+
+    /// Streaming annualized volatility (methodology `ann_vol_sqrt_t`): sample standard
+    /// deviation of per-period simple returns times `sqrt(periods_per_year)`. `None` with
+    /// fewer than two returns.
+    pub fn ann_vol(&self, periods_per_year: f64) -> Option<f64> {
+        if self.n_returns < 2 {
+            return None;
+        }
+        let var = self.m2 / (self.n_returns - 1) as f64;
+        Some(var.sqrt() * periods_per_year.sqrt())
     }
 
     fn sharpe_excess(&self, periods_per_year: f64, rf_per_period: f64) -> f64 {
@@ -163,6 +234,8 @@ impl RollingMetrics {
             win_rate: ledger.win_rate,
             profit_factor: ledger.profit_factor,
             closed_trades: ledger.closed_trades,
+            max_drawdown_duration_days: self.max_drawdown_duration_days(),
+            max_drawdown_recovery_days: self.max_drawdown_recovery_days(),
         }
     }
 }
@@ -172,16 +245,8 @@ pub fn summarize(equity: Vec<EquityPoint>, periods_per_year: f64) -> Performance
     summarize_with_fills_and_rf(equity, periods_per_year, &[], 0.0)
 }
 
-/// Like [`summarize`] but attaches trade ledger stats from fills.
-pub fn summarize_with_fills(
-    equity: Vec<EquityPoint>,
-    periods_per_year: f64,
-    fills: &[FillRecord],
-) -> PerformanceSummary {
-    summarize_with_fills_and_rf(equity, periods_per_year, fills, 0.0)
-}
-
-/// Like [`summarize_with_fills`] but subtracts `risk_free_annual` from Sharpe/Sortino.
+/// Like [`summarize`] but attaches trade ledger stats from `fills` and subtracts
+/// `risk_free_annual` from Sharpe/Sortino.
 pub fn summarize_with_fills_and_rf(
     equity: Vec<EquityPoint>,
     periods_per_year: f64,
@@ -201,6 +266,8 @@ pub fn summarize_with_fills_and_rf(
             win_rate: ledger.win_rate,
             profit_factor: ledger.profit_factor,
             closed_trades: ledger.closed_trades,
+            max_drawdown_duration_days: None,
+            max_drawdown_recovery_days: None,
         };
     }
     let pnl = equity[equity.len() - 1].equity_quote - equity[0].equity_quote;
@@ -243,6 +310,8 @@ pub fn summarize_with_fills_and_rf(
         win_rate: ledger.win_rate,
         profit_factor: ledger.profit_factor,
         closed_trades: ledger.closed_trades,
+        max_drawdown_duration_days: None,
+        max_drawdown_recovery_days: None,
     }
 }
 
@@ -355,7 +424,7 @@ mod tests {
         let equity = curve();
         let mut rolling = RollingMetrics::new();
         for point in &equity {
-            rolling.record(point.equity_quote, 252.0);
+            rolling.record(point.ts, point.equity_quote, 252.0);
         }
 
         let streaming = rolling.streaming_summary(252.0, &[], 0.05);

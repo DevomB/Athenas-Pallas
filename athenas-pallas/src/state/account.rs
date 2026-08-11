@@ -1,6 +1,6 @@
 use super::{GlobalState, InstrumentIndex};
 use crate::events::{AccountEvent, FillRecord, RejectionKind, RejectionRecord};
-use crate::types::{OpenOrder, Side};
+use crate::events::{OpenOrder, Side};
 use rust_decimal::prelude::Signed;
 use rust_decimal::Decimal;
 
@@ -34,6 +34,11 @@ impl GlobalState {
             client_order_id,
             oco_group,
             strategy_id,
+            time_in_force,
+            reduce_only,
+            replaces,
+            leg_group,
+            placed_at,
         } = event
         else {
             return;
@@ -51,41 +56,53 @@ impl GlobalState {
             client_order_id: client_order_id.clone(),
             oco_group: oco_group.clone(),
             strategy_id: strategy_id.clone(),
+            time_in_force: *time_in_force,
+            reduce_only: *reduce_only,
+            replaces: replaces.clone(),
+            leg_group: leg_group.clone(),
+            placed_at: *placed_at,
         });
     }
 
     fn apply_fill(&mut self, event: &AccountEvent) {
         let AccountEvent::Fill {
-            order_id,
             instrument,
             side,
             price,
             qty,
-            fee,
-            client_order_id,
-            oco_group,
             strategy_id,
             simulation_model,
-            fee_schedule,
-            participation_model,
             ..
         } = event
         else {
             return;
         };
-        let Some(ix) = self.registry.index_of(instrument).map(|index| index.0) else {
+        let Some(ix) = self.ix_of(instrument) else {
             return;
         };
         let delta = if *side == Side::Buy { *qty } else { -*qty };
         let current = self.positions[ix];
+        let meta = self.registry.meta(InstrumentIndex(ix));
+        let asset_class = meta.map(|meta| meta.asset_class);
         if matches!(
-            self.registry
-                .meta(InstrumentIndex(ix))
-                .map(|meta| meta.asset_class),
+            asset_class,
             Some(crate::instrument::AssetClass::Future | crate::instrument::AssetClass::Perpetual)
         ) {
+            // A margin-regime fill without a configured initial rate settles through the
+            // legacy no-margin branch of the fill engine's margin check; name it in the
+            // run's economic-model record (strict economics rejects the row up front).
+            if meta.is_some_and(|meta| meta.margin_initial_rate.is_none()) {
+                self.record_economic_model("margin_check", "no_margin_rate_legacy");
+            }
             self.average_entry_price[ix] =
                 next_average_entry(current, self.average_entry_price[ix], delta, *price);
+        }
+        if asset_class == Some(crate::instrument::AssetClass::Equity) && self.short.is_active() {
+            let ts = self
+                .last_event_ts
+                .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+            self.short
+                .apply_fill_delta(ts, instrument, ix, current, delta, *price);
         }
         self.positions[ix] += delta;
         if let Some(strategy_id) = strategy_id {
@@ -101,29 +118,55 @@ impl GlobalState {
         if simulation_model.as_deref() == Some(crate::book::VOID_POSITION_SIMULATION_MODEL) {
             self.consume_displayed_l3(ix, *side, *qty);
         }
-        if let Some(ts) = self.last_event_ts {
-            let contract_multiplier = self
-                .registry
-                .meta(InstrumentIndex(ix))
-                .and_then(|meta| meta.contract_multiplier)
-                .map(|value| value.to_string());
-            self.fill_log.push(FillRecord {
-                ts,
-                order_id: order_id.clone(),
-                instrument: instrument.clone(),
-                side: *side,
-                qty: qty.to_string(),
-                price: price.to_string(),
-                fee: fee.to_string(),
-                contract_multiplier,
-                simulation_model: simulation_model.clone(),
-                fee_schedule: fee_schedule.clone(),
-                participation_model: participation_model.clone(),
-                client_order_id: client_order_id.clone(),
-                oco_group: oco_group.clone(),
-                strategy_id: strategy_id.clone(),
-            });
-        }
+        self.push_fill_record(ix, event);
+    }
+
+    /// Append the blotter row for one fill event (skipped before the first market event).
+    fn push_fill_record(&mut self, ix: usize, event: &AccountEvent) {
+        let (
+            AccountEvent::Fill {
+                order_id,
+                instrument,
+                side,
+                price,
+                qty,
+                fee,
+                client_order_id,
+                oco_group,
+                strategy_id,
+                simulation_model,
+                fee_schedule,
+                participation_model,
+                leg_group,
+                ..
+            },
+            Some(ts),
+        ) = (event, self.last_event_ts)
+        else {
+            return;
+        };
+        let contract_multiplier = self
+            .registry
+            .meta(InstrumentIndex(ix))
+            .and_then(|meta| meta.contract_multiplier)
+            .map(|value| value.to_string());
+        self.fill_log.push(FillRecord {
+            ts,
+            order_id: order_id.clone(),
+            instrument: instrument.clone(),
+            side: *side,
+            qty: qty.to_string(),
+            price: price.to_string(),
+            fee: fee.to_string(),
+            contract_multiplier,
+            simulation_model: simulation_model.clone(),
+            fee_schedule: fee_schedule.clone(),
+            participation_model: participation_model.clone(),
+            client_order_id: client_order_id.clone(),
+            oco_group: oco_group.clone(),
+            strategy_id: strategy_id.clone(),
+            leg_group: leg_group.clone(),
+        });
     }
 
     /// Subtract filled size from the resting MBP-10/L2 snapshot until the next book event.
@@ -166,10 +209,7 @@ impl GlobalState {
         let Some(book) = self.l3.get_mut(ix).and_then(Option::as_mut) else {
             return;
         };
-        let book_side = match side {
-            Side::Buy => crate::book::BookSide::Ask,
-            Side::Sell => crate::book::BookSide::Bid,
-        };
+        let book_side = crate::book::BookSide::taken_by(side);
         book.consume(book_side, qty);
         if let Some((bid, ask)) = book.best_bid_ask() {
             let ts = self
@@ -214,8 +254,9 @@ fn next_average_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::{OrderId, StrategyId};
+    use crate::instrument::{Asset, InstrumentId};
     use crate::instrument::{InstrumentMeta, InstrumentRegistry};
-    use crate::types::{Asset, InstrumentId, OrderId, StrategyId};
     use std::collections::HashMap;
 
     #[test]
@@ -244,6 +285,7 @@ mod tests {
             simulation_model: None,
             fee_schedule: None,
             participation_model: None,
+            leg_group: None,
         });
         state.apply_account(&AccountEvent::Fill {
             order_id: OrderId::new_v4(),
@@ -259,6 +301,7 @@ mod tests {
             simulation_model: None,
             fee_schedule: None,
             participation_model: None,
+            leg_group: None,
         });
 
         assert_eq!(state.position_qty(&instrument), Decimal::new(5, 2));

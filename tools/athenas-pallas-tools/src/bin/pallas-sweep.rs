@@ -1,7 +1,8 @@
 //! Parameter sweep and strategy catalog runner.
 
-use athenas_pallas::backtest::{BacktestConfig, BacktestReport};
-use athenas_pallas_tools::run_parallel;
+use athenas_pallas::backtest::BacktestConfig;
+use athenas_pallas_tools::jobs::{run_jobs, validate_jobs_flag, Job, JobResult};
+use athenas_pallas_tools::sweep::{build_sweep_jobs, SweepFile};
 use clap::Parser;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -27,18 +28,11 @@ struct Args {
     jobs: usize,
     #[arg(short, long)]
     output: PathBuf,
-}
-
-#[derive(Debug, Deserialize)]
-struct SweepFile {
-    sweep: Vec<SweepRow>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SweepRow {
-    name: String,
-    #[serde(flatten)]
-    overrides: toml::Table,
+    /// Provenance seed stamp (overrides the sweep file's `seed`), recorded as a
+    /// `# seed = N` comment above the CSV header. The engine replay is deterministic and
+    /// consumes no randomness; the seed is recorded for future stochastic components only.
+    #[arg(long)]
+    seed: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,26 +49,17 @@ struct CatalogRow {
     parameters: HashMap<String, serde_json::Value>,
 }
 
-struct Job {
-    name: String,
-    config: BacktestConfig,
-}
-
-struct JobResult {
-    name: String,
-    report: Result<BacktestReport, String>,
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    if args.jobs == 0 {
-        return Err("--jobs must be at least 1".into());
-    }
+    validate_jobs_flag(args.jobs)?;
     let base_text = std::fs::read_to_string(&args.config)?;
     let base_table: toml::Table = toml::from_str(&base_text)?;
     let base_dir = args.config.parent();
+    let mut file_seed = None;
     let jobs = if let Some(path) = &args.sweep {
-        build_sweep_jobs(&base_table, base_dir, path)?
+        let sweep_file: SweepFile = toml::from_str(&std::fs::read_to_string(path)?)?;
+        file_seed = sweep_file.seed;
+        build_sweep_jobs(&base_table, base_dir, &sweep_file.sweep, None)?
     } else {
         build_catalog_jobs(&base_text, base_dir, args.catalog.as_deref().unwrap())?
     };
@@ -83,33 +68,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let results = run_jobs(&jobs, args.jobs);
-    write_results(&args.output, results)?;
+    // CLI wins over the sweep file's seed; either way it is a provenance stamp only —
+    // the engine replay is deterministic and consumes no randomness.
+    write_results(&args.output, results, args.seed.or(file_seed))?;
     println!("wrote results to {}", args.output.display());
     Ok(())
-}
-
-fn build_sweep_jobs(
-    base: &toml::Table,
-    base_dir: Option<&Path>,
-    path: &Path,
-) -> Result<Vec<Job>, Box<dyn std::error::Error>> {
-    let sweep_file: SweepFile = toml::from_str(&std::fs::read_to_string(path)?)?;
-    sweep_file
-        .sweep
-        .into_iter()
-        .map(|row| {
-            let mut table = base.clone();
-            for (key, value) in row.overrides {
-                table.insert(key, value);
-            }
-            let text = toml::to_string(&table)?;
-            let config = BacktestConfig::load_toml_text(&text, base_dir)?;
-            Ok(Job {
-                name: row.name,
-                config,
-            })
-        })
-        .collect()
 }
 
 fn build_catalog_jobs(
@@ -138,18 +101,20 @@ fn build_catalog_jobs(
         .collect()
 }
 
-fn run_jobs(jobs: &[Job], requested_workers: usize) -> Vec<JobResult> {
-    jobs.iter()
-        .zip(run_parallel(jobs, requested_workers, |job| &job.config))
-        .map(|(job, report)| JobResult {
-            name: job.name.clone(),
-            report,
-        })
-        .collect()
-}
-
-fn write_results(output: &Path, results: Vec<JobResult>) -> Result<(), Box<dyn std::error::Error>> {
-    let mut writer = csv::Writer::from_path(output)?;
+/// Write the results CSV. A configured seed is recorded as a `# seed = N` comment line
+/// ABOVE the header (provenance stamp only); without one the output is byte-identical to
+/// earlier versions.
+fn write_results(
+    output: &Path,
+    results: Vec<JobResult>,
+    seed: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut file = std::fs::File::create(output)?;
+    if let Some(seed) = seed {
+        use std::io::Write;
+        writeln!(file, "# seed = {seed}")?;
+    }
+    let mut writer = csv::Writer::from_writer(file);
     writer.write_record([
         "name",
         "status",
@@ -228,6 +193,27 @@ mod tests {
             std::env::temp_dir().join(format!("pallas-sweep-{}-{id}-{name}", std::process::id()));
         std::fs::write(&path, contents).unwrap();
         path
+    }
+
+    #[test]
+    fn seed_recorded() {
+        // A configured seed is stamped as a comment line above the CSV header; without
+        // one the header is the first line, byte-identical to earlier versions.
+        let seeded = temp_file("seeded.csv", "");
+        write_results(&seeded, Vec::new(), Some(7)).unwrap();
+        let text = std::fs::read_to_string(&seeded).unwrap();
+        assert!(text.starts_with("# seed = 7\nname,status,"), "{text}");
+        std::fs::remove_file(&seeded).unwrap();
+
+        let unseeded = temp_file("unseeded.csv", "");
+        write_results(&unseeded, Vec::new(), None).unwrap();
+        let text = std::fs::read_to_string(&unseeded).unwrap();
+        assert!(text.starts_with("name,status,"), "{text}");
+        std::fs::remove_file(&unseeded).unwrap();
+
+        // The sweep file's top-level seed parses; CLI precedence is applied in main.
+        let file: SweepFile = toml::from_str("seed = 11\n[[sweep]]\nname = \"a\"\n").unwrap();
+        assert_eq!(file.seed, Some(11));
     }
 
     #[test]

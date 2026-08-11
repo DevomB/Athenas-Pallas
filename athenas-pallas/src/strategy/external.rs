@@ -7,15 +7,16 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
-use crate::error::{Error, Result};
+use crate::events::ClientOrderId;
+use crate::events::{Error, Result};
 use crate::events::{Event, OrderIntent};
+use crate::instrument::InstrumentId;
 use crate::instrument::InstrumentMeta;
 use crate::strategy::protocol::{
-    intents_to_orders, snapshot_from, EventMsg, FinishMsg, InitMsg, InstrumentInfo, IntentsMsg,
-    ReadyMsg, ShutdownMsg, PROTOCOL_VERSION,
+    actions_to_commands, require_protocol_version, snapshot_from, EventMsg, FinishMsg, InitMsg,
+    InstrumentInfo, IntentsMsg, ReadyMsg, ShutdownMsg, PROTOCOL_VERSION,
 };
 use crate::strategy::{Strategy, StrategyContext, StrategyControl};
-use crate::types::{ClientOrderId, InstrumentId};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -32,6 +33,10 @@ pub struct ExternalStrategy {
     supports_finish: bool,
     diagnostics: serde_json::Map<String, serde_json::Value>,
     protocol_error: Option<Error>,
+    /// `[analytics]` policy when enabled: activates the `analytics_greeks` ctx block.
+    analytics: Option<crate::analytics::AnalyticsConfig>,
+    /// Last event instant seen, used to evaluate analytics on the `finish` snapshot.
+    last_event_ts: Option<time::OffsetDateTime>,
 }
 
 impl ExternalStrategy {
@@ -86,7 +91,16 @@ impl ExternalStrategy {
             supports_finish: false,
             diagnostics: serde_json::Map::new(),
             protocol_error: None,
+            analytics: None,
+            last_event_ts: None,
         })
+    }
+
+    /// Activate the `analytics_greeks` ctx block: each event/finish snapshot carries
+    /// per-option value and greeks when the policy's sourced inputs resolve at that
+    /// instant (reporting/strategy inputs only — never an execution input).
+    pub fn enable_analytics(&mut self, config: crate::analytics::AnalyticsConfig) {
+        self.analytics = config.enabled.then_some(config);
     }
 
     /// Initialize a strategy with one instrument and no custom parameters.
@@ -94,7 +108,7 @@ impl ExternalStrategy {
         &mut self,
         instrument: InstrumentId,
         meta: &InstrumentMeta,
-        balances: &std::collections::HashMap<crate::types::Asset, rust_decimal::Decimal>,
+        balances: &std::collections::HashMap<crate::instrument::Asset, rust_decimal::Decimal>,
         fee_bps: rust_decimal::Decimal,
     ) -> Result<()> {
         let instruments = std::collections::HashMap::from([(instrument.clone(), meta.clone())]);
@@ -112,7 +126,7 @@ impl ExternalStrategy {
         &mut self,
         instrument: InstrumentId,
         instruments: &std::collections::HashMap<InstrumentId, InstrumentMeta>,
-        balances: &std::collections::HashMap<crate::types::Asset, rust_decimal::Decimal>,
+        balances: &std::collections::HashMap<crate::instrument::Asset, rust_decimal::Decimal>,
         fee_bps: rust_decimal::Decimal,
         parameters: &std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<()> {
@@ -128,7 +142,7 @@ impl ExternalStrategy {
                 symbol: instrument.symbol.clone(),
                 base: meta.base.0.to_string(),
                 quote: meta.quote.0.to_string(),
-                asset_class: format!("{:?}", meta.asset_class).to_ascii_lowercase(),
+                asset_class: meta.asset_class.name().to_string(),
                 lot_size: meta.lot_size.map(|value| value.to_string()),
                 tick_size: meta.tick_size.map(|value| value.to_string()),
                 contract_multiplier: meta.contract_multiplier.map(|value| value.to_string()),
@@ -185,6 +199,7 @@ impl ExternalStrategy {
                 ready.msg
             )));
         }
+        require_protocol_version(&ready)?;
         self.supports_finish = ready
             .capabilities
             .iter()
@@ -220,16 +235,21 @@ impl ExternalStrategy {
     ) -> Result<Vec<OrderIntent>> {
         self.seq += 1;
         let seq = self.seq;
+        if let Some(ts) = event.timestamp() {
+            self.last_event_ts = Some(ts);
+        }
+        let mut snapshot = snapshot_from(
+            ctx.state,
+            &self.instrument,
+            self.fills_seen,
+            self.rejections_seen,
+        );
+        self.attach_analytics(ctx, &mut snapshot);
         let msg = EventMsg {
             msg: "event".into(),
             seq,
             event: event.clone(),
-            ctx: snapshot_from(
-                ctx.state,
-                &self.instrument,
-                self.fills_seen,
-                self.rejections_seen,
-            ),
+            ctx: snapshot,
         };
         let line = serde_json::to_string(&msg)
             .map_err(|e| Error::StrategyProtocol(format!("serialize event: {e}")))?;
@@ -242,19 +262,35 @@ impl ExternalStrategy {
         }
         self.seq += 1;
         let seq = self.seq;
+        let mut snapshot = snapshot_from(
+            ctx.state,
+            &self.instrument,
+            self.fills_seen,
+            self.rejections_seen,
+        );
+        self.attach_analytics(ctx, &mut snapshot);
         let msg = FinishMsg {
             msg: "finish".into(),
             seq,
-            ctx: snapshot_from(
-                ctx.state,
-                &self.instrument,
-                self.fills_seen,
-                self.rejections_seen,
-            ),
+            ctx: snapshot,
         };
         let line = serde_json::to_string(&msg)
             .map_err(|error| Error::StrategyProtocol(format!("serialize finish: {error}")))?;
         self.request_orders(ctx, seq, line)
+    }
+
+    /// Fill the reserved-then-activated `analytics_greeks` ctx block when the analytics
+    /// policy is enabled AND its sourced inputs resolve at the latest event instant; the
+    /// block is simply omitted otherwise (additive telemetry, never a defaulted number).
+    fn attach_analytics(
+        &self,
+        ctx: &StrategyContext,
+        snapshot: &mut crate::strategy::protocol::StrategySnapshot,
+    ) {
+        if let (Some(config), Some(ts)) = (&self.analytics, self.last_event_ts) {
+            snapshot.analytics_greeks =
+                crate::metrics::analytics_greeks_snapshot(ctx.state, config, ts);
+        }
     }
 
     fn request_orders(
@@ -304,7 +340,9 @@ impl ExternalStrategy {
             self.controls.push(StrategyControl::Flatten);
         }
         self.diagnostics.extend(parsed.diagnostics);
-        intents_to_orders(parsed.intents)
+        let actions = actions_to_commands(ctx.state, parsed.intents)?;
+        self.controls.extend(actions.controls);
+        Ok(actions.orders)
     }
 }
 
