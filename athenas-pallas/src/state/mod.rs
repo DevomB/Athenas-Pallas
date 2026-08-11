@@ -485,6 +485,7 @@ mod tests {
             simulation_model: None,
             fee_schedule: None,
             participation_model: None,
+            leg_group: None,
         });
         st.apply_account(&AccountEvent::Fill {
             order_id: OrderId::new_v4(),
@@ -500,6 +501,7 @@ mod tests {
             simulation_model: None,
             fee_schedule: None,
             participation_model: None,
+            leg_group: None,
         });
         assert_eq!(st.position_qty(&i), Decimal::new(5, 2));
         assert_eq!(st.strategy_position_qty(&i, &sid_a), Decimal::new(1, 1));

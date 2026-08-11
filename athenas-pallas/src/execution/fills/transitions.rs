@@ -38,6 +38,7 @@ impl FillEngine {
             time_in_force: intent.time_in_force,
             reduce_only: intent.reduce_only,
             replaces: None,
+            leg_group: intent.leg_group.clone(),
             placed_at,
         }
     }
@@ -66,6 +67,7 @@ impl FillEngine {
             time_in_force: o.time_in_force,
             reduce_only: o.reduce_only,
             replaces: o.replaces.clone(),
+            leg_group: o.leg_group.clone(),
             placed_at: o.placed_at,
         }
     }
@@ -133,6 +135,7 @@ impl FillEngine {
             simulation_model: simulation_model.map(str::to_owned),
             fee_schedule: Some(self.fee_schedule.name().to_owned()),
             participation_model: Some(self.cfg.participation.name().to_owned()),
+            leg_group: filled.leg_group.clone(),
         });
         if self.oco_cancellation_due(filled.status) {
             self.push_oco_cancellations(state, &filled, &mut evs);
@@ -246,6 +249,8 @@ mod tests {
                 time_in_force: Default::default(),
                 reduce_only: false,
                 strategy_id: None,
+                leg_group: None,
+                net_limit: None,
             };
             for event in gateway.place_limit_sync(&state, &intent).unwrap() {
                 state.apply_account(&event);
@@ -304,6 +309,8 @@ mod tests {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         };
         let fill = gw
             .place_market_sync(&state, &intent)

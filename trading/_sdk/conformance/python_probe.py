@@ -96,6 +96,7 @@ def on_event(ctx: Ctx, event: dict) -> dict:
         strategy_id="conformance",
         client_order_id="probe-1",
         oco_group="bracket-1",
+        leg_group="probe-legs",
     )
     return {
         "intents": [

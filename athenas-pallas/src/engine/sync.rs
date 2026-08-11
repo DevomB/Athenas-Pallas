@@ -2,7 +2,7 @@
 
 use super::commands::{
     apply_account_events, apply_control_sync, process_controls_sync, process_intents_sync,
-    record_rejection,
+    record_rejection, reject_failed_leg_groups,
 };
 use crate::engine::risk::RiskEngine;
 use crate::events::Result;
@@ -104,6 +104,7 @@ where
     let mut controls = Vec::new();
     strategy.drain_controls(&mut controls);
     process_controls_sync(state, exec, risk, &mut controls)?;
+    reject_failed_leg_groups(state, risk, intents);
     process_intents_sync(state, risk, exec, intents);
 
     Ok(())
@@ -242,6 +243,9 @@ fn collect_intents_sync<S: Strategy, E: SyncExecutionGateway>(
     let mut controls = Vec::new();
     strategy.drain_controls(&mut controls);
     process_controls_sync(state, exec, risk, &mut controls)?;
+    // Judge leg groups whole at submission, before the latency queue splits legs across
+    // their instruments' bars.
+    reject_failed_leg_groups(state, risk, scratch);
     for intent in scratch.drain(..) {
         if let Err(error) = risk.validate(state, &intent) {
             warn!(target: "athenas_pallas::engine", "risk: {error}");
@@ -294,6 +298,7 @@ pub(crate) fn finalize_strategy_sync<S: Strategy>(
     let ctx = StrategyContext { now, state };
     intents.clear();
     strategy.on_finish(&ctx, intents);
+    reject_failed_leg_groups(state, risk, intents);
     process_intents_sync(state, risk, exec, intents);
     let mut controls = Vec::new();
     strategy.drain_controls(&mut controls);

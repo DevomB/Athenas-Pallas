@@ -37,6 +37,7 @@ impl GlobalState {
             time_in_force,
             reduce_only,
             replaces,
+            leg_group,
             placed_at,
         } = event
         else {
@@ -58,24 +59,19 @@ impl GlobalState {
             time_in_force: *time_in_force,
             reduce_only: *reduce_only,
             replaces: replaces.clone(),
+            leg_group: leg_group.clone(),
             placed_at: *placed_at,
         });
     }
 
     fn apply_fill(&mut self, event: &AccountEvent) {
         let AccountEvent::Fill {
-            order_id,
             instrument,
             side,
             price,
             qty,
-            fee,
-            client_order_id,
-            oco_group,
             strategy_id,
             simulation_model,
-            fee_schedule,
-            participation_model,
             ..
         } = event
         else {
@@ -118,29 +114,55 @@ impl GlobalState {
         if simulation_model.as_deref() == Some(crate::book::VOID_POSITION_SIMULATION_MODEL) {
             self.consume_displayed_l3(ix, *side, *qty);
         }
-        if let Some(ts) = self.last_event_ts {
-            let contract_multiplier = self
-                .registry
-                .meta(InstrumentIndex(ix))
-                .and_then(|meta| meta.contract_multiplier)
-                .map(|value| value.to_string());
-            self.fill_log.push(FillRecord {
-                ts,
-                order_id: order_id.clone(),
-                instrument: instrument.clone(),
-                side: *side,
-                qty: qty.to_string(),
-                price: price.to_string(),
-                fee: fee.to_string(),
-                contract_multiplier,
-                simulation_model: simulation_model.clone(),
-                fee_schedule: fee_schedule.clone(),
-                participation_model: participation_model.clone(),
-                client_order_id: client_order_id.clone(),
-                oco_group: oco_group.clone(),
-                strategy_id: strategy_id.clone(),
-            });
-        }
+        self.push_fill_record(ix, event);
+    }
+
+    /// Append the blotter row for one fill event (skipped before the first market event).
+    fn push_fill_record(&mut self, ix: usize, event: &AccountEvent) {
+        let (
+            AccountEvent::Fill {
+                order_id,
+                instrument,
+                side,
+                price,
+                qty,
+                fee,
+                client_order_id,
+                oco_group,
+                strategy_id,
+                simulation_model,
+                fee_schedule,
+                participation_model,
+                leg_group,
+                ..
+            },
+            Some(ts),
+        ) = (event, self.last_event_ts)
+        else {
+            return;
+        };
+        let contract_multiplier = self
+            .registry
+            .meta(InstrumentIndex(ix))
+            .and_then(|meta| meta.contract_multiplier)
+            .map(|value| value.to_string());
+        self.fill_log.push(FillRecord {
+            ts,
+            order_id: order_id.clone(),
+            instrument: instrument.clone(),
+            side: *side,
+            qty: qty.to_string(),
+            price: price.to_string(),
+            fee: fee.to_string(),
+            contract_multiplier,
+            simulation_model: simulation_model.clone(),
+            fee_schedule: fee_schedule.clone(),
+            participation_model: participation_model.clone(),
+            client_order_id: client_order_id.clone(),
+            oco_group: oco_group.clone(),
+            strategy_id: strategy_id.clone(),
+            leg_group: leg_group.clone(),
+        });
     }
 
     /// Subtract filled size from the resting MBP-10/L2 snapshot until the next book event.
@@ -259,6 +281,7 @@ mod tests {
             simulation_model: None,
             fee_schedule: None,
             participation_model: None,
+            leg_group: None,
         });
         state.apply_account(&AccountEvent::Fill {
             order_id: OrderId::new_v4(),
@@ -274,6 +297,7 @@ mod tests {
             simulation_model: None,
             fee_schedule: None,
             participation_model: None,
+            leg_group: None,
         });
 
         assert_eq!(state.position_qty(&instrument), Decimal::new(5, 2));

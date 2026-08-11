@@ -9,7 +9,10 @@ use crate::instrument::pricing::{
     apply_perp_funding, bond_coupon_cash, maintenance_margin_required,
 };
 use crate::instrument::{AssetClass, InstrumentId, InstrumentMeta};
-use crate::state::options::{apply_scheduled_assignments, settle_option_at_expiry, SettledClose};
+use crate::state::options::{
+    apply_scheduled_assignments, liquidate_short_option_maintenance, settle_option_at_expiry,
+    SettledClose,
+};
 use crate::state::{BorrowEventKind, CashFlowKind, CashFlowRecord, GlobalState};
 
 /// Default 8h perpetual funding rate when not configured on meta (0.01%).
@@ -55,6 +58,9 @@ pub fn apply_bar_lifecycle(state: &mut GlobalState, ts: OffsetDateTime, options:
             continue;
         }
         apply_scheduled_cash_flow(state, ts, ix, &meta, mid, position);
+    }
+    if let Some(model) = &options.short_margin {
+        liquidate_short_option_maintenance(state, ts, model);
     }
 }
 
@@ -230,6 +236,7 @@ fn force_cover_short(state: &mut GlobalState, ts: OffsetDateTime, ix: usize) {
         simulation_model: Some(SHORT_LIQUIDATION_SIMULATION_MODEL.into()),
         fee_schedule: None,
         participation_model: None,
+        leg_group: None,
     });
     state.apply_balance_delta(&meta.base, qty);
     state.apply_balance_delta(&meta.quote, -(mid * qty));

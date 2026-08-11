@@ -36,3 +36,34 @@ slow_window = 20
 # asset_class = "equity"
 # data = "data/SECOND_1d.csv"
 # data_format = "ohlcv"
+
+# Listed option row (every economic field explicit; nothing inferred from symbols).
+# The exact expiry instant comes from expiry_ts, or date-only expiry + expiry_time_utc:
+# [[instruments]]
+# exchange = "test"
+# symbol = "SPY_C500"
+# asset_class = "option"
+# contract_multiplier = "100"
+# option_kind = "call"
+# option_strike = "500"
+# option_underlying = "test:SPY"
+# option_exercise_style = "european"       # or "american"
+# option_settlement = "physical"           # or "cash"
+# option_deliverable_qty = "100"           # required iff physical
+# option_premium_currency = "USD"          # must equal the option row's quote asset
+# option_auto_exercise_threshold = "0.01"  # intrinsic per unit below which it expires worthless
+# expiry_ts = "2024-06-21T20:00:00Z"       # or: expiry = "2024-06-21" + expiry_time_utc = "20:00:00"
+# data = "data/SPY_C500_1d.csv"
+# data_format = "ohlcv"
+
+# Listed-option run policies:
+# [options]
+# exercise_shortfall = "cash_settle_intrinsic"           # named physical-delivery fallback
+# short_margin_model = "premium_plus_pct_underlying"     # omit = short options rejected
+# short_margin_a = "0.20"
+# short_margin_b = "0.10"
+# multi_leg = "legs_sequential_same_bar"                 # or "all_or_none_net_debit"
+# [[options.assignments]]                                # explicit early assignment (American shorts)
+# instrument = "test:SPY_C500"
+# date = "2024-06-10"
+# qty = "1"

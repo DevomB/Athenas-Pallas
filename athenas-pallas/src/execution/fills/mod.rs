@@ -40,6 +40,9 @@ pub struct PaperConfig {
     /// Equity short-selling policy (disabled by default; see
     /// [`crate::execution::ShortSellingPolicy`]).
     pub short_selling: super::ShortSellingPolicy,
+    /// Listed-option run policies (short-option margin, multi-leg; see
+    /// [`crate::execution::OptionsPolicy`]).
+    pub options: super::OptionsPolicy,
 }
 
 impl std::fmt::Debug for PaperConfig {
@@ -80,6 +83,7 @@ impl Default for PaperConfig {
             participation: ParticipationModel::Unlimited,
             oco_trigger: OcoTrigger::FullFill,
             short_selling: super::ShortSellingPolicy::default(),
+            options: super::OptionsPolicy::default(),
         }
     }
 }

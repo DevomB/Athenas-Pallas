@@ -17,7 +17,7 @@ use super::lifecycle::{
 use super::merge::merge_sources_iter;
 use super::report::{
     finalize_report, report_costs, report_data, report_final_positions, report_pending_orders,
-    BacktestParameters, BacktestReport, ReportDetails, ShortSellingReport,
+    BacktestParameters, BacktestReport, OptionsReport, ReportDetails, ShortSellingReport,
 };
 use super::source_loader::{load_all_sources, load_source, resolve_format};
 use crate::engine::risk::{
@@ -518,6 +518,8 @@ impl<'a> ReplayRun<'a> {
                     time_in_force: TimeInForce::Gtc,
                     reduce_only: false,
                     strategy_id: None,
+                    leg_group: None,
+                    net_limit: None,
                 },
             ));
         }
@@ -633,6 +635,7 @@ impl<'a> ReplayRun<'a> {
             &fills,
             self.corp_actions.settlements(),
         );
+        let options = options_report(self.cfg, &self.state, &fills);
         let deferred: Vec<OrderIntent> =
             self.pending_bar_intents.iter().flatten().cloned().collect();
         let details = ReportDetails {
@@ -659,6 +662,7 @@ impl<'a> ReplayRun<'a> {
             roll_ledger: self.roll_ledger.clone(),
             cash_flows: self.state.cash_flows.records().to_vec(),
             short_selling,
+            options,
         };
         finalize_report(
             self.cfg,
@@ -717,6 +721,65 @@ fn short_selling_report(
     })
 }
 
+/// Build the `options` report section: margin model plus parameters, settlement decision
+/// counts and records, multi-leg policy, and the leg groups seen on fills. `None` (omitted
+/// from the report) when no option rows are registered.
+fn options_report(
+    cfg: &BacktestConfig,
+    state: &GlobalState,
+    fills: &[crate::events::FillRecord],
+) -> Option<OptionsReport> {
+    use crate::state::OptionEventKind;
+    let has_options = state
+        .registry
+        .iter()
+        .any(|(_, _, meta)| meta.asset_class == crate::instrument::AssetClass::Option);
+    if !has_options {
+        return None;
+    }
+    let count = |kind: OptionEventKind| {
+        state
+            .options
+            .events
+            .iter()
+            .filter(|event| event.kind == kind)
+            .count()
+    };
+    let mut leg_groups: Vec<String> = Vec::new();
+    for fill in fills {
+        if let Some(group) = &fill.leg_group {
+            if !leg_groups.iter().any(|seen| seen == group) {
+                leg_groups.push(group.clone());
+            }
+        }
+    }
+    let short_option_liquidations = fills
+        .iter()
+        .filter(|fill| {
+            fill.simulation_model.as_deref()
+                == Some(crate::state::options::SHORT_OPTION_LIQUIDATION_SIMULATION_MODEL)
+        })
+        .count();
+    Some(OptionsReport {
+        short_margin_model: cfg
+            .options
+            .short_margin
+            .map(|model| model.name().to_owned()),
+        short_margin_a: cfg.options.short_margin.map(|model| model.a().to_string()),
+        short_margin_b: cfg.options.short_margin.map(|model| model.b().to_string()),
+        exercise_shortfall: cfg.options.exercise_shortfall.name().to_owned(),
+        multi_leg: cfg.options.multi_leg.name().to_owned(),
+        exercises: count(OptionEventKind::Exercise),
+        assignments: count(OptionEventKind::Assignment),
+        worthless_expiries: count(OptionEventKind::WorthlessExpiry),
+        early_exercises: count(OptionEventKind::EarlyExercise),
+        scheduled_assignments: count(OptionEventKind::ScheduledAssignment),
+        short_option_liquidations,
+        events: state.options.events.clone(),
+        leg_groups,
+    })
+}
+
 /// Reject order-lifecycle policies whose prerequisites are missing.
 fn validate_order_policies(cfg: &BacktestConfig) -> crate::Result<()> {
     if cfg.day_expiry == DayExpiryMode::DaySession && cfg.session_filter.is_none() {
@@ -769,6 +832,7 @@ fn paper_config_from_backtest(cfg: &BacktestConfig) -> crate::Result<PaperConfig
         participation,
         oco_trigger: cfg.oco_trigger,
         short_selling: cfg.short_selling.clone(),
+        options: cfg.options.clone(),
         ..PaperConfig::default()
     })
 }
@@ -831,7 +895,7 @@ fn configure_risk(
         state.daily_risk_quote = Some(quote.clone());
         risk = risk.with_max_daily_loss(MaxDailyLossQuote { quote, max_loss });
     }
-    risk
+    risk.with_multi_leg(cfg.options.multi_leg)
 }
 
 fn load_bar_series(cfg: &BacktestConfig, format: DataFormat) -> crate::Result<Option<BarSeries>> {

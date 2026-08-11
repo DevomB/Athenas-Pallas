@@ -64,6 +64,10 @@ struct Intent {
     /// "gtc" (default), "day", "ioc", or "fok".
     std::string time_in_force = "gtc";
     bool reduce_only = false;
+    /// Multi-leg structure id shared by sibling legs (per-leg fills).
+    std::optional<std::string> leg_group;
+    /// Net-debit cap for the leg group under all_or_none_net_debit (requires leg_group).
+    std::optional<std::string> net_limit;
 };
 
 /// `kind: cancel` intent targeting exactly one of the engine or client order id.
@@ -401,6 +405,8 @@ inline void write_response(
         if (intent.reduce_only) {
             std::cout << ",\"reduce_only\":true";
         }
+        detail::write_optional_string_member(std::cout, "leg_group", intent.leg_group);
+        detail::write_optional_string_member(std::cout, "net_limit", intent.net_limit);
         std::cout << '}';
     }
     for (const auto& cancel : response.cancels) {

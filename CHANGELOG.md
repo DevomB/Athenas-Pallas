@@ -4,6 +4,30 @@
 
 ### Added
 
+- Short-option margin, covered/secured structures, and NAMED multi-leg policies. The margin
+  regime is now a three-way split (`Cash` | `FuturesStyle` | `PremiumStyle`): options keep
+  premium cash-regime settlement, but sells beyond inventory require the configured
+  `[options] short_margin_model = "premium_plus_pct_underlying"` (simplified broker-style,
+  NOT regulation-exact: initial = premium + `max(a x U x mult - OTM_amount, b x U x mult)`
+  per contract, explicit `short_margin_a`/`short_margin_b` defaulting 0.20/0.10; missing
+  model keeps short options REJECTED, fail closed). Maintenance = the same formula
+  recomputed at current marks; breaches force-cover through the fill path
+  (`short_option_liquidation`, ordered `largest_shortfall_first`). Deterministic structural
+  collateral (greedy, registry order, no double-cover): covered calls reserve the
+  deliverable underlying (`covered_underlying`; reserved shares cannot be sold out from
+  under the call), cash-secured puts restrict `strike x deliverable x contracts` of free
+  cash the way P2 restricted proceeds work (`cash_secured_strike`; cash stays in balances,
+  buying power shrinks), and defined-risk verticals (same underlying + expiry + kind) carry
+  `max_loss_of_structure` = strike-diff x mult x qty. Multi-leg `leg_group` is ACTIVATED on
+  v3 order intents (plus optional `net_limit`): `multi_leg = "legs_sequential_same_bar"`
+  (default; per-leg fills/fees, group id stamped on every `FillRecord`) or
+  `"all_or_none_net_debit"` (whole-group pre-check at submission: every leg marked and net
+  debit within the smallest declared `net_limit`, else ALL legs rejected with one record per
+  leg) — never a synthetic combined instrument. Reports gain a skip-if-absent `options`
+  section (margin model + params, exercise/assignment/worthless counts and records,
+  multi-leg policy, leg groups seen); SDK `order_intent` helpers accept
+  `leg_group`/`net_limit` and both conformance probes carry a multi-leg case.
+
 - Executable listed options: exercise, assignment, worthless expiry, and cash/physical
   settlement. Expiry settlement keys off the exact `expiry_ts` instant (first event at or
   after it) instead of a date compare, and orders on expired option rows are rejected at

@@ -220,6 +220,7 @@ pub struct RiskEngine {
     checks: std::sync::Arc<Vec<Box<dyn RiskCheck + Send + Sync>>>,
     max_positions: Vec<MaxPositionSize>,
     max_daily_loss: Option<MaxDailyLossQuote>,
+    multi_leg: crate::execution::MultiLegPolicy,
 }
 
 impl Default for RiskEngine {
@@ -239,6 +240,7 @@ impl RiskEngine {
             checks: std::sync::Arc::new(checks),
             max_positions: Vec::new(),
             max_daily_loss: None,
+            multi_leg: crate::execution::MultiLegPolicy::default(),
         }
     }
 
@@ -252,6 +254,54 @@ impl RiskEngine {
     pub fn with_max_daily_loss(mut self, rule: MaxDailyLossQuote) -> Self {
         self.max_daily_loss = Some(rule);
         self
+    }
+
+    /// Set the multi-leg execution policy applied to `leg_group` intent batches.
+    pub fn with_multi_leg(mut self, policy: crate::execution::MultiLegPolicy) -> Self {
+        self.multi_leg = policy;
+        self
+    }
+
+    /// Pre-check every `leg_group` in one submitted batch under the configured policy,
+    /// returning failed groups with reasons (first-seen order).
+    ///
+    /// `legs_sequential_same_bar` never fails a group (each leg fills independently at
+    /// its own market). `all_or_none_net_debit` requires every leg to carry a current
+    /// mark and the group's net debit at those marks to fit within the smallest
+    /// `net_limit` any leg declares; a failed group rejects ALL of its legs.
+    pub fn failed_leg_groups(
+        &self,
+        state: &GlobalState,
+        intents: &[OrderIntent],
+    ) -> Vec<(String, String)> {
+        match self.multi_leg {
+            crate::execution::MultiLegPolicy::LegsSequentialSameBar => Vec::new(),
+            crate::execution::MultiLegPolicy::AllOrNoneNetDebit => {
+                let mut groups: Vec<(&str, Vec<&OrderIntent>)> = Vec::new();
+                for intent in intents {
+                    let Some(group) = intent.leg_group.as_deref() else {
+                        continue;
+                    };
+                    match groups.iter_mut().find(|(name, _)| *name == group) {
+                        Some((_, legs)) => legs.push(intent),
+                        None => groups.push((group, vec![intent])),
+                    }
+                }
+                groups
+                    .into_iter()
+                    .filter_map(|(group, legs)| {
+                        net_debit_precheck(state, &legs)
+                            .err()
+                            .map(|reason| (group.to_owned(), reason))
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Named multi-leg policy applied to `leg_group` batches.
+    pub fn multi_leg(&self) -> crate::execution::MultiLegPolicy {
+        self.multi_leg
     }
 
     /// Validate an order intent against all configured rules.
@@ -268,6 +318,51 @@ impl RiskEngine {
         }
         Ok(())
     }
+}
+
+/// `all_or_none_net_debit` group pre-check: every leg fillable at current marks and the
+/// net debit (buys minus sells at mark x qty x class multiplier) within the smallest
+/// declared `net_limit`.
+fn net_debit_precheck(
+    state: &GlobalState,
+    legs: &[&OrderIntent],
+) -> std::result::Result<(), String> {
+    let mut net_debit = Decimal::ZERO;
+    let mut limit: Option<Decimal> = None;
+    for leg in legs {
+        let Some(mark) = state.mid_or_last(&leg.instrument) else {
+            return Err(format!(
+                "all_or_none_net_debit: leg {} has no current mark",
+                leg.instrument
+            ));
+        };
+        let multiplier = state
+            .registry
+            .meta_by_id(&leg.instrument)
+            .and_then(|meta| match meta.asset_class {
+                crate::instrument::AssetClass::Future
+                | crate::instrument::AssetClass::Perpetual
+                | crate::instrument::AssetClass::Option => meta.contract_multiplier,
+                _ => None,
+            })
+            .unwrap_or(Decimal::ONE);
+        let notional = mark * leg.qty * multiplier;
+        match leg.side {
+            crate::events::Side::Buy => net_debit += notional,
+            crate::events::Side::Sell => net_debit -= notional,
+        }
+        if let Some(leg_limit) = leg.net_limit {
+            limit = Some(limit.map_or(leg_limit, |current| current.min(leg_limit)));
+        }
+    }
+    if let Some(limit) = limit {
+        if net_debit > limit {
+            return Err(format!(
+                "all_or_none_net_debit: net debit {net_debit} exceeds net_limit {limit}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -307,6 +402,8 @@ mod tests {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         };
         assert!(rule.check(&st, &intent).is_err());
     }
@@ -337,6 +434,8 @@ mod tests {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         };
         assert!(pause.check(&st, &intent).is_err());
         intent.source = OrderIntentSource::Flatten;
@@ -370,6 +469,8 @@ mod tests {
             strategy_id: None,
             time_in_force: crate::events::TimeInForce::Gtc,
             reduce_only: true,
+            leg_group: None,
+            net_limit: None,
         };
         // Closing the whole long is allowed; one more unit would flip the position.
         assert!(check.check(&st, &intent).is_ok());
@@ -414,6 +515,7 @@ mod tests {
             reduce_only: true,
             replaces: None,
             placed_at: time::OffsetDateTime::UNIX_EPOCH,
+            leg_group: None,
         });
 
         let check = ReduceOnlyCheck;
@@ -430,6 +532,8 @@ mod tests {
             strategy_id: None,
             time_in_force: crate::events::TimeInForce::Gtc,
             reduce_only: true,
+            leg_group: None,
+            net_limit: None,
         };
         // 10 long - 6 working reduce-only = 4 closable.
         assert!(check.check(&st, &intent).is_ok());
@@ -471,6 +575,8 @@ mod tests {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         };
         assert!(rule.check(&st, &intent).is_err());
 

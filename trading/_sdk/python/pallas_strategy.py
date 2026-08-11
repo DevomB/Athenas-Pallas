@@ -100,11 +100,18 @@ def order_intent(
     strategy_id: Optional[str] = None,
     client_order_id: Optional[str] = None,
     oco_group: Optional[str] = None,
+    leg_group: Optional[str] = None,
+    net_limit: Optional[str] = None,
 ) -> dict:
     """Order-placement intent; optional fields are omitted when left at their defaults.
 
     ``time_in_force`` is ``"gtc"`` (default), ``"day"``, ``"ioc"``, or ``"fok"``.
+    ``leg_group`` marks multi-leg structure siblings (per-leg fills; the engine's
+    ``multi_leg`` policy governs execution); ``net_limit`` caps the group's net debit
+    under ``all_or_none_net_debit`` and requires ``leg_group``.
     """
+    if net_limit is not None and leg_group is None:
+        raise ValueError("net_limit requires a leg_group")
     if time_in_force not in ("gtc", "day", "ioc", "fok"):
         raise ValueError(f"invalid time_in_force {time_in_force!r}")
     intent: dict = {
@@ -127,6 +134,10 @@ def order_intent(
         intent["client_order_id"] = client_order_id
     if oco_group is not None:
         intent["oco_group"] = oco_group
+    if leg_group is not None:
+        intent["leg_group"] = leg_group
+    if net_limit is not None:
+        intent["net_limit"] = net_limit
     return intent
 
 

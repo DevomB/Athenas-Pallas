@@ -280,6 +280,8 @@ fn market_buy(instrument: InstrumentId) -> OrderIntent {
         time_in_force: Default::default(),
         reduce_only: false,
         strategy_id: None,
+        leg_group: None,
+        net_limit: None,
     }
 }
 

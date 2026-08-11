@@ -163,7 +163,8 @@
         "side": "Buy",
         "stop_price": "40000",
         "strategy_id": "conformance",
-        "time_in_force": "day"
+        "time_in_force": "day",
+        "leg_group": "probe-legs"
       },
       {
         "client_order_id": "stale-2",

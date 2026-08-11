@@ -63,6 +63,9 @@ pub enum AccountEvent {
         /// Predecessor canceled by the cancel/replace that created this order.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replaces: Option<OrderId>,
+        /// Multi-leg structure id copied from the originating intent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leg_group: Option<String>,
         /// Replay time when the order was accepted (drives Day expiry).
         #[serde(
             default = "super::order::placed_at_epoch",
@@ -104,6 +107,9 @@ pub enum AccountEvent {
         /// Named participation model applied to this fill (e.g. `unlimited`, `max_bar_participation`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         participation_model: Option<String>,
+        /// Multi-leg structure id copied from the originating order (fill attribution).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leg_group: Option<String>,
     },
     /// Risk or execution rejection retained for strategy feedback and reporting.
     Rejection(RejectionRecord),
@@ -175,4 +181,7 @@ pub struct FillRecord {
     /// Sub-strategy attribution when the originating order carried a [`StrategyId`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy_id: Option<StrategyId>,
+    /// Multi-leg structure id shared by sibling legs, when the order carried one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leg_group: Option<String>,
 }

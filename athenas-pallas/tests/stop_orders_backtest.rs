@@ -50,6 +50,8 @@ impl Strategy for FirstBarMarket {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         });
     }
 
@@ -81,6 +83,8 @@ impl Strategy for StopTestStrategy {
                 time_in_force: Default::default(),
                 reduce_only: false,
                 strategy_id: None,
+                leg_group: None,
+                net_limit: None,
             });
         }
     }

@@ -174,6 +174,9 @@ pub struct OpenOrder {
     /// Predecessor canceled by the cancel/replace that created this order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<OrderId>,
+    /// Multi-leg structure id copied from the originating intent (fill attribution).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leg_group: Option<String>,
     /// Replay time when the order was accepted (drives Day expiry).
     #[serde(default = "placed_at_epoch", with = "super::rfc3339_compat")]
     pub placed_at: OffsetDateTime,

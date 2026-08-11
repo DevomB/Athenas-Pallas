@@ -186,9 +186,15 @@ pub struct IntentJson {
     #[serde(default)]
     pub reduce_only: bool,
 
-    /// RESERVED for the options phase (multi-leg grouping); parsed but rejected when set.
+    /// Multi-leg structure id shared by sibling legs (ACTIVE; formerly reserved). Stamped
+    /// on fills for attribution and consumed by the configured `multi_leg` policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leg_group: Option<String>,
+
+    /// Optional net-debit cap for the leg group under `all_or_none_net_debit` (quote
+    /// units at current marks; the smallest cap across a group's legs applies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_limit: Option<String>,
 }
 
 /// `cancel` intent: target exactly one of the engine order id or the client order id.
@@ -533,6 +539,8 @@ fn replace_to_control(
         time_in_force: target.time_in_force,
         reduce_only: target.reduce_only,
         strategy_id: target.strategy_id.clone(),
+        leg_group: target.leg_group.clone(),
+        net_limit: None,
     };
     Ok(StrategyControl::ReplaceOrder(target.id, intent))
 }
@@ -582,14 +590,14 @@ fn intent_to_order(intent: IntentJson) -> crate::Result<OrderIntent> {
         return Err(crate::events::Error::Invalid("qty must be positive".into()));
     }
 
-    if intent.leg_group.is_some() {
-        return Err(crate::events::Error::Invalid(
-            "leg_group is reserved for the options phase and not yet supported".into(),
-        ));
-    }
-
     let price = parse_optional_decimal(intent.price.as_deref(), "price")?;
     let stop_price = parse_optional_decimal(intent.stop_price.as_deref(), "stop_price")?;
+    let net_limit = parse_optional_decimal(intent.net_limit.as_deref(), "net_limit")?;
+    if net_limit.is_some() && intent.leg_group.is_none() {
+        return Err(crate::events::Error::Invalid(
+            "net_limit requires a leg_group".into(),
+        ));
+    }
 
     Ok(OrderIntent {
         instrument: intent.instrument,
@@ -604,6 +612,8 @@ fn intent_to_order(intent: IntentJson) -> crate::Result<OrderIntent> {
         time_in_force: intent.time_in_force,
         reduce_only: intent.reduce_only,
         strategy_id: intent.strategy_id.map(StrategyId::new),
+        leg_group: intent.leg_group,
+        net_limit,
     })
 }
 
@@ -649,6 +659,8 @@ mod tests {
             reduce_only: false,
 
             leg_group: None,
+
+            net_limit: None,
         }
     }
 
@@ -681,6 +693,7 @@ mod tests {
             reduce_only: true,
             replaces: None,
             placed_at: time::OffsetDateTime::UNIX_EPOCH,
+            leg_group: None,
         });
         (state, order_id)
     }
@@ -764,11 +777,20 @@ mod tests {
     }
 
     #[test]
-    fn reserved_leg_group_rejected_and_exercise_maps_to_control() {
+    fn activated_leg_group_and_exercise_map_through() {
+        // leg_group is ACTIVE (formerly reserved): it parses onto the order intent.
         let mut intent = sample_intent();
         intent.leg_group = Some("condor-1".into());
-        let error = intents_to_orders(vec![intent]).unwrap_err().to_string();
-        assert!(error.contains("leg_group is reserved"), "{error}");
+        intent.net_limit = Some("125".into());
+        let orders = intents_to_orders(vec![intent]).unwrap();
+        assert_eq!(orders[0].leg_group.as_deref(), Some("condor-1"));
+        assert_eq!(orders[0].net_limit, Some(Decimal::from(125u64)));
+
+        // A net_limit without a leg_group is dead configuration and fails closed.
+        let mut dangling = sample_intent();
+        dangling.net_limit = Some("125".into());
+        let error = intents_to_orders(vec![dangling]).unwrap_err().to_string();
+        assert!(error.contains("net_limit requires a leg_group"), "{error}");
 
         let (state, _) = state_with_resting_limit();
         let exercise: ActionJson = serde_json::from_str(

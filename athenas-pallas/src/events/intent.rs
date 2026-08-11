@@ -60,4 +60,14 @@ pub struct OrderIntent {
     /// [`crate::engine::risk::ReduceOnlyCheck`]).
     #[serde(default)]
     pub reduce_only: bool,
+    /// Multi-leg structure id shared by sibling legs; stamped onto fills for attribution
+    /// and consumed by the configured multi-leg policy. Legs always account per-leg —
+    /// there is no synthetic combined instrument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leg_group: Option<String>,
+    /// Optional net-debit cap for the whole leg group under the
+    /// `all_or_none_net_debit` policy (quote units at current marks; the smallest cap
+    /// across a group's legs applies). Ignored by `legs_sequential_same_bar`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_limit: Option<Decimal>,
 }

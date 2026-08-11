@@ -39,6 +39,8 @@ pub const AMERICAN_CASH_INTRINSIC_MODEL: &str = "american_cash_intrinsic";
 pub const EXERCISE_SHORTFALL_CASH_SETTLE_MODEL: &str = "cash_settle_intrinsic";
 /// Decision model recorded on worthless expiries (intrinsic below the explicit threshold).
 pub const WORTHLESS_DECISION_MODEL: &str = "intrinsic_below_threshold";
+/// Blotter model for maintenance-breach forced covers of short options.
+pub const SHORT_OPTION_LIQUIDATION_SIMULATION_MODEL: &str = "short_option_liquidation";
 
 /// Why an option ledger event was recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -508,6 +510,7 @@ fn deliver_underlying(
         simulation_model: Some(simulation_model.into()),
         fee_schedule: None,
         participation_model: None,
+        leg_group: None,
     });
     let signed = match side {
         Side::Buy => qty,
@@ -547,6 +550,287 @@ fn close_and_record(
         settlement: row.settlement.name(),
         model,
     });
+}
+
+/// Deterministic collateral snapshot for every shorted option row.
+///
+/// Structures are recognized greedily in registry order so no unit of collateral ever
+/// double-covers: defined-risk verticals consume long option availability
+/// (`max_loss_of_structure`), covered calls reserve underlying inventory
+/// (`covered_underlying`), cash-secured puts restrict free quote cash
+/// (`cash_secured_strike`; the cash stays in balances — the reservation only reduces
+/// buying power, mirroring the equity-short restricted-proceeds mechanics), and any naked
+/// remainder carries the configured `premium_plus_pct_underlying` margin.
+#[derive(Debug, Default)]
+pub(crate) struct OptionCollateral {
+    /// Margin required per registry row (`None` = a naked short with no underlying mark).
+    pub margin_by_row: Vec<Option<Decimal>>,
+    /// Total margin across priceable rows, per quote asset.
+    pub margin_total: rustc_hash::FxHashMap<crate::instrument::Asset, Decimal>,
+    /// Free cash restricted by cash-secured puts, per quote asset.
+    pub reserved_cash: rustc_hash::FxHashMap<crate::instrument::Asset, Decimal>,
+    /// Underlying base units reserved by covered calls, per underlying registry row.
+    pub reserved_underlying: rustc_hash::FxHashMap<usize, Decimal>,
+}
+
+impl OptionCollateral {
+    /// Margin + restricted cash charged against `quote` buying power.
+    pub(crate) fn charged_against(&self, quote: &crate::instrument::Asset) -> Decimal {
+        self.margin_total
+            .get(quote)
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+            + self
+                .reserved_cash
+                .get(quote)
+                .copied()
+                .unwrap_or(Decimal::ZERO)
+    }
+
+    /// Underlying base units reserved on a registry row.
+    pub(crate) fn reserved_underlying_qty(&self, ix: usize) -> Decimal {
+        self.reserved_underlying
+            .get(&ix)
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+    }
+}
+
+/// Mutable pools consumed greedily while classifying short rows.
+struct CollateralPools {
+    /// Remaining long option contracts available for vertical offsets, per option row.
+    long_options: Vec<Decimal>,
+    /// Remaining underlying inventory available for covered calls, per underlying row.
+    underlying: rustc_hash::FxHashMap<usize, Decimal>,
+    /// Remaining free cash available for cash-secured puts, per quote asset.
+    cash: rustc_hash::FxHashMap<crate::instrument::Asset, Decimal>,
+}
+
+/// Compute the account's short-option collateral under `model`, optionally projecting
+/// `extra_short` additional short contracts onto one row (the sell-gate hypothetical).
+pub(crate) fn compute_option_collateral(
+    state: &GlobalState,
+    model: &crate::execution::ShortOptionMarginModel,
+    extra_short: Option<(usize, Decimal)>,
+) -> OptionCollateral {
+    let n = state.registry.len();
+    let mut pools = CollateralPools {
+        long_options: (0..n)
+            .map(|ix| state.positions[ix].max(Decimal::ZERO))
+            .collect(),
+        underlying: rustc_hash::FxHashMap::default(),
+        cash: rustc_hash::FxHashMap::default(),
+    };
+    let mut out = OptionCollateral {
+        margin_by_row: vec![None; n],
+        ..OptionCollateral::default()
+    };
+    for ix in 0..n {
+        let Some(row) = option_row(state, ix) else {
+            continue;
+        };
+        let mut short = (-state.positions[ix]).max(Decimal::ZERO);
+        if let Some((extra_ix, extra)) = extra_short {
+            if extra_ix == ix {
+                // `extra` may be negative for a covering-buy projection.
+                short = (short + extra).max(Decimal::ZERO);
+            }
+        }
+        if short.is_zero() {
+            out.margin_by_row[ix] = Some(Decimal::ZERO);
+            continue;
+        }
+        classify_short_row(state, model, &mut pools, &mut out, &row, short);
+    }
+    out
+}
+
+/// Classify one short row's contracts: vertical offset, then covered call / cash-secured
+/// put (physical contracts only), then naked margin on the remainder.
+fn classify_short_row(
+    state: &GlobalState,
+    model: &crate::execution::ShortOptionMarginModel,
+    pools: &mut CollateralPools,
+    out: &mut OptionCollateral,
+    row: &OptionRow,
+    short: Decimal,
+) {
+    let mut remaining = short;
+    let mut margin = Decimal::ZERO;
+    // Defined-risk verticals: long legs on the same underlying + expiry + kind, greedily
+    // in registry order; margin is the structure's max loss (`max_loss_of_structure`).
+    for (long_ix, _, long_meta) in state.registry.iter() {
+        if remaining.is_zero() {
+            break;
+        }
+        let available = pools.long_options[long_ix.0];
+        if available.is_zero()
+            || long_meta.option_underlying != row.meta.option_underlying
+            || long_meta.option_expiry_ts != row.meta.option_expiry_ts
+            || long_meta.option_kind != Some(row.kind)
+        {
+            continue;
+        }
+        let Some(long_strike) = long_meta.option_strike else {
+            continue;
+        };
+        let qty = remaining.min(available);
+        pools.long_options[long_ix.0] -= qty;
+        margin += (row.strike - long_strike).abs() * row.multiplier * qty;
+        remaining -= qty;
+    }
+    if !remaining.is_zero() && row.deliverable_qty > Decimal::ZERO {
+        remaining = reserve_physical_collateral(state, pools, out, row, remaining);
+    }
+    if !remaining.is_zero() {
+        // Naked remainder: `max(a x U - OTM, b x U) x mult` per contract at current marks.
+        let Some(underlying_mid) = state.mid_or_last_ix(row.underlying_ix) else {
+            out.margin_by_row[row.ix] = None;
+            return;
+        };
+        let otm = match row.kind {
+            OptionKind::Call => (row.strike - underlying_mid).max(Decimal::ZERO),
+            OptionKind::Put => (underlying_mid - row.strike).max(Decimal::ZERO),
+        };
+        let per_contract =
+            (model.a() * underlying_mid - otm).max(model.b() * underlying_mid) * row.multiplier;
+        margin += per_contract * remaining;
+    }
+    out.margin_by_row[row.ix] = Some(margin);
+    *out.margin_total
+        .entry(row.meta.quote.clone())
+        .or_insert(Decimal::ZERO) += margin;
+}
+
+/// Covered-call / cash-secured-put reservation for physically-settled contracts; returns
+/// the contracts still uncollateralized.
+fn reserve_physical_collateral(
+    state: &GlobalState,
+    pools: &mut CollateralPools,
+    out: &mut OptionCollateral,
+    row: &OptionRow,
+    remaining: Decimal,
+) -> Decimal {
+    match row.kind {
+        OptionKind::Call => {
+            let pool = pools
+                .underlying
+                .entry(row.underlying_ix)
+                .or_insert_with(|| {
+                    let base = state
+                        .registry
+                        .meta(InstrumentIndex(row.underlying_ix))
+                        .map(|meta| meta.base.clone());
+                    base.and_then(|base| state.balances.get(&base).copied())
+                        .unwrap_or(Decimal::ZERO)
+                        .max(Decimal::ZERO)
+                });
+            let covered = remaining.min(*pool / row.deliverable_qty);
+            *pool -= covered * row.deliverable_qty;
+            *out.reserved_underlying
+                .entry(row.underlying_ix)
+                .or_insert(Decimal::ZERO) += covered * row.deliverable_qty;
+            remaining - covered
+        }
+        OptionKind::Put => {
+            let quote = row.meta.quote.clone();
+            let pool = pools.cash.entry(quote.clone()).or_insert_with(|| {
+                state
+                    .balances
+                    .get(&quote)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO)
+                    .max(Decimal::ZERO)
+            });
+            let per_contract = row.strike * row.deliverable_qty;
+            let secured = remaining.min(*pool / per_contract);
+            *pool -= secured * per_contract;
+            *out.reserved_cash.entry(quote).or_insert(Decimal::ZERO) += secured * per_contract;
+            remaining - secured
+        }
+    }
+}
+
+/// Maintenance sweep for short options: maintenance is the initial requirement recomputed
+/// at current marks; a quote-asset pool is deficient when
+/// `balances[quote] - restricted_short_proceeds - reserved_cash - margin_total < 0`.
+/// Deficient pools force-cover the short row carrying the largest margin requirement
+/// (`largest_shortfall_first`, ties by registry index) fully through the fill path
+/// (`short_option_liquidation` blotter rows), repeating until no priced pool is deficient.
+pub(crate) fn liquidate_short_option_maintenance(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    model: &crate::execution::ShortOptionMarginModel,
+) {
+    loop {
+        let collateral = compute_option_collateral(state, model, None);
+        let mut worst: Option<(usize, Decimal)> = None;
+        for (ix, _, meta) in state.registry.iter() {
+            if state.positions[ix.0] >= Decimal::ZERO {
+                continue;
+            }
+            let Some(Some(margin)) = collateral.margin_by_row.get(ix.0) else {
+                continue;
+            };
+            if margin.is_zero() {
+                continue;
+            }
+            let quote_free = state
+                .balances
+                .get(&meta.quote)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            let free = quote_free
+                - state.short.restricted_total()
+                - collateral.charged_against(&meta.quote);
+            if free < Decimal::ZERO && worst.is_none_or(|(_, worst_margin)| *margin > worst_margin)
+            {
+                worst = Some((ix.0, *margin));
+            }
+        }
+        let Some((ix, _)) = worst else {
+            break;
+        };
+        if !force_cover_short_option(state, ts, ix) {
+            break;
+        }
+    }
+}
+
+/// Fully cover one deficient short option row at its current mark through the fill path
+/// (mirrors the equity forced cover); returns `false` when the row has no mark.
+fn force_cover_short_option(state: &mut GlobalState, ts: OffsetDateTime, ix: usize) -> bool {
+    let Some(row) = option_row(state, ix) else {
+        return false;
+    };
+    let qty = (-state.positions[ix]).max(Decimal::ZERO);
+    let Some(mark) = state.mid_or_last_ix(ix) else {
+        return false;
+    };
+    if qty.is_zero() {
+        return false;
+    }
+    state.last_event_ts.get_or_insert(ts);
+    let order_id = OrderId::from_synthetic_u64(state.fill_count + 1);
+    state.apply_account(&AccountEvent::Fill {
+        order_id,
+        instrument: row.instrument.clone(),
+        side: Side::Buy,
+        price: mark,
+        qty,
+        fee: Decimal::ZERO,
+        fee_asset: row.meta.quote.clone(),
+        client_order_id: None,
+        oco_group: None,
+        strategy_id: None,
+        simulation_model: Some(SHORT_OPTION_LIQUIDATION_SIMULATION_MODEL.into()),
+        fee_schedule: None,
+        participation_model: None,
+        leg_group: None,
+    });
+    state.apply_balance_delta(&row.meta.base, qty);
+    state.apply_balance_delta(&row.meta.quote, -(mark * qty * row.multiplier));
+    true
 }
 
 /// One settled quantity to close: the closing blotter leg plus its signed contracts.
@@ -601,6 +885,7 @@ impl GlobalState {
             client_order_id: None,
             oco_group: None,
             strategy_id: None,
+            leg_group: None,
         });
     }
 }

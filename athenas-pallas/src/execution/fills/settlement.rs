@@ -105,9 +105,38 @@ fn opens_exposure(current: Decimal, base_delta: Decimal, projected: Decimal) -> 
         || (!projected.is_zero() && projected.signum() != current.signum())
 }
 
+/// Which margin regime governs one instrument row's fills.
+///
+/// `Cash`: spot inventory accounting (quote cash moves by notional). `FuturesStyle`:
+/// positions-authoritative margin (only realized PnL and fees move cash). `PremiumStyle`:
+/// options — premiums settle spot-style, but sells beyond inventory require the configured
+/// short-option margin model (missing model = short options rejected, fail closed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MarginRegime {
+    /// Spot inventory accounting.
+    Cash,
+    /// Futures/perps margin accounting.
+    FuturesStyle,
+    /// Listed options: premium cash regime plus short-option margin gates.
+    PremiumStyle,
+}
+
+/// Margin regime for a row (exhaustive over asset classes).
+pub(super) fn margin_regime(meta: &InstrumentMeta) -> MarginRegime {
+    match meta.asset_class {
+        AssetClass::Future | AssetClass::Perpetual => MarginRegime::FuturesStyle,
+        AssetClass::Option => MarginRegime::PremiumStyle,
+        AssetClass::Crypto
+        | AssetClass::Equity
+        | AssetClass::Forex
+        | AssetClass::Bond
+        | AssetClass::Hybrid => MarginRegime::Cash,
+    }
+}
+
 impl FillEngine {
     pub(super) fn uses_derivative_margin(meta: &InstrumentMeta) -> bool {
-        matches!(meta.asset_class, AssetClass::Future | AssetClass::Perpetual)
+        margin_regime(meta) == MarginRegime::FuturesStyle
     }
 
     /// Contract multiplier applied to notional for contract-sized asset classes; `1` otherwise.
@@ -189,9 +218,101 @@ impl FillEngine {
             FillSettlement::Spot { quote_cash, .. } => {
                 if self.cfg.short_selling.enabled && meta.asset_class == AssetClass::Equity {
                     self.equity_short_policy_check(check, *quote_cash)
+                } else if let Some(model) = self.cfg.options.short_margin {
+                    self.option_aware_spot_check(check, *quote_cash, &model)
                 } else {
                     Self::spot_check(quote_free, base_free, side, *quote_cash, qty, fee)
                 }
+            }
+        }
+    }
+
+    /// Spot-regime gate while a short-option margin model is configured.
+    ///
+    /// **Option sells beyond inventory** (`PremiumStyle`): the projected post-trade
+    /// collateral (covered calls reserve underlying, cash-secured puts restrict cash,
+    /// verticals carry max-loss, naked remainders carry `premium_plus_pct_underlying`
+    /// margin) must fit inside free quote cash; premium is excluded from both sides
+    /// because the sale itself funds it. **Underlying sells** cannot consume inventory
+    /// reserved by covered calls. **Buys** spend purchasing power net of restricted cash
+    /// and margin (projected post-trade for option rows so covering buys are never
+    /// blocked by the margin they release).
+    fn option_aware_spot_check(
+        &self,
+        check: &FillCheck<'_>,
+        quote_cash: Decimal,
+        model: &crate::execution::ShortOptionMarginModel,
+    ) -> Result<()> {
+        let FillCheck {
+            state,
+            meta,
+            instrument,
+            side,
+            qty,
+            fee,
+            ..
+        } = *check;
+        let base_free = *state.balances.get(&meta.base).unwrap_or(&Decimal::ZERO);
+        let quote_free = *state.balances.get(&meta.quote).unwrap_or(&Decimal::ZERO);
+        let ix = state.registry.index_of(instrument).map(|index| index.0);
+        let is_option = margin_regime(meta) == MarginRegime::PremiumStyle;
+        let projection = match (is_option, ix) {
+            (true, Some(ix)) => match side {
+                Side::Sell => Some((ix, (qty - base_free.max(Decimal::ZERO)).max(Decimal::ZERO))),
+                Side::Buy => Some((ix, -qty)),
+            },
+            _ => None,
+        };
+        match side {
+            Side::Sell => {
+                let naked = projection.map_or(Decimal::ZERO, |(_, extra)| extra);
+                if !is_option || naked <= Decimal::ZERO {
+                    let collateral =
+                        crate::state::options::compute_option_collateral(state, model, None);
+                    let reserved =
+                        ix.map_or(Decimal::ZERO, |ix| collateral.reserved_underlying_qty(ix));
+                    if base_free - reserved < qty {
+                        return Err(Error::ExecutionRejected(
+                            "insufficient base balance net of option collateral reservations"
+                                .into(),
+                        ));
+                    }
+                    return Ok(());
+                }
+                let post =
+                    crate::state::options::compute_option_collateral(state, model, projection);
+                let ix = ix.expect("option projection carries a registry index");
+                if post.margin_by_row.get(ix).copied().flatten().is_none() {
+                    return Err(Error::ExecutionRejected(format!(
+                        "short option {instrument}: no underlying mark for {} margin",
+                        model.name()
+                    )));
+                }
+                let free =
+                    quote_free - state.short.restricted_total() - post.charged_against(&meta.quote);
+                if free < fee {
+                    return Err(Error::ExecutionRejected(format!(
+                        "insufficient short-option collateral for {instrument}: free {free} \
+                         after {} margin and reservations (model {}, a {}, b {})",
+                        post.charged_against(&meta.quote),
+                        model.name(),
+                        model.a(),
+                        model.b()
+                    )));
+                }
+                Ok(())
+            }
+            Side::Buy => {
+                let post =
+                    crate::state::options::compute_option_collateral(state, model, projection);
+                let purchasing_power =
+                    quote_free - state.short.restricted_total() - post.charged_against(&meta.quote);
+                if purchasing_power < -quote_cash + fee {
+                    return Err(Error::ExecutionRejected(
+                        "insufficient quote balance net of option collateral".into(),
+                    ));
+                }
+                Ok(())
             }
         }
     }
@@ -397,6 +518,8 @@ mod tests {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         };
         let evs = gw.place_market_sync(&st, &intent).unwrap();
         for ev in evs {
@@ -444,6 +567,8 @@ mod tests {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         };
         let err = gw.place_market_sync(&state, &intent).unwrap_err();
         assert!(matches!(err, Error::ExecutionRejected(_)));

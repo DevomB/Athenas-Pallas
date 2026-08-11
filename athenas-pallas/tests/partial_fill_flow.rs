@@ -70,6 +70,8 @@ fn intent(inst: &InstrumentId, order_type: OrderType, price: Option<u64>, qty: u
         strategy_id: None,
         time_in_force: TimeInForce::Gtc,
         reduce_only: false,
+        leg_group: None,
+        net_limit: None,
     }
 }
 

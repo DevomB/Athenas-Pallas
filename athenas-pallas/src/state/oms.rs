@@ -271,6 +271,7 @@ mod tests {
             reduce_only: false,
             replaces: None,
             placed_at: time::OffsetDateTime::UNIX_EPOCH,
+            leg_group: None,
         }
     }
 

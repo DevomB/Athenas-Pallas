@@ -530,6 +530,7 @@ fn push_roll_fill(state: &mut GlobalState, leg: &RollFillLeg, ts: OffsetDateTime
         client_order_id: None,
         oco_group: None,
         strategy_id: None,
+        leg_group: None,
     });
 }
 

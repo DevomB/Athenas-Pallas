@@ -14,6 +14,41 @@ use rust_decimal::Decimal;
 use time::OffsetDateTime;
 use tracing::{error, warn};
 
+/// Apply the multi-leg policy to one submitted batch: legs of a failing `leg_group` are
+/// all removed with one risk-rejection record per leg sharing the group (the
+/// `all_or_none_net_debit` contract). Runs at submission time so groups are judged whole,
+/// before the latency queue splits legs across their instruments' bars.
+pub(super) fn reject_failed_leg_groups(
+    state: &mut GlobalState,
+    risk: &RiskEngine,
+    intents: &mut Vec<OrderIntent>,
+) {
+    let failures = risk.failed_leg_groups(state, intents);
+    if failures.is_empty() {
+        return;
+    }
+    let mut rejected: Vec<(OrderIntent, String)> = Vec::new();
+    intents.retain(|intent| {
+        let failure = intent.leg_group.as_deref().and_then(|group| {
+            failures
+                .iter()
+                .find(|(failed, _)| failed == group)
+                .map(|(_, reason)| reason.clone())
+        });
+        match failure {
+            Some(reason) => {
+                rejected.push((intent.clone(), reason));
+                false
+            }
+            None => true,
+        }
+    });
+    for (intent, reason) in rejected {
+        warn!(target: "athenas_pallas::engine", "multi-leg: {reason}");
+        record_rejection(state, RejectionKind::Risk, &intent, reason);
+    }
+}
+
 pub(super) fn process_intents_sync(
     state: &mut GlobalState,
     risk: &RiskEngine,
@@ -150,6 +185,8 @@ fn close_position_with_flatten_source_sync(
         time_in_force: crate::events::TimeInForce::Gtc,
         reduce_only: false,
         strategy_id: None,
+        leg_group: None,
+        net_limit: None,
     };
     if let Err(error) = risk.validate(&snapshot, &intent) {
         warn!(target: "athenas_pallas::engine", "flatten risk: {error}");

@@ -75,6 +75,8 @@ impl Strategy for DeepLimitOnce {
             strategy_id: None,
             time_in_force: self.time_in_force,
             reduce_only: false,
+            leg_group: None,
+            net_limit: None,
         });
     }
 }

@@ -51,6 +51,7 @@ pallas::Response on_event(const pallas::Ctx& ctx, const pallas::Event& event) {
     intent.oco_group = "bracket-1";
     intent.time_in_force = "day";
     intent.reduce_only = true;
+    intent.leg_group = "probe-legs";
 
     pallas::CancelIntent cancel;
     cancel.client_order_id = "stale-2";

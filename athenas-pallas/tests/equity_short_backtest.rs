@@ -64,6 +64,8 @@ impl Strategy for ScriptedTrader {
                 time_in_force: Default::default(),
                 reduce_only: false,
                 strategy_id: None,
+                leg_group: None,
+                net_limit: None,
             });
         }
     }
@@ -388,6 +390,8 @@ fn market_intent(instrument: &InstrumentId, side: Side, qty: Decimal) -> OrderIn
         time_in_force: Default::default(),
         reduce_only: false,
         strategy_id: None,
+        leg_group: None,
+        net_limit: None,
     }
 }
 
@@ -603,6 +607,7 @@ fn maintenance_breach_liquidates_largest_shortfall_first_deterministically() {
             simulation_model: None,
             fee_schedule: None,
             participation_model: None,
+            leg_group: None,
         });
         state.apply_balance_delta(&Asset::new(base), -Decimal::TEN);
         state.apply_balance_delta(&Asset::new("USD"), Decimal::from(1_000u64));

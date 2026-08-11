@@ -193,6 +193,42 @@ pub struct PendingOrder {
     pub state: String,
 }
 
+/// Listed-option activity for the run (present only when option rows are registered).
+#[derive(Clone, Debug, Serialize)]
+pub struct OptionsReport {
+    /// Short-option margin model (`premium_plus_pct_underlying`), when configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_margin_model: Option<String>,
+    /// `a` parameter of the short-option margin model, when configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_margin_a: Option<String>,
+    /// `b` parameter of the short-option margin model, when configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_margin_b: Option<String>,
+    /// Named exercise-shortfall fallback policy (`cash_settle_intrinsic`).
+    pub exercise_shortfall: String,
+    /// Named multi-leg execution policy.
+    pub multi_leg: String,
+    /// At-expiry exercises of long positions.
+    pub exercises: usize,
+    /// At-expiry assignments of short positions.
+    pub assignments: usize,
+    /// Positions expired below their auto-exercise threshold.
+    pub worthless_expiries: usize,
+    /// American early exercises via the `exercise` intent.
+    pub early_exercises: usize,
+    /// Scheduled early assignments via `[[options.assignments]]`.
+    pub scheduled_assignments: usize,
+    /// Maintenance-breach forced covers (`short_option_liquidation` blotter rows).
+    pub short_option_liquidations: usize,
+    /// Auditable settlement decisions, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<crate::state::OptionEvent>,
+    /// Distinct multi-leg group ids seen on fills, first-seen order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub leg_groups: Vec<String>,
+}
+
 /// Short-selling policy activity for the run (present only when the policy is enabled).
 #[derive(Clone, Debug, Serialize)]
 pub struct ShortSellingReport {
@@ -232,6 +268,7 @@ pub(crate) struct ReportDetails {
     pub roll_ledger: RollLedger,
     pub cash_flows: Vec<CashFlowRecord>,
     pub short_selling: Option<ShortSellingReport>,
+    pub options: Option<OptionsReport>,
 }
 
 /// JSON-serializable run output.
@@ -305,6 +342,9 @@ pub struct BacktestReport {
     /// Short-selling policy activity (omitted when the policy is disabled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub short_selling: Option<ShortSellingReport>,
+    /// Listed-option activity (omitted when no option rows are registered).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<OptionsReport>,
     /// Per-run reproducibility capsule (config + input/report hashes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reproducibility: Option<ReproducibilityCapsule>,
@@ -347,6 +387,7 @@ pub(crate) fn report_from_summary(
         roll_ledger: details.roll_ledger,
         cash_flows: details.cash_flows,
         short_selling: details.short_selling,
+        options: details.options,
         reproducibility: None,
     }
 }

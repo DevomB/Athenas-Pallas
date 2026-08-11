@@ -119,6 +119,8 @@ mod tests {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         };
         let events = gw.place_market_sync(&state, &intent).unwrap();
         let fill = events

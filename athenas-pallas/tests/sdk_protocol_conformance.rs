@@ -79,6 +79,7 @@ fn sample_open_order() -> OpenOrder {
         reduce_only: false,
         replaces: None,
         placed_at: datetime!(2025-01-02 14:00:00 UTC),
+        leg_group: None,
     }
 }
 
@@ -175,6 +176,10 @@ fn assert_probe_intents(intents: &IntentsMsg, seq: u64) {
     assert_eq!(intent.oco_group.as_deref(), Some("bracket-1"));
     assert_eq!(intent.time_in_force, TimeInForce::Day);
     assert!(intent.reduce_only);
+    // Activated v3 multi-leg grouping (no longer reserved).
+    assert_eq!(intent.leg_group.as_deref(), Some("probe-legs"));
+    let orders = intents_to_orders(vec![intent.clone()]).expect("leg_group parses");
+    assert_eq!(orders[0].leg_group.as_deref(), Some("probe-legs"));
     let ActionJson::Cancel(cancel) = &intents.intents[1] else {
         panic!(
             "expected cancel action second, got {:?}",

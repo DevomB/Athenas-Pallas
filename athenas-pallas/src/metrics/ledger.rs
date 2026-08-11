@@ -214,6 +214,7 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             strategy_id: None,
+            leg_group: None,
         }
     }
 

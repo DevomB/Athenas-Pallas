@@ -41,6 +41,15 @@ struct OptionsConfig {
     exercise_shortfall: Option<String>,
     /// Explicit early-assignment schedule (`[[options.assignments]]`).
     assignments: Option<Vec<AssignmentConfig>>,
+    /// Only `premium_plus_pct_underlying` is supported; omitting it keeps short options
+    /// rejected (fail closed).
+    short_margin_model: Option<String>,
+    /// `a` parameter of the short-option margin model (default `0.20`).
+    short_margin_a: Option<DecimalValue>,
+    /// `b` parameter of the short-option margin model (default `0.10`).
+    short_margin_b: Option<DecimalValue>,
+    /// `legs_sequential_same_bar` (default) or `all_or_none_net_debit`.
+    multi_leg: Option<String>,
 }
 
 /// One `[[options.assignments]]` row.
@@ -73,8 +82,58 @@ impl OptionsConfig {
                 })
                 .collect::<crate::Result<_>>()?;
         }
+        apply_short_option_margin(
+            config,
+            self.short_margin_model,
+            self.short_margin_a,
+            self.short_margin_b,
+        )?;
+        if let Some(value) = self.multi_leg.as_deref() {
+            config.options.multi_leg = crate::execution::MultiLegPolicy::parse(value)
+                .map_err(|error| invalid("options.multi_leg", &error))?;
+        }
         Ok(())
     }
+}
+
+/// Short-option margin model plus its explicit `a`/`b` parameters; parameters without a
+/// named model are dead configuration and fail closed.
+fn apply_short_option_margin(
+    config: &mut BacktestConfig,
+    model: Option<String>,
+    a: Option<DecimalValue>,
+    b: Option<DecimalValue>,
+) -> crate::Result<()> {
+    let Some(model) = model else {
+        if a.is_some() || b.is_some() {
+            return Err(invalid(
+                "options.short_margin_a/b",
+                "require options.short_margin_model = \"premium_plus_pct_underlying\"",
+            ));
+        }
+        return Ok(());
+    };
+    if !model
+        .trim()
+        .eq_ignore_ascii_case("premium_plus_pct_underlying")
+    {
+        return Err(invalid(
+            "options.short_margin_model",
+            &format!("unsupported `{model}`; only premium_plus_pct_underlying is supported"),
+        ));
+    }
+    let defaults = crate::execution::ShortOptionMarginModel::default();
+    let a = match a {
+        Some(value) => value.rate("options.short_margin_a")?,
+        None => defaults.a(),
+    };
+    let b = match b {
+        Some(value) => value.rate("options.short_margin_b")?,
+        None => defaults.b(),
+    };
+    config.options.short_margin =
+        Some(crate::execution::ShortOptionMarginModel::PremiumPlusPctUnderlying { a, b });
+    Ok(())
 }
 
 /// `[short_selling]` table: equity short-selling policy (fails closed on missing economics).

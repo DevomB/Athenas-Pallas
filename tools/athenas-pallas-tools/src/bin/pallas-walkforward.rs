@@ -884,6 +884,7 @@ mod tests {
             roll_ledger: Default::default(),
             cash_flows: Vec::new(),
             short_selling: None,
+            options: None,
             reproducibility: None,
         }
     }

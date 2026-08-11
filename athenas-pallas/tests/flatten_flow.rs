@@ -51,6 +51,7 @@ fn flatten_closes_position_when_paused() {
         time_in_force: athenas_pallas::events::TimeInForce::Gtc,
         reduce_only: false,
         replaces: None,
+        leg_group: None,
         placed_at: time::OffsetDateTime::UNIX_EPOCH,
     });
     state.paused = true;

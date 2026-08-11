@@ -126,6 +126,8 @@ mod tests {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         };
         let evs = gw.place_limit_sync(&state, &intent).unwrap();
         assert!(evs.iter().any(|e| matches!(e, AccountEvent::Fill { .. })));
@@ -148,6 +150,8 @@ mod tests {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         };
         let evs = gw.place_limit_sync(&state, &intent).unwrap();
         assert!(!evs.iter().any(|e| matches!(e, AccountEvent::Fill { .. })));
@@ -177,6 +181,8 @@ mod tests {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         };
         let low_fill = low
             .place_market_sync(&state, &intent)
@@ -231,6 +237,8 @@ mod tests {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         };
 
         let fill = gateway
@@ -288,6 +296,8 @@ mod tests {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         };
 
         for event in gateway
@@ -362,6 +372,8 @@ mod tests {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         };
         let fill = gateway
             .place_market_sync(&state, &intent)

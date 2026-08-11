@@ -43,6 +43,7 @@ mod tests {
             simulation_model: None,
             fee_schedule: None,
             participation_model: None,
+            leg_group: None,
         });
 
         let rows = strategy_position_report(&state);

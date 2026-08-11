@@ -186,8 +186,17 @@ Each `intents` entry is one of four kinds, discriminated by the optional `kind` 
   `stop_price`. v3 optional fields, defaulted so simple strategies stay simple:
   - `time_in_force`: `"gtc"` (default), `"day"`, `"ioc"`, or `"fok"`.
   - `reduce_only`: boolean, default `false`; the fill may only shrink the absolute position.
-  - `leg_group` (string): RESERVED for the options phase (multi-leg grouping); parsed but
-    rejected with a clear error until then.
+  - `leg_group` (string, ACTIVE; formerly reserved — additive activation, no version bump):
+    multi-leg structure id shared by sibling legs. There is never a synthetic combined
+    instrument: each leg fills and accounts per-leg, and the group id is stamped onto every
+    resulting fill for attribution. The engine's `[options] multi_leg` policy governs
+    execution: `legs_sequential_same_bar` (default) fills each leg independently at its own
+    market; `all_or_none_net_debit` pre-checks the whole group at submission (every leg must
+    carry a current mark and the group's net debit at those marks must fit within the
+    smallest `net_limit` any leg declares) and rejects ALL legs with one rejection record
+    per leg on failure.
+  - `net_limit` (decimal string): optional net-debit cap for the leg group under
+    `all_or_none_net_debit`; requires `leg_group` (a `net_limit` without one is rejected).
 - **cancel** — `{"kind": "cancel", "order_id": ...}` or
   `{"kind": "cancel", "client_order_id": ...}` (exactly one). Targets one working order by
   engine UUID or strategy-owned id; equivalent to the top-level `cancel_order_ids` /

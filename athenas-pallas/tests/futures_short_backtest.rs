@@ -40,6 +40,8 @@ impl Strategy for ShortThenCover {
             time_in_force: Default::default(),
             reduce_only: false,
             strategy_id: None,
+            leg_group: None,
+            net_limit: None,
         });
     }
 }
