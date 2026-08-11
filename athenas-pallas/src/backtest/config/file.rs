@@ -227,18 +227,30 @@ impl BacktestConfig {
 }
 
 impl FileConfig {
-    fn apply(self, config: &mut BacktestConfig, base_dir: Option<&Path>) -> crate::Result<()> {
+    fn apply(mut self, config: &mut BacktestConfig, base_dir: Option<&Path>) -> crate::Result<()> {
+        let fee_bps = resolve_dual_scope(
+            "fee_bps",
+            self.fee_bps.take(),
+            self.backtest.as_mut().and_then(|run| run.fee_bps.take()),
+        )?;
+        let slippage_bps = resolve_dual_scope(
+            "slippage_bps",
+            self.slippage_bps.take(),
+            self.backtest
+                .as_mut()
+                .and_then(|run| run.slippage_bps.take()),
+        )?;
         if let Some(instrument) = self.instrument {
             instrument.apply(config)?;
         }
         if let Some(run) = self.backtest {
             run.apply(config, base_dir)?;
         }
-        if let Some(value) = self.fee_bps {
-            config.fee_bps = value.nonnegative("fee_bps")?;
+        if let Some(value) = fee_bps {
+            config.fee_bps = value;
         }
-        if let Some(value) = self.slippage_bps {
-            config.slippage_bps = value.nonnegative("slippage_bps")?;
+        if let Some(value) = slippage_bps {
+            config.slippage_bps = value;
         }
         if let Some(rows) = self.balances {
             config.balances = parse_balances(rows)?;
@@ -509,6 +521,27 @@ fn apply_costs(
         config.half_spread_bps = value.nonnegative("backtest.half_spread_bps")?;
     }
     Ok(())
+}
+
+/// `fee_bps`/`slippage_bps` are accepted at the document root and under `[backtest]` (the
+/// canonical scope). Equal values coexist; different values are a hard config error instead
+/// of one scope silently winning.
+fn resolve_dual_scope(
+    name: &str,
+    root: Option<DecimalValue>,
+    scoped: Option<DecimalValue>,
+) -> crate::Result<Option<Decimal>> {
+    let root = root.map(|value| value.nonnegative(name)).transpose()?;
+    let scoped = scoped
+        .map(|value| value.nonnegative(&format!("backtest.{name}")))
+        .transpose()?;
+    match (root, scoped) {
+        (Some(root), Some(scoped)) if root != scoped => Err(crate::Error::Invalid(format!(
+            "conflicting {name}: document root sets {root} but [backtest].{name} sets {scoped}; \
+             set it once under [backtest] (the canonical scope)"
+        ))),
+        (root, scoped) => Ok(scoped.or(root)),
+    }
 }
 
 fn apply_timing(config: &mut BacktestConfig, run: &RunConfig) -> crate::Result<()> {

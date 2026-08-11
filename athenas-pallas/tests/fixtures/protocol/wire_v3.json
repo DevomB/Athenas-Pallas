@@ -1,0 +1,193 @@
+{
+  "event": {
+    "ctx": {
+      "balances": {
+        "USDT": "10000"
+      },
+      "equity": "10000",
+      "fills": [],
+      "instruments": [
+        {
+          "instrument": {
+            "exchange": "binance",
+            "symbol": "BTCUSDT"
+          },
+          "mid": "40000",
+          "position_qty": "0"
+        }
+      ],
+      "mid": "40000",
+      "pending_orders": [
+        {
+          "client_order_id": "resting-1",
+          "id": "00000000-0000-0000-0000-000000000001",
+          "instrument": {
+            "exchange": "binance",
+            "symbol": "BTCUSDT"
+          },
+          "oco_group": null,
+          "order_type": "Limit",
+          "original_qty": "1",
+          "placed_at": "2025-01-02T14:00:00Z",
+          "price": "39500",
+          "reduce_only": false,
+          "remaining_qty": "0.5",
+          "side": "Buy",
+          "status": "partially_filled",
+          "stop_price": null,
+          "strategy_id": null,
+          "time_in_force": "gtc"
+        }
+      ],
+      "position_qty": "0",
+      "rejections": []
+    },
+    "event": {
+      "Market": {
+        "Bar": {
+          "close": "40050",
+          "high": "40100",
+          "instrument": {
+            "exchange": "binance",
+            "symbol": "BTCUSDT"
+          },
+          "low": "39900",
+          "open": "40000",
+          "ts": "2025-01-02T14:30:00Z",
+          "volume": "125"
+        }
+      }
+    },
+    "msg": "event",
+    "seq": 1
+  },
+  "finish": {
+    "ctx": {
+      "balances": {
+        "USDT": "10000"
+      },
+      "equity": "10000",
+      "fills": [],
+      "instruments": [
+        {
+          "instrument": {
+            "exchange": "binance",
+            "symbol": "BTCUSDT"
+          },
+          "mid": "40000",
+          "position_qty": "0"
+        }
+      ],
+      "mid": "40000",
+      "pending_orders": [
+        {
+          "client_order_id": "resting-1",
+          "id": "00000000-0000-0000-0000-000000000001",
+          "instrument": {
+            "exchange": "binance",
+            "symbol": "BTCUSDT"
+          },
+          "oco_group": null,
+          "order_type": "Limit",
+          "original_qty": "1",
+          "placed_at": "2025-01-02T14:00:00Z",
+          "price": "39500",
+          "reduce_only": false,
+          "remaining_qty": "0.5",
+          "side": "Buy",
+          "status": "partially_filled",
+          "stop_price": null,
+          "strategy_id": null,
+          "time_in_force": "gtc"
+        }
+      ],
+      "position_qty": "0",
+      "rejections": []
+    },
+    "msg": "finish",
+    "seq": 2
+  },
+  "init": {
+    "balances": {
+      "USDT": "10000"
+    },
+    "config": {
+      "fee_bps": "10"
+    },
+    "instruments": [
+      {
+        "asset_class": "crypto",
+        "base": "BTC",
+        "contract_multiplier": null,
+        "exchange": "binance",
+        "expiry": null,
+        "lot_size": "0.001",
+        "margin_initial_rate": null,
+        "option_exercise_style": null,
+        "option_kind": null,
+        "option_strike": null,
+        "option_underlying": null,
+        "quote": "USDT",
+        "symbol": "BTCUSDT",
+        "tick_size": "0.01"
+      }
+    ],
+    "msg": "init",
+    "parameters": {
+      "window": 20
+    },
+    "protocol_version": 3
+  },
+  "intents": {
+    "cancel_all": false,
+    "cancel_client_order_ids": [
+      "stale-1"
+    ],
+    "cancel_order_ids": [],
+    "diagnostics": {
+      "sdk": "conformance"
+    },
+    "flatten": false,
+    "intents": [
+      {
+        "client_order_id": "probe-1",
+        "instrument": {
+          "exchange": "binance",
+          "symbol": "BTCUSDT"
+        },
+        "oco_group": "bracket-1",
+        "order_type": "StopLimit",
+        "price": "40100",
+        "qty": "0.01",
+        "reduce_only": true,
+        "side": "Buy",
+        "stop_price": "40000",
+        "strategy_id": "conformance",
+        "time_in_force": "day"
+      },
+      {
+        "client_order_id": "stale-2",
+        "kind": "cancel"
+      },
+      {
+        "kind": "replace",
+        "price": "40200",
+        "qty": "0.02",
+        "target_client_order_id": "resting-1"
+      }
+    ],
+    "msg": "intents",
+    "seq": 1
+  },
+  "protocol_version": 3,
+  "ready": {
+    "capabilities": [
+      "finish"
+    ],
+    "msg": "ready",
+    "protocol_version": 3
+  },
+  "shutdown": {
+    "msg": "shutdown"
+  }
+}

@@ -8,14 +8,26 @@ from pathlib import Path
 SDK = Path(__file__).resolve().parents[1] / "python"
 sys.path.insert(0, str(SDK))
 
-from pallas_strategy import Ctx, bar_from_event, run  # noqa: E402
+from pallas_strategy import (  # noqa: E402
+    Ctx,
+    PROTOCOL_VERSION,
+    bar_from_event,
+    cancel_intent,
+    is_partially_filled,
+    order_intent,
+    replace_intent,
+    run,
+)
 
 
 def on_init(msg: dict) -> None:
     if msg.get("msg") != "init":
         raise RuntimeError(f"expected init, got {msg.get('msg')}")
-    if msg.get("protocol_version") != 2:
-        raise RuntimeError(f"expected protocol_version 2, got {msg.get('protocol_version')}")
+    if msg.get("protocol_version") != PROTOCOL_VERSION:
+        raise RuntimeError(
+            f"expected protocol_version {PROTOCOL_VERSION}, "
+            f"got {msg.get('protocol_version')}"
+        )
     instruments = msg.get("instruments") or []
     if not instruments:
         raise RuntimeError("init.instruments must be non-empty")
@@ -37,6 +49,22 @@ def on_event(ctx: Ctx, event: dict) -> dict:
             raise RuntimeError(f"ctx.{field} missing")
     if not ctx.instruments:
         raise RuntimeError("ctx.instruments empty")
+    if not ctx.pending_orders:
+        raise RuntimeError("ctx.pending_orders empty in conformance snapshot")
+    pending = ctx.pending_orders[0]
+    for field in (
+        "id",
+        "remaining_qty",
+        "original_qty",
+        "status",
+        "time_in_force",
+        "reduce_only",
+        "placed_at",
+    ):
+        if field not in pending:
+            raise RuntimeError(f"pending order missing {field}")
+    if not is_partially_filled(pending):
+        raise RuntimeError(f"expected partially_filled status, got {pending['status']}")
     bar = bar_from_event(event)
     if bar is None:
         raise RuntimeError("expected Market.Bar event")
@@ -44,22 +72,28 @@ def on_event(ctx: Ctx, event: dict) -> dict:
         "exchange": ctx.instruments[0]["exchange"],
         "symbol": ctx.instruments[0]["symbol"],
     }
+    order = order_intent(
+        {"exchange": instrument["exchange"], "symbol": instrument["symbol"]},
+        "Buy",
+        "StopLimit",
+        "0.01",
+        price="40100",
+        stop_price="40000",
+        time_in_force="day",
+        reduce_only=True,
+        strategy_id="conformance",
+        client_order_id="probe-1",
+        oco_group="bracket-1",
+    )
     return {
         "intents": [
-            {
-                "instrument": {
-                    "exchange": instrument["exchange"],
-                    "symbol": instrument["symbol"],
-                },
-                "side": "Buy",
-                "order_type": "StopLimit",
-                "qty": "0.01",
-                "price": "40100",
-                "stop_price": "40000",
-                "strategy_id": "conformance",
-                "client_order_id": "probe-1",
-                "oco_group": "bracket-1",
-            }
+            order,
+            cancel_intent(client_order_id="stale-2"),
+            replace_intent(
+                target_client_order_id=pending["client_order_id"],
+                qty="0.02",
+                price="40200",
+            ),
         ],
         "cancel_order_ids": [],
         "cancel_client_order_ids": ["stale-1"],

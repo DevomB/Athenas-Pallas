@@ -4,12 +4,15 @@
 //! `ready`/`intents` JSON that deserializes into the same Rust protocol structs. Field renames or
 //! enum-string drift fail here before a silent golden-metric coincidence can hide them.
 
+use athenas_pallas::events::{
+    ClientOrderId, OpenOrder, OrderId, OrderStatus, OrderType, Side, TimeInForce,
+};
 use athenas_pallas::events::{Event, MarketEvent};
-use athenas_pallas::events::{OrderType, Side};
 use athenas_pallas::instrument::InstrumentId;
 use athenas_pallas::strategy::protocol::{
-    intents_to_orders, EventMsg, FinishMsg, InitMsg, InstrumentInfo, InstrumentSnapshot,
-    IntentsMsg, ReadyMsg, ShutdownMsg, StrategySnapshot, PROTOCOL_VERSION,
+    intents_to_orders, require_protocol_version, ActionJson, EventMsg, FinishMsg, InitMsg,
+    InstrumentInfo, InstrumentSnapshot, IntentsMsg, ReadyMsg, ShutdownMsg, StrategySnapshot,
+    PROTOCOL_VERSION,
 };
 use rust_decimal::Decimal;
 use std::collections::HashMap;
@@ -56,6 +59,29 @@ fn sample_init() -> InitMsg {
     }
 }
 
+/// Partially filled working order locking the v3 per-order snapshot fields
+/// (`remaining_qty`, `status`, `time_in_force`, `reduce_only`, `placed_at`).
+fn sample_open_order() -> OpenOrder {
+    OpenOrder {
+        id: OrderId::from_venue_u64(1),
+        instrument: InstrumentId::new("binance", "BTCUSDT"),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        price: Some(Decimal::from(39_500)),
+        stop_price: None,
+        remaining_qty: Decimal::new(5, 1),
+        original_qty: Decimal::ONE,
+        status: OrderStatus::PartiallyFilled,
+        client_order_id: Some(ClientOrderId("resting-1".into())),
+        oco_group: None,
+        strategy_id: None,
+        time_in_force: TimeInForce::Gtc,
+        reduce_only: false,
+        replaces: None,
+        placed_at: datetime!(2025-01-02 14:00:00 UTC),
+    }
+}
+
 fn sample_snapshot() -> StrategySnapshot {
     let instrument = InstrumentId::new("binance", "BTCUSDT");
     StrategySnapshot {
@@ -68,7 +94,7 @@ fn sample_snapshot() -> StrategySnapshot {
             position_qty: "0".into(),
             mid: Some("40000".into()),
         }],
-        pending_orders: Vec::new(),
+        pending_orders: vec![sample_open_order()],
         fills: Vec::new(),
         rejections: Vec::new(),
     }
@@ -99,11 +125,21 @@ fn sample_finish(seq: u64) -> FinishMsg {
     }
 }
 
+fn sample_ready() -> ReadyMsg {
+    ReadyMsg {
+        msg: "ready".into(),
+        protocol_version: Some(PROTOCOL_VERSION),
+        capabilities: vec!["finish".into()],
+    }
+}
+
 fn assert_probe_intents(intents: &IntentsMsg, seq: u64) {
     assert_eq!(intents.msg, "intents");
     assert_eq!(intents.seq, seq);
-    assert_eq!(intents.intents.len(), 1);
-    let intent = &intents.intents[0];
+    assert_eq!(intents.intents.len(), 3);
+    let ActionJson::Order(intent) = &intents.intents[0] else {
+        panic!("expected order action first, got {:?}", intents.intents[0]);
+    };
     assert_eq!(intent.instrument, InstrumentId::new("binance", "BTCUSDT"));
     assert_eq!(intent.side, Side::Buy);
     assert_eq!(intent.order_type, OrderType::StopLimit);
@@ -113,14 +149,35 @@ fn assert_probe_intents(intents: &IntentsMsg, seq: u64) {
     assert_eq!(intent.strategy_id.as_deref(), Some("conformance"));
     assert_eq!(intent.client_order_id.as_deref(), Some("probe-1"));
     assert_eq!(intent.oco_group.as_deref(), Some("bracket-1"));
+    assert_eq!(intent.time_in_force, TimeInForce::Day);
+    assert!(intent.reduce_only);
+    let ActionJson::Cancel(cancel) = &intents.intents[1] else {
+        panic!(
+            "expected cancel action second, got {:?}",
+            intents.intents[1]
+        );
+    };
+    assert_eq!(cancel.client_order_id.as_deref(), Some("stale-2"));
+    assert!(cancel.order_id.is_none());
+    let ActionJson::Replace(replace) = &intents.intents[2] else {
+        panic!(
+            "expected replace action third, got {:?}",
+            intents.intents[2]
+        );
+    };
+    assert_eq!(replace.target_client_order_id.as_deref(), Some("resting-1"));
+    assert_eq!(replace.qty.as_deref(), Some("0.02"));
+    assert_eq!(replace.price.as_deref(), Some("40200"));
     assert_eq!(intents.cancel_client_order_ids, vec!["stale-1".to_string()]);
     assert!(!intents.cancel_all);
     assert!(!intents.flatten);
     assert!(intents.diagnostics.contains_key("sdk"));
 
-    let orders = intents_to_orders(intents.intents.clone()).expect("intents_to_orders");
+    let orders = intents_to_orders(vec![intent.clone()]).expect("intents_to_orders");
     assert_eq!(orders[0].stop_price, Some(Decimal::from(40_000)));
     assert_eq!(orders[0].price, Some(Decimal::from(40_100)));
+    assert_eq!(orders[0].time_in_force, TimeInForce::Day);
+    assert!(orders[0].reduce_only);
 }
 
 fn drive_probe(mut child: std::process::Child) {
@@ -138,6 +195,13 @@ fn drive_probe(mut child: std::process::Child) {
     reader.read_line(&mut line).expect("ready line");
     let ready: ReadyMsg = serde_json::from_str(line.trim()).expect("ready json");
     assert_eq!(ready.msg, "ready");
+    assert_eq!(
+        ready.protocol_version,
+        Some(PROTOCOL_VERSION),
+        "SDK ready must echo protocol_version {PROTOCOL_VERSION}; got {:?}",
+        ready.protocol_version
+    );
+    require_protocol_version(&ready).expect("version accepted");
     assert!(
         ready.capabilities.iter().any(|c| c == "finish"),
         "SDK must advertise finish capability; got {:?}",
@@ -177,10 +241,10 @@ fn drive_probe(mut child: std::process::Child) {
     assert!(status.success(), "probe exited with {status}");
 }
 
-#[test]
-fn rust_wire_fixture_matches_protocol_version() {
-    let init = sample_init();
-    let value = serde_json::to_value(&init).unwrap();
+/// Shape assertions for engine-authored messages: init header, event ctx keys, and the v3
+/// per-order snapshot fields on `pending_orders`.
+fn assert_engine_message_shapes() {
+    let value = serde_json::to_value(sample_init()).unwrap();
     assert_eq!(value["msg"], "init");
     assert_eq!(value["protocol_version"], PROTOCOL_VERSION);
     assert!(!value["instruments"].as_array().unwrap().is_empty());
@@ -205,18 +269,37 @@ fn rust_wire_fixture_matches_protocol_version() {
     ] {
         assert!(event["ctx"].get(key).is_some(), "ctx missing {key}");
     }
+    let pending = &event["ctx"]["pending_orders"][0];
+    for key in [
+        "id",
+        "remaining_qty",
+        "original_qty",
+        "status",
+        "time_in_force",
+        "reduce_only",
+        "placed_at",
+    ] {
+        assert!(pending.get(key).is_some(), "pending order missing {key}");
+    }
+    assert_eq!(pending["status"], "partially_filled");
 
-    let ready = ReadyMsg {
-        msg: "ready".into(),
-        capabilities: vec!["finish".into()],
-    };
     assert_eq!(
-        serde_json::to_value(&ready).unwrap(),
-        serde_json::json!({"msg": "ready", "capabilities": ["finish"]})
+        serde_json::to_value(sample_ready()).unwrap(),
+        serde_json::json!({
+            "msg": "ready",
+            "protocol_version": PROTOCOL_VERSION,
+            "capabilities": ["finish"],
+        })
     );
+}
 
+#[test]
+fn rust_wire_fixture_matches_protocol_version() {
+    assert_engine_message_shapes();
+
+    let init = sample_init();
     let golden: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/protocol/wire_v2.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/protocol/wire_v3.json")).unwrap();
     assert_eq!(golden["protocol_version"], PROTOCOL_VERSION);
     assert_eq!(
         golden["init"]["protocol_version"],
@@ -225,18 +308,57 @@ fn rust_wire_fixture_matches_protocol_version() {
     assert_eq!(
         serde_json::to_value(&init).unwrap(),
         golden["init"],
-        "InitMsg serde drifted from committed wire_v2.json"
+        "InitMsg serde drifted from committed wire_v3.json"
     );
     assert_eq!(
         serde_json::to_value(sample_event(1)).unwrap(),
         golden["event"],
-        "EventMsg serde drifted from committed wire_v2.json"
+        "EventMsg serde drifted from committed wire_v3.json"
     );
     assert_eq!(
         serde_json::to_value(sample_finish(2)).unwrap(),
         golden["finish"],
-        "FinishMsg serde drifted from committed wire_v2.json"
+        "FinishMsg serde drifted from committed wire_v3.json"
     );
+    assert_eq!(
+        serde_json::to_value(sample_ready()).unwrap(),
+        golden["ready"],
+        "ReadyMsg serde drifted from committed wire_v3.json"
+    );
+
+    let locked_intents: IntentsMsg =
+        serde_json::from_value(golden["intents"].clone()).expect("intents fixture parses");
+    assert_probe_intents(&locked_intents, 1);
+    assert_eq!(
+        serde_json::to_value(&locked_intents).unwrap(),
+        golden["intents"],
+        "IntentsMsg serde drifted from committed wire_v3.json"
+    );
+}
+
+/// The frozen v2 fixture must stay byte-stable, and a v2 `ready` (which never carried
+/// `protocol_version`) must be refused with an error naming both versions.
+#[test]
+fn v2_clients_are_refused_with_actionable_error() {
+    let golden_v2: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/protocol/wire_v2.json")).unwrap();
+    assert_eq!(golden_v2["protocol_version"], 2);
+
+    let v2_ready: ReadyMsg =
+        serde_json::from_str(r#"{"msg":"ready","capabilities":["finish"]}"#).unwrap();
+    assert_eq!(v2_ready.protocol_version, None);
+    let error = require_protocol_version(&v2_ready).unwrap_err().to_string();
+    assert!(error.contains("strategy speaks protocol 2"), "{error}");
+    assert!(
+        error.contains(&format!("engine requires {PROTOCOL_VERSION}")),
+        "{error}"
+    );
+    assert!(error.contains("update trading/_sdk"), "{error}");
+
+    let explicit: ReadyMsg =
+        serde_json::from_str(r#"{"msg":"ready","protocol_version":2,"capabilities":[]}"#).unwrap();
+    let error = require_protocol_version(&explicit).unwrap_err().to_string();
+    assert!(error.contains("strategy speaks protocol 2"), "{error}");
 }
 
 #[test]

@@ -54,28 +54,27 @@ struct Args {
     cache_dir: PathBuf,
     #[arg(long)]
     yes: bool,
-    #[arg(long, default_value = "test:EXAMPLE")]
-    instrument: String,
+    #[arg(long, help = "EXCHANGE:SYMBOL (default test:EXAMPLE)")]
+    instrument: Option<String>,
     #[arg(long = "initial-balance", value_parser = parse_balance)]
     initial_balance: Vec<(String, String)>,
     #[arg(long)]
     strategy: Option<PathBuf>,
-    #[arg(long, default_value = "python")]
-    python: String,
     #[arg(
         long,
-        default_value = "auto",
-        help = "Input layout: auto, ohlcv, fx, or jsonl"
+        help = "Python interpreter for external strategies (default python)"
     )]
-    data_format: String,
-    #[arg(long, default_value = "equity")]
-    asset_class: String,
-    #[arg(long, default_value = "10")]
-    fee_bps: u64,
-    #[arg(long, default_value = "5")]
-    slippage_bps: u64,
-    #[arg(long, default_value = "5")]
-    half_spread_bps: u64,
+    python: Option<String>,
+    #[arg(long, help = "Input layout: auto (default), ohlcv, fx, or jsonl")]
+    data_format: Option<String>,
+    #[arg(long, help = "Primary asset class (default equity)")]
+    asset_class: Option<String>,
+    #[arg(long, help = "Taker fee in basis points (default 10)")]
+    fee_bps: Option<u64>,
+    #[arg(long, help = "Slippage in basis points (default 5)")]
+    slippage_bps: Option<u64>,
+    #[arg(long, help = "Synthetic half-spread in basis points (default 5)")]
+    half_spread_bps: Option<u64>,
     #[arg(long, value_parser = parse_positive_decimal)]
     buy_and_hold_qty: Option<Decimal>,
     #[arg(long = "param", value_name = "KEY=JSON", value_parser = parse_strategy_parameter)]
@@ -156,7 +155,7 @@ fn parse_balances(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let cli_balances = parse_balances(&args.initial_balance)?;
-    let requested_data_format = parse_data_format(&args.data_format)?;
+    let requested_data_format = parse_data_format(args.data_format.as_deref().unwrap_or("auto"))?;
     let mut cfg = build_config(&args, &cli_balances, requested_data_format)?;
     apply_cli_overrides(&args, cli_balances, &mut cfg)?;
     if configure_provider(&args, requested_data_format, &mut cfg)? {
@@ -171,6 +170,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Base config: the TOML file when `--config` is given, else built-in defaults filled from
+/// CLI values. Either way, [`apply_cli_overrides`] then applies every explicitly-passed
+/// CLI flag on top, so CLI wins over TOML field by field.
 fn build_config(
     args: &Args,
     balances: &HashMap<athenas_pallas::types::Asset, Decimal>,
@@ -179,12 +181,12 @@ fn build_config(
     if let Some(path) = &args.config {
         return Ok(BacktestConfig::load_toml(path)?);
     }
-    let instrument = parse_instrument(&args.instrument)?;
+    let instrument = parse_instrument(args.instrument.as_deref().unwrap_or("test:EXAMPLE"))?;
     Ok(BacktestConfig {
         data_path: args.data.clone().unwrap_or_default(),
         data_format,
         instrument,
-        asset_class: parse_asset_class(&args.asset_class)?,
+        asset_class: parse_asset_class(args.asset_class.as_deref().unwrap_or("equity"))?,
         balances: if balances.is_empty() {
             HashMap::from([(
                 athenas_pallas::types::Asset::new("USD"),
@@ -193,19 +195,21 @@ fn build_config(
         } else {
             balances.clone()
         },
-        fee_bps: Decimal::from(args.fee_bps),
-        slippage_bps: Decimal::from(args.slippage_bps),
-        half_spread_bps: Decimal::from(args.half_spread_bps),
+        fee_bps: Decimal::from(args.fee_bps.unwrap_or(10)),
+        slippage_bps: Decimal::from(args.slippage_bps.unwrap_or(5)),
+        half_spread_bps: Decimal::from(args.half_spread_bps.unwrap_or(5)),
         buy_and_hold_qty: args.buy_and_hold_qty,
         strategy_path: args.strategy.clone(),
         strategy_parameters: args.strategy_parameter.iter().cloned().collect(),
-        python_exe: args.python.clone(),
+        python_exe: args.python.clone().unwrap_or_else(|| "python".to_string()),
         output_path: args.output.clone(),
         verbose: args.verbose,
         ..BacktestConfig::default()
     })
 }
 
+/// Apply every explicitly-passed CLI flag on top of `cfg` (CLI wins over `--config` TOML).
+/// Flags with built-in defaults are `Option` in [`Args`] so absence is detectable.
 fn apply_cli_overrides(
     args: &Args,
     balances: HashMap<athenas_pallas::types::Asset, Decimal>,
@@ -213,6 +217,27 @@ fn apply_cli_overrides(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(data) = &args.data {
         cfg.data_path = data.clone();
+    }
+    if let Some(instrument) = &args.instrument {
+        cfg.instrument = parse_instrument(instrument)?;
+    }
+    if let Some(asset_class) = &args.asset_class {
+        cfg.asset_class = parse_asset_class(asset_class)?;
+    }
+    if let Some(data_format) = &args.data_format {
+        cfg.data_format = parse_data_format(data_format)?;
+    }
+    if let Some(fee_bps) = args.fee_bps {
+        cfg.fee_bps = Decimal::from(fee_bps);
+    }
+    if let Some(slippage_bps) = args.slippage_bps {
+        cfg.slippage_bps = Decimal::from(slippage_bps);
+    }
+    if let Some(half_spread_bps) = args.half_spread_bps {
+        cfg.half_spread_bps = Decimal::from(half_spread_bps);
+    }
+    if let Some(python) = &args.python {
+        cfg.python_exe = python.clone();
     }
     if !balances.is_empty() {
         cfg.balances = balances;
@@ -351,7 +376,7 @@ fn apply_databento_single_symbol(
             athenas_pallas::data::databento::load_definition_for_symbol(&path, symbol)?,
         )?;
     }
-    if args.instrument == "test:EXAMPLE" {
+    if args.instrument.is_none() {
         cfg.instrument = parse_instrument(&format!("databento:{symbol}"))?;
     }
     if cfg.verbose {
@@ -476,7 +501,7 @@ mod tests {
     fn config_from_args(args: &[&str]) -> BacktestConfig {
         let args = Args::try_parse_from(args).unwrap();
         let balances = HashMap::new();
-        let format = parse_data_format(&args.data_format).unwrap();
+        let format = parse_data_format(args.data_format.as_deref().unwrap_or("auto")).unwrap();
         let mut config = build_config(&args, &balances, format).unwrap();
         apply_cli_overrides(&args, balances, &mut config).unwrap();
         config

@@ -9,6 +9,12 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional, Sequence, Union
 
+#: Wire protocol version this SDK speaks; echoed to the engine in ``ready``.
+PROTOCOL_VERSION = 3
+
+#: ``pending_orders[i]["status"]`` value for a working order with partial executions.
+STATUS_PARTIALLY_FILLED = "partially_filled"
+
 
 @dataclass
 class Ctx:
@@ -70,6 +76,99 @@ def log_return(previous_close: float, close: float) -> Optional[float]:
     return value if math.isfinite(value) else None
 
 
+def is_partially_filled(order: dict) -> bool:
+    """True when a ``pending_orders`` entry has partial executions (v3 ``status`` field)."""
+    return order.get("status") == STATUS_PARTIALLY_FILLED
+
+
+def order_intent(
+    instrument: dict,
+    side: str,
+    order_type: str,
+    qty: str,
+    price: Optional[str] = None,
+    stop_price: Optional[str] = None,
+    *,
+    time_in_force: str = "gtc",
+    reduce_only: bool = False,
+    strategy_id: Optional[str] = None,
+    client_order_id: Optional[str] = None,
+    oco_group: Optional[str] = None,
+) -> dict:
+    """Order-placement intent; optional fields are omitted when left at their defaults.
+
+    ``time_in_force`` is ``"gtc"`` (default), ``"day"``, ``"ioc"``, or ``"fok"``.
+    """
+    if time_in_force not in ("gtc", "day", "ioc", "fok"):
+        raise ValueError(f"invalid time_in_force {time_in_force!r}")
+    intent: dict = {
+        "instrument": instrument,
+        "side": side,
+        "order_type": order_type,
+        "qty": qty,
+    }
+    if price is not None:
+        intent["price"] = price
+    if stop_price is not None:
+        intent["stop_price"] = stop_price
+    if time_in_force != "gtc":
+        intent["time_in_force"] = time_in_force
+    if reduce_only:
+        intent["reduce_only"] = True
+    if strategy_id is not None:
+        intent["strategy_id"] = strategy_id
+    if client_order_id is not None:
+        intent["client_order_id"] = client_order_id
+    if oco_group is not None:
+        intent["oco_group"] = oco_group
+    return intent
+
+
+def cancel_intent(
+    order_id: Optional[str] = None, client_order_id: Optional[str] = None
+) -> dict:
+    """``kind: cancel`` intent targeting exactly one of the engine or client order id."""
+    if (order_id is None) == (client_order_id is None):
+        raise ValueError("cancel requires exactly one of order_id or client_order_id")
+    intent: dict = {"kind": "cancel"}
+    if order_id is not None:
+        intent["order_id"] = order_id
+    else:
+        intent["client_order_id"] = client_order_id
+    return intent
+
+
+def replace_intent(
+    target_order_id: Optional[str] = None,
+    target_client_order_id: Optional[str] = None,
+    *,
+    qty: Optional[str] = None,
+    price: Optional[str] = None,
+    stop_price: Optional[str] = None,
+) -> dict:
+    """``kind: replace`` intent: cancel the target and place a successor.
+
+    Unset overrides inherit the target's fields (``qty`` defaults to its remaining
+    quantity).
+    """
+    if (target_order_id is None) == (target_client_order_id is None):
+        raise ValueError(
+            "replace requires exactly one of target_order_id or target_client_order_id"
+        )
+    intent: dict = {"kind": "replace"}
+    if target_order_id is not None:
+        intent["target_order_id"] = target_order_id
+    else:
+        intent["target_client_order_id"] = target_client_order_id
+    if qty is not None:
+        intent["qty"] = qty
+    if price is not None:
+        intent["price"] = price
+    if stop_price is not None:
+        intent["stop_price"] = stop_price
+    return intent
+
+
 def _read_line() -> dict:
     line = sys.stdin.readline()
     if not line:
@@ -100,11 +199,26 @@ def run(
     msg = _read_line()
     if msg.get("msg") != "init":
         raise RuntimeError(f"expected init, got {msg}")
+    engine_version = msg.get("protocol_version")
+    if engine_version != PROTOCOL_VERSION:
+        raise RuntimeError(
+            f"engine speaks protocol {engine_version}; "
+            f"SDK requires {PROTOCOL_VERSION}"
+        )
     instruments = msg.get("instruments") or []
     session_instrument: Optional[dict] = instruments[0] if instruments else None
     if on_init:
         on_init(msg)
-    sys.stdout.write(json.dumps({"msg": "ready", "capabilities": ["finish"]}) + "\n")
+    sys.stdout.write(
+        json.dumps(
+            {
+                "msg": "ready",
+                "protocol_version": PROTOCOL_VERSION,
+                "capabilities": ["finish"],
+            }
+        )
+        + "\n"
+    )
     sys.stdout.flush()
 
     while True:

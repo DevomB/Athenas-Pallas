@@ -13,8 +13,8 @@ use crate::events::{Event, OrderIntent};
 use crate::instrument::InstrumentId;
 use crate::instrument::InstrumentMeta;
 use crate::strategy::protocol::{
-    intents_to_orders, snapshot_from, EventMsg, FinishMsg, InitMsg, InstrumentInfo, IntentsMsg,
-    ReadyMsg, ShutdownMsg, PROTOCOL_VERSION,
+    actions_to_commands, require_protocol_version, snapshot_from, EventMsg, FinishMsg, InitMsg,
+    InstrumentInfo, IntentsMsg, ReadyMsg, ShutdownMsg, PROTOCOL_VERSION,
 };
 use crate::strategy::{Strategy, StrategyContext, StrategyControl};
 
@@ -186,6 +186,7 @@ impl ExternalStrategy {
                 ready.msg
             )));
         }
+        require_protocol_version(&ready)?;
         self.supports_finish = ready
             .capabilities
             .iter()
@@ -305,7 +306,9 @@ impl ExternalStrategy {
             self.controls.push(StrategyControl::Flatten);
         }
         self.diagnostics.extend(parsed.diagnostics);
-        intents_to_orders(parsed.intents)
+        let actions = actions_to_commands(ctx.state, parsed.intents)?;
+        self.controls.extend(actions.controls);
+        Ok(actions.orders)
     }
 }
 
