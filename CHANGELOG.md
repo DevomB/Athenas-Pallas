@@ -4,6 +4,30 @@
 
 ### Added
 
+- Walk-forward purge, provenance seeds, and benchmark-relative metrics
+  (`pallas-walkforward` / `pallas-sweep`). Per-fold `purge_days` (schedule TOML;
+  `--purge-days` sets the default for folds that omit it; default 0): the train slice now
+  ends at `effective_train_end = min(train_end, test_start - embargo_days - purge_days)` —
+  the embargo validation (`test_start >= train_end + embargo_days`) is unchanged and purge
+  composes on top by trimming the TRAIN side; the exact algebra is recorded verbatim in
+  provenance (`window_algebra`, with `purge_days` and `train_effective_end`, emitted only
+  when a fold purges so no-purge provenance stays byte-identical), and a purge that
+  empties the train window is a named validation error. Optional `seed: u64`
+  (walkforward schedule TOML + `--seed`; sweep TOML top-level `seed` + `--seed`; CLI wins)
+  is recorded in the walkforward provenance JSON and as a `# seed = N` comment above the
+  sweep CSV header — a PROVENANCE STAMP ONLY: the engine replay is deterministic and
+  consumes no randomness; the seed exists for future stochastic components. Walkforward
+  `benchmark = { data = "path.csv" }` (schedule TOML; loaded through the same OHLCV
+  reader; a missing file or an empty test-window slice fails closed) computes the per-fold
+  close-to-close benchmark return over the locked test window and reports `excess_return
+  = test pnl_pct - benchmark_return` as ONE TRAILING fold-CSV column (column-prefix
+  compatible; benchmark-less outputs stay byte-identical) plus
+  `benchmark_return`/`excess_return` in provenance under the named
+  `excess_return_close_to_close` methodology — alpha/beta/tracking error are intentionally
+  omitted (they need per-period strategy/benchmark alignment this tool does not build).
+  Failed test runs never carry a fabricated excess, and a regression test pins that failed
+  training runs are never selected as winners (`select_winner` skips error rows and
+  hard-errors when every row failed).
 - Research metrics, cost and side attribution, and capsule input hashes. New `[research]
   metrics = true` gate (CLI `--research-metrics`; DEFAULT FALSE so default report shapes —
   and the golden fixtures hashed into reproducibility capsules — stay byte-stable) emits

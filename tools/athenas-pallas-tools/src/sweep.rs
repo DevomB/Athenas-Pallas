@@ -10,6 +10,11 @@ use crate::jobs::Job;
 /// Parsed `--sweep` TOML file.
 #[derive(Debug, Deserialize)]
 pub struct SweepFile {
+    /// Optional provenance seed stamp recorded in sweep output (CLI `--seed` wins). The
+    /// engine replay is deterministic and consumes no randomness; the seed exists for
+    /// future stochastic components only.
+    #[serde(default)]
+    pub seed: Option<u64>,
     /// Sweep rows, in file order.
     pub sweep: Vec<SweepRow>,
 }
