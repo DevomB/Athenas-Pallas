@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::config::{
-    instrument_meta_from_config, instrument_metas, validate_instruments, BacktestConfig, DataFormat,
+    instrument_meta_from_config, instrument_metas, validate_instruments,
+    validate_reporting_currency, BacktestConfig, DataFormat,
 };
 use super::corp_actions::CorpActionLedger;
 use super::lifecycle::apply_bar_lifecycle;
@@ -27,13 +28,14 @@ use crate::events::EquityPoint;
 use crate::events::{Event, MarketEvent, OrderIntent};
 use crate::execution::{FeeSchedule, PaperConfig, PaperExecution, ParticipationModel};
 use crate::instrument::calendar::{is_session_open, SessionFilter};
+use crate::instrument::Asset;
 use crate::instrument::{
     apply_due_rolls, DatedFuturesRollPolicy, ExchangeId, InstrumentId, RollLedger, Symbol,
 };
 use crate::metrics::RollingMetrics;
 use crate::series::bar::{default_tick_size, BarSeries, BarSeriesSource};
 use crate::series::interval::periods_per_year_from_interval_for_class;
-use crate::state::{GlobalState, InstrumentRegistry};
+use crate::state::{FxTable, GlobalState, InstrumentRegistry};
 use crate::strategy::{BuyAndHold, Strategy};
 
 /// Orchestrates one replay run.
@@ -142,6 +144,8 @@ struct ReplayRun<'a> {
     roll_policy: Option<DatedFuturesRollPolicy>,
     roll_ledger: RollLedger,
     rolls_applied_through: usize,
+    /// `Some` only for multi-quote registries: reporting currency plus the bound FX table.
+    reporting_fx: Option<(Asset, FxTable)>,
 }
 
 impl<'a> ReplayRun<'a> {
@@ -159,6 +163,8 @@ impl<'a> ReplayRun<'a> {
             .expect("primary instrument was inserted")
             .0;
         state.synthetic_half_spread_bps = cfg.half_spread_bps;
+        let multi_instrument = cfg.extra_instruments.iter().any(|e| e.data_path.is_some());
+        let reporting_fx = resolve_reporting_fx(cfg, &state.registry, multi_instrument)?;
         let risk = configure_risk(cfg, &meta, &mut state);
         let format = resolve_format(&cfg.data_path, cfg.data_format)?;
         let series = load_bar_series(cfg, format)?;
@@ -191,7 +197,7 @@ impl<'a> ReplayRun<'a> {
             symbol: Symbol::new(cfg.instrument.symbol.as_str()),
             format,
             series,
-            multi_instrument: cfg.extra_instruments.iter().any(|e| e.data_path.is_some()),
+            multi_instrument,
             periods_per_year,
             equity: if cfg.record_equity_curve {
                 Vec::with_capacity(capacity)
@@ -213,6 +219,7 @@ impl<'a> ReplayRun<'a> {
             roll_policy: cfg.roll_policy.clone(),
             roll_ledger: RollLedger::default(),
             rolls_applied_through: 0,
+            reporting_fx,
         })
     }
 
@@ -309,7 +316,7 @@ impl<'a> ReplayRun<'a> {
                 &mut self.intents,
             )?;
             self.apply_due_rolls(ts)?;
-            self.record_equity(ts);
+            self.record_equity(ts)?;
         }
         Ok(())
     }
@@ -327,13 +334,13 @@ impl<'a> ReplayRun<'a> {
     }
 
     /// Post-bar settlement shared by both replay loops: corporate actions, dated-futures
-    /// rolls, lifecycle expiry, and the equity sample.
+    /// rolls, lifecycle expiry, the debug reconciliation check, and the equity sample.
     fn settle_bar(&mut self, ts: time::OffsetDateTime) -> crate::Result<()> {
         self.corp_actions.apply_due(&mut self.state, ts);
         self.apply_due_rolls(ts)?;
         apply_bar_lifecycle(&mut self.state, ts);
-        self.record_equity(ts);
-        Ok(())
+        self.state.debug_assert_reconciled();
+        self.record_equity(ts)
     }
 
     fn apply_due_rolls(&mut self, ts: time::OffsetDateTime) -> crate::Result<()> {
@@ -380,7 +387,7 @@ impl<'a> ReplayRun<'a> {
         }
         if changed {
             if let Some(ts) = self.last_event_ts {
-                self.record_equity(ts);
+                self.record_equity(ts)?;
             }
         }
         Ok(())
@@ -407,14 +414,19 @@ impl<'a> ReplayRun<'a> {
         Ok(true)
     }
 
-    fn record_equity(&mut self, ts: time::OffsetDateTime) {
+    fn record_equity(&mut self, ts: time::OffsetDateTime) -> crate::Result<()> {
         if self.first_fill_event.is_none() && !self.state.fill_log.is_empty() {
             self.first_fill_event = Some(self.processed_events);
             self.first_fill_ts = Some(ts);
         }
-        let Some(equity) = record_equity(&self.state, self.multi_instrument, self.primary_ix)
-        else {
-            return;
+        let equity = record_equity(
+            &self.state,
+            self.multi_instrument,
+            self.primary_ix,
+            self.reporting_fx.as_ref(),
+        )?;
+        let Some(equity) = equity else {
+            return Ok(());
         };
         self.metrics.record(equity, self.periods_per_year);
         if self.cfg.record_equity_curve {
@@ -423,6 +435,7 @@ impl<'a> ReplayRun<'a> {
                 equity_quote: equity,
             });
         }
+        Ok(())
     }
 
     fn finish(
@@ -453,6 +466,7 @@ impl<'a> ReplayRun<'a> {
             strategy_diagnostics,
             corp_action_settlements: self.corp_actions.settlements().to_vec(),
             roll_ledger: self.roll_ledger.clone(),
+            cash_flows: self.state.cash_flows.records().to_vec(),
         };
         finalize_report(
             self.cfg,
@@ -490,6 +504,34 @@ fn paper_config_from_backtest(cfg: &BacktestConfig) -> crate::Result<PaperConfig
         participation,
         ..PaperConfig::default()
     })
+}
+
+/// Reporting currency plus bound FX table for runs that sample portfolio-level NAV.
+///
+/// Only multi-instrument replays fold per-quote equities, so they must fail closed on
+/// multi-quote registries without a reporting currency and bound FX pairs. Single-instrument
+/// runs mark the primary row only and never fold across quotes, so they stay untouched.
+fn resolve_reporting_fx(
+    cfg: &BacktestConfig,
+    registry: &InstrumentRegistry,
+    multi_instrument: bool,
+) -> crate::Result<Option<(Asset, FxTable)>> {
+    if !multi_instrument {
+        return Ok(None);
+    }
+    let fx = validate_reporting_currency(cfg, registry)?;
+    let distinct_quotes = registry
+        .iter()
+        .map(|(_, _, meta)| &meta.quote)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    Ok((distinct_quotes > 1).then(|| {
+        let reporting = cfg
+            .reporting_currency
+            .clone()
+            .expect("multi-quote registries were validated to name a reporting currency");
+        (reporting, fx)
+    }))
 }
 
 fn configure_risk(
@@ -541,11 +583,21 @@ fn resolve_periods_per_year(cfg: &BacktestConfig, series: Option<&BarSeries>) ->
     cfg.periods_per_year
 }
 
-fn record_equity(state: &GlobalState, multi: bool, primary_ix: usize) -> Option<Decimal> {
+/// One NAV sample: multi-quote registries convert into the reporting currency (fail-closed on a
+/// missing rate); single-quote registries keep the existing fast paths byte-for-byte.
+fn record_equity(
+    state: &GlobalState,
+    multi: bool,
+    primary_ix: usize,
+    reporting_fx: Option<&(Asset, FxTable)>,
+) -> crate::Result<Option<Decimal>> {
+    if let Some((reporting, fx)) = reporting_fx {
+        return state.portfolio_equity_in(reporting, fx).map(Some);
+    }
     if multi {
-        Some(state.portfolio_equity())
+        Ok(Some(state.portfolio_equity()))
     } else {
-        state.mark_to_market_equity_ix(primary_ix)
+        Ok(state.mark_to_market_equity_ix(primary_ix))
     }
 }
 

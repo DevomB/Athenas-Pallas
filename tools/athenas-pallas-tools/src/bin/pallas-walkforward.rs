@@ -882,6 +882,7 @@ mod tests {
             strategy_diagnostics: Default::default(),
             corp_action_settlements: Vec::new(),
             roll_ledger: Default::default(),
+            cash_flows: Vec::new(),
             reproducibility: None,
         }
     }

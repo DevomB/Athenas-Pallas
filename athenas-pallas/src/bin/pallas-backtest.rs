@@ -82,6 +82,11 @@ struct Args {
     strategy_parameter: Vec<(String, serde_json::Value)>,
     #[arg(long, value_parser = parse_positive_f64)]
     periods_per_year: Option<f64>,
+    #[arg(
+        long,
+        help = "NAV reporting currency; required when instruments quote in more than one asset"
+    )]
+    reporting_currency: Option<String>,
     #[arg(long)]
     output: Option<PathBuf>,
     #[arg(short, long)]
@@ -212,6 +217,9 @@ fn apply_cli_overrides(
     if let Some(periods_per_year) = args.periods_per_year {
         cfg.periods_per_year = periods_per_year;
         cfg.auto_periods_per_year = false;
+    }
+    if let Some(reporting) = &args.reporting_currency {
+        cfg.reporting_currency = Some(athenas_pallas::types::Asset::new(reporting.as_str()));
     }
     cfg.strategy_parameters
         .extend(args.strategy_parameter.iter().cloned());

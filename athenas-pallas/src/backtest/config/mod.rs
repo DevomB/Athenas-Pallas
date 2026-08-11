@@ -150,6 +150,8 @@ pub struct BacktestConfig {
     pub taker_fee_bps: Option<Decimal>,
     /// Cap each fill to this fraction of latest bar volume; `None` = unlimited.
     pub max_bar_participation: Option<Decimal>,
+    /// NAV reporting currency; required when registered instruments quote in more than one asset.
+    pub reporting_currency: Option<Asset>,
 }
 
 impl std::fmt::Debug for BacktestConfig {
@@ -205,6 +207,7 @@ impl Default for BacktestConfig {
             maker_fee_bps: None,
             taker_fee_bps: None,
             max_bar_participation: None,
+            reporting_currency: None,
         }
     }
 }
@@ -433,11 +436,13 @@ fn spot_meta(fields: MetaFields) -> InstrumentMeta {
     }
 }
 
-/// Reject incomplete option economics before replay or strategy initialization.
+/// Reject incomplete option economics and shared cash-regime base assets before replay or
+/// strategy initialization.
 pub fn validate_instruments(
     config: &BacktestConfig,
     instruments: &HashMap<InstrumentId, InstrumentMeta>,
 ) -> crate::Result<()> {
+    validate_distinct_cash_bases(instruments)?;
     let mut sources = std::collections::HashSet::from([config.instrument.clone()]);
     sources.extend(
         config
@@ -479,6 +484,63 @@ pub fn validate_instruments(
         }
     }
     Ok(())
+}
+
+/// Reject registries where two cash-regime rows (asset classes outside Future/Perpetual) share
+/// one base asset: for those rows `balances[base]` is the position authority, and a shared base
+/// would make two instruments claim the same inventory. Futures/perps are positions-authoritative
+/// and may share a base.
+fn validate_distinct_cash_bases(
+    instruments: &HashMap<InstrumentId, InstrumentMeta>,
+) -> crate::Result<()> {
+    let mut rows: Vec<(&InstrumentId, &InstrumentMeta)> = instruments
+        .iter()
+        .filter(|(_, meta)| !matches!(meta.asset_class, AssetClass::Future | AssetClass::Perpetual))
+        .collect();
+    rows.sort_by_key(|&(instrument, _)| instrument);
+    let mut seen: HashMap<&Asset, &InstrumentId> = HashMap::new();
+    for (instrument, meta) in rows {
+        if let Some(other) = seen.insert(&meta.base, instrument) {
+            return Err(crate::Error::Invalid(format!(
+                "instruments {other} and {instrument} share base asset {}; cash-regime rows keep base inventory in balances and require distinct base assets",
+                meta.base
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Fail-closed multi-currency NAV configuration.
+///
+/// Registries whose instruments quote in more than one asset must name a
+/// [`BacktestConfig::reporting_currency`], and every quote↔reporting pair must be bindable from a
+/// registered forex row in the returned [`FxTable`]. Single-quote registries pass through
+/// unchanged (the table is still returned for callers that want it). The runner applies this to
+/// runs that sample portfolio-level NAV (multi-instrument replays); single-instrument runs mark
+/// only the primary row and never fold across quotes.
+pub fn validate_reporting_currency(
+    config: &BacktestConfig,
+    registry: &crate::instrument::InstrumentRegistry,
+) -> crate::Result<crate::state::FxTable> {
+    let fx = crate::state::FxTable::from_registry(registry)?;
+    let quotes: std::collections::BTreeSet<&Asset> =
+        registry.iter().map(|(_, _, meta)| &meta.quote).collect();
+    if quotes.len() <= 1 {
+        return Ok(fx);
+    }
+    let Some(reporting) = &config.reporting_currency else {
+        return Err(crate::Error::Invalid(
+            "multi-currency registry requires reporting_currency".into(),
+        ));
+    };
+    for quote in quotes {
+        if !fx.binds(quote, reporting) {
+            return Err(crate::Error::Invalid(format!(
+                "reporting currency {reporting}: no registered forex instrument binds {quote}<->{reporting}"
+            )));
+        }
+    }
+    Ok(fx)
 }
 
 #[cfg(test)]

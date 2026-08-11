@@ -167,7 +167,14 @@ fn settle_one(
     };
 
     if !cash_delta.is_zero() {
-        state.apply_balance_delta(&quote, cash_delta);
+        state.apply_cash_flow(crate::state::CashFlowRecord {
+            ts,
+            kind: crate::state::CashFlowKind::Dividend,
+            instrument: Some(action.instrument.clone()),
+            asset: quote.clone(),
+            amount: cash_delta,
+            model: "corp_action_schedule",
+        });
     }
     if !position_delta.is_zero() {
         apply_position_delta(state, ix, &base, position_delta, &action.kind);

@@ -1,10 +1,14 @@
 //! Authoritative in-memory book, balances, orders, and positions.
 
 mod account;
+pub mod cashflow;
+pub mod fx;
 mod market;
 pub mod oms;
 
 pub use crate::instrument::{InstrumentIndex, InstrumentMeta, InstrumentRegistry};
+pub use cashflow::{CashFlowKind, CashFlowLedger, CashFlowRecord};
+pub use fx::FxTable;
 
 use self::oms::OrderStore;
 use crate::book::MboBook;
@@ -65,6 +69,8 @@ pub struct GlobalState {
     pub fill_log: Vec<FillRecord>,
     /// Rejected order requests retained for strategy feedback and reporting.
     pub rejection_log: Vec<RejectionRecord>,
+    /// Append-only ledger of non-fill cash movements (funding, coupons, settlements, ...).
+    pub cash_flows: CashFlowLedger,
     /// Risk rejection count.
     pub risk_rejection_count: u64,
     /// Execution rejection count.
@@ -100,6 +106,7 @@ impl GlobalState {
             last_event_ts: None,
             fill_log: Vec::new(),
             rejection_log: Vec::new(),
+            cash_flows: CashFlowLedger::default(),
             risk_rejection_count: 0,
             execution_rejection_count: 0,
             synthetic_half_spread_bps: Decimal::from(5u64),
@@ -139,6 +146,13 @@ impl GlobalState {
         *entry += delta;
     }
 
+    /// Apply one non-fill cash movement: move the balance and append the ledger record.
+    pub fn apply_cash_flow(&mut self, record: CashFlowRecord) {
+        let asset = record.asset.clone();
+        self.apply_balance_delta(&asset, record.amount);
+        self.cash_flows.push(record);
+    }
+
     /// Portfolio mark-to-market in one quote currency (avoids double-counting shared cash).
     pub fn portfolio_equity_for_quote(&self, quote: &Asset) -> Decimal {
         let mut quote_cash_added = false;
@@ -160,15 +174,117 @@ impl GlobalState {
         total
     }
 
-    /// Total portfolio equity across all registered quote currencies.
+    /// Total portfolio equity for a single-quote registry.
+    ///
+    /// Numbers in different quote currencies are unlike units, so this must never fold across
+    /// quotes: multi-quote runs use [`Self::portfolio_equity_in`] with an explicit reporting
+    /// currency instead. Debug builds assert the registry has at most one quote asset.
     pub fn portfolio_equity(&self) -> Decimal {
-        self.registry
+        let quotes = self
+            .registry
             .iter()
             .map(|(_, _, meta)| &meta.quote)
-            .collect::<FxHashSet<_>>()
+            .collect::<FxHashSet<_>>();
+        debug_assert!(
+            quotes.len() <= 1,
+            "portfolio_equity sums unlike quote units; multi-quote registries must use portfolio_equity_in"
+        );
+        quotes
             .into_iter()
             .map(|q| self.portfolio_equity_for_quote(q))
             .fold(Decimal::ZERO, |a, b| a + b)
+    }
+
+    /// Portfolio equity in `reporting`, converting each quote-currency bucket at current FX mids.
+    ///
+    /// Fail-closed: a bucket with non-zero equity whose quote has no bound rate in `fx` is an
+    /// error naming the pair. Every asset is counted exactly once: quote-currency cash in its own
+    /// bucket, cash-regime holdings via their instrument mid unless the base is itself a bucket
+    /// currency (already counted as cash — e.g. the base of an FX conversion row), and margin
+    /// rows via unrealized PnL.
+    pub fn portfolio_equity_in(&self, reporting: &Asset, fx: &FxTable) -> crate::Result<Decimal> {
+        let quotes: std::collections::BTreeSet<&Asset> = self
+            .registry
+            .iter()
+            .map(|(_, _, meta)| &meta.quote)
+            .collect();
+        let mut total = Decimal::ZERO;
+        for quote in &quotes {
+            let mut bucket = self.balances.get(*quote).copied().unwrap_or(Decimal::ZERO);
+            for (ix, _, meta) in self.registry.iter() {
+                if &meta.quote != *quote {
+                    continue;
+                }
+                let cash_regime = !matches!(
+                    meta.asset_class,
+                    crate::instrument::AssetClass::Future
+                        | crate::instrument::AssetClass::Perpetual
+                );
+                if cash_regime && quotes.contains(&meta.base) {
+                    continue;
+                }
+                let mid = self.mid_or_last_ix(ix.0).unwrap_or(Decimal::ZERO);
+                bucket += self.position_value(ix.0, meta, mid);
+            }
+            if bucket.is_zero() {
+                continue;
+            }
+            let rate = fx.rate(self, quote, reporting).ok_or_else(|| {
+                crate::Error::Invalid(format!(
+                    "portfolio equity in {reporting}: no FX rate for {quote}->{reporting}"
+                ))
+            })?;
+            total += bucket * rate;
+        }
+        Ok(total)
+    }
+
+    /// Debug-build invariant: `balances[base]` matches `positions[ix]` for every cash-regime row
+    /// (asset classes outside Future/Perpetual) whose base asset no other cash-regime row shares.
+    ///
+    /// Cash-regime rows keep base inventory in `balances`, so the two views must agree after
+    /// every settlement point. Rows whose base is itself a registry quote currency are exempt:
+    /// that balance is shared cash (see [`Self::portfolio_equity_in`]), not the row's position
+    /// authority. Compiled out of release builds.
+    pub fn debug_assert_reconciled(&self) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let cash_regime = |meta: &InstrumentMeta| {
+            !matches!(
+                meta.asset_class,
+                crate::instrument::AssetClass::Future | crate::instrument::AssetClass::Perpetual
+            )
+        };
+        let quotes: FxHashSet<&Asset> = self
+            .registry
+            .iter()
+            .map(|(_, _, meta)| &meta.quote)
+            .collect();
+        let mut base_rows: FxHashMap<&Asset, usize> = FxHashMap::default();
+        for (_, _, meta) in self.registry.iter() {
+            if cash_regime(meta) {
+                *base_rows.entry(&meta.base).or_insert(0) += 1;
+            }
+        }
+        for (ix, id, meta) in self.registry.iter() {
+            if !cash_regime(meta)
+                || base_rows.get(&meta.base) != Some(&1)
+                || quotes.contains(&meta.base)
+            {
+                continue;
+            }
+            let balance = self
+                .balances
+                .get(&meta.base)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            assert_eq!(
+                balance, self.positions[ix.0],
+                "unreconciled {id}: balances[{}] != positions[{}]",
+                meta.base, ix.0
+            );
+        }
     }
 
     fn position_exposure(meta: &InstrumentMeta, base: Decimal, mid: Decimal) -> Decimal {

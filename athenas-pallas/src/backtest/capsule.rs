@@ -311,6 +311,7 @@ mod tests {
             strategy_diagnostics: serde_json::Map::new(),
             corp_action_settlements: Vec::new(),
             roll_ledger: Default::default(),
+            cash_flows: Vec::new(),
             reproducibility: None,
         }
     }

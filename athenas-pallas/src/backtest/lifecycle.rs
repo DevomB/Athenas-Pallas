@@ -3,16 +3,23 @@
 use rust_decimal::Decimal;
 use time::{Date, Month, OffsetDateTime};
 
+use crate::events::{FillRecord, OrderId, Side};
 use crate::instrument::pricing::{
     apply_perp_funding, bond_coupon_cash, maintenance_margin_required, should_exercise_european,
 };
-use crate::instrument::{AssetClass, InstrumentMeta, OptionExerciseStyle};
-use crate::state::GlobalState;
+use crate::instrument::{AssetClass, InstrumentId, InstrumentMeta, OptionExerciseStyle};
+use crate::state::{CashFlowKind, CashFlowRecord, GlobalState};
 
 /// Default 8h perpetual funding rate when not configured on meta (0.01%).
 pub fn default_perp_funding_rate_8h() -> Decimal {
     Decimal::new(1, 4)
 }
+
+/// Simulation model stamped on fill-log rows written by option expiry cash settlement.
+pub const OPTION_EXPIRY_SIMULATION_MODEL: &str = "option_expiry_cash";
+
+/// Simulation model stamped on fill-log rows written by margin liquidation.
+pub const MARGIN_LIQUIDATION_SIMULATION_MODEL: &str = "margin_liquidation";
 
 /// Perpetual funding settles on the standard 00:00 / 08:00 / 16:00 UTC schedule.
 ///
@@ -36,10 +43,10 @@ pub fn apply_bar_lifecycle(state: &mut GlobalState, ts: OffsetDateTime) {
         };
         let position = state.positions.get(ix).copied().unwrap_or(Decimal::ZERO);
         if should_liquidate(state, ix, &meta, mid, position) {
-            liquidate_position(state, ix, &meta, mid);
+            liquidate_position(state, ts, ix, &meta, mid);
             continue;
         }
-        apply_cash_flow(state, ts, ix, &meta, mid, position);
+        apply_scheduled_cash_flow(state, ts, ix, &meta, mid, position);
     }
 }
 
@@ -63,7 +70,7 @@ fn should_liquidate(
         .is_some_and(|equity| equity < maintenance_margin_required(meta, mid, position))
 }
 
-fn apply_cash_flow(
+fn apply_scheduled_cash_flow(
     state: &mut GlobalState,
     ts: OffsetDateTime,
     ix: usize,
@@ -73,10 +80,10 @@ fn apply_cash_flow(
 ) {
     match meta.asset_class {
         AssetClass::Perpetual if !position.is_zero() && is_funding_time(ts) => {
-            settle_funding(state, meta, mid, position);
+            settle_funding(state, ts, ix, meta, mid, position);
         }
         AssetClass::Bond if is_coupon_date(ts, meta.coupon_payments_per_year.unwrap_or(2)) => {
-            settle_coupon(state, meta);
+            settle_coupon(state, ts, ix, meta);
         }
         AssetClass::Option
             if meta.option_exercise_style == Some(OptionExerciseStyle::European)
@@ -88,23 +95,46 @@ fn apply_cash_flow(
                 .as_ref()
                 .and_then(|underlying| state.mid_or_last(underlying))
             {
-                settle_option(state, ix, meta, underlying_mid, position);
+                settle_option(state, ts, ix, meta, underlying_mid, position);
             }
         }
         _ => {}
     }
 }
 
-fn settle_funding(state: &mut GlobalState, meta: &InstrumentMeta, mid: Decimal, position: Decimal) {
+/// Instrument id for a registry row (rows come from the registry, so the id must exist).
+fn row_id(state: &GlobalState, ix: usize) -> InstrumentId {
+    state
+        .registry
+        .id(crate::state::InstrumentIndex(ix))
+        .cloned()
+        .expect("lifecycle rows come from the registry")
+}
+
+fn settle_funding(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    ix: usize,
+    meta: &InstrumentMeta,
+    mid: Decimal,
+    position: Decimal,
+) {
     let multiplier = meta.contract_multiplier.unwrap_or(Decimal::ONE);
     let notional = mid * position.abs() * multiplier;
     let funding = apply_perp_funding(position, notional, default_perp_funding_rate_8h());
     if !funding.is_zero() {
-        state.apply_balance_delta(&meta.quote, funding);
+        state.apply_cash_flow(CashFlowRecord {
+            ts,
+            kind: CashFlowKind::Funding,
+            instrument: Some(row_id(state, ix)),
+            asset: meta.quote.clone(),
+            amount: funding,
+            model: "constant_1bp_8h",
+        });
     }
 }
 
-fn settle_coupon(state: &mut GlobalState, meta: &InstrumentMeta) {
+fn settle_coupon(state: &mut GlobalState, ts: OffsetDateTime, ix: usize, meta: &InstrumentMeta) {
     let face = meta.face_value.unwrap_or(Decimal::from(1000u64));
     let rate = meta.coupon_rate.unwrap_or(Decimal::new(5, 2));
     let payments = meta.coupon_payments_per_year.unwrap_or(2);
@@ -114,12 +144,20 @@ fn settle_coupon(state: &mut GlobalState, meta: &InstrumentMeta) {
         .copied()
         .unwrap_or(Decimal::ZERO);
     if held > Decimal::ZERO {
-        state.apply_balance_delta(&meta.quote, bond_coupon_cash(rate, face, payments) * held);
+        state.apply_cash_flow(CashFlowRecord {
+            ts,
+            kind: CashFlowKind::Coupon,
+            instrument: Some(row_id(state, ix)),
+            asset: meta.quote.clone(),
+            amount: bond_coupon_cash(rate, face, payments) * held,
+            model: "semiannual_fixed",
+        });
     }
 }
 
 fn settle_option(
     state: &mut GlobalState,
+    ts: OffsetDateTime,
     ix: usize,
     meta: &InstrumentMeta,
     underlying_mid: Decimal,
@@ -128,35 +166,121 @@ fn settle_option(
     let (Some(kind), Some(strike)) = (meta.option_kind, meta.option_strike) else {
         return;
     };
+    let instrument = row_id(state, ix);
     let intrinsic = if should_exercise_european(kind, underlying_mid, strike) {
         crate::instrument::option_intrinsic_value(kind, underlying_mid, strike)
     } else {
         Decimal::ZERO
     };
+    let multiplier = meta.contract_multiplier.unwrap_or(Decimal::ONE);
     if !intrinsic.is_zero() {
-        let multiplier = meta.contract_multiplier.unwrap_or(Decimal::ONE);
-        state.apply_balance_delta(&meta.quote, intrinsic * position * multiplier);
+        state.apply_cash_flow(CashFlowRecord {
+            ts,
+            kind: CashFlowKind::OptionSettlement,
+            instrument: Some(instrument.clone()),
+            asset: meta.quote.clone(),
+            amount: intrinsic * position * multiplier,
+            model: "european_cash_intrinsic",
+        });
     }
-    state.positions[ix] = Decimal::ZERO;
-    state.balances.insert(meta.base.clone(), Decimal::ZERO);
+    close_settled_row(
+        state,
+        ts,
+        ix,
+        meta,
+        CloseSettledRow {
+            instrument,
+            position,
+            price: intrinsic,
+            multiplier,
+            simulation_model: OPTION_EXPIRY_SIMULATION_MODEL,
+        },
+    );
 }
 
 /// Close a leveraged derivative position at `mid`, realizing its mark-to-market exposure into the
-/// quote balance and zeroing the base/position rows. Mirrors the bookkeeping used for option
-/// exercise so equity is conserved at the instant of liquidation.
-fn liquidate_position(state: &mut GlobalState, ix: usize, meta: &InstrumentMeta, mid: Decimal) {
+/// quote balance and closing exactly this row's base/position quantities. Mirrors the bookkeeping
+/// used for option exercise so equity is conserved at the instant of liquidation.
+fn liquidate_position(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    ix: usize,
+    meta: &InstrumentMeta,
+    mid: Decimal,
+) {
     let position = state.positions[ix];
     let entry = state.average_entry_price[ix].unwrap_or(mid);
     let mult = meta.contract_multiplier.unwrap_or(Decimal::ONE);
     let realized = (mid - entry) * position * mult;
+    let instrument = row_id(state, ix);
     if !realized.is_zero() {
-        state.apply_balance_delta(&meta.quote, realized);
+        state.apply_cash_flow(CashFlowRecord {
+            ts,
+            kind: CashFlowKind::Liquidation,
+            instrument: Some(instrument.clone()),
+            asset: meta.quote.clone(),
+            amount: realized,
+            model: "mid_price_liquidation",
+        });
     }
-    state.balances.insert(meta.base.clone(), Decimal::ZERO);
-    if let Some(p) = state.positions.get_mut(ix) {
-        *p = Decimal::ZERO;
-    }
+    close_settled_row(
+        state,
+        ts,
+        ix,
+        meta,
+        CloseSettledRow {
+            instrument,
+            position,
+            price: mid,
+            multiplier: mult,
+            simulation_model: MARGIN_LIQUIDATION_SIMULATION_MODEL,
+        },
+    );
     state.average_entry_price[ix] = None;
+}
+
+/// One settled position row to close: the closing blotter leg plus its signed quantities.
+struct CloseSettledRow {
+    instrument: InstrumentId,
+    position: Decimal,
+    price: Decimal,
+    multiplier: Decimal,
+    simulation_model: &'static str,
+}
+
+/// Flatten a settled row with signed per-row deltas (never zeroing the whole base asset) and
+/// write the closing blotter row, mirroring how scheduled rolls log their legs.
+fn close_settled_row(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    ix: usize,
+    meta: &InstrumentMeta,
+    row: CloseSettledRow,
+) {
+    state.positions[ix] = Decimal::ZERO;
+    state.apply_balance_delta(&meta.base, -row.position);
+    let side = if row.position.is_sign_positive() {
+        Side::Sell
+    } else {
+        Side::Buy
+    };
+    state.fill_count += 1;
+    state.fill_log.push(FillRecord {
+        ts,
+        order_id: OrderId::new_v4(),
+        instrument: row.instrument,
+        side,
+        qty: row.position.abs().to_string(),
+        price: row.price.to_string(),
+        fee: "0".into(),
+        contract_multiplier: Some(row.multiplier.to_string()),
+        simulation_model: Some(row.simulation_model.into()),
+        fee_schedule: None,
+        participation_model: None,
+        client_order_id: None,
+        oco_group: None,
+        strategy_id: None,
+    });
 }
 
 fn is_coupon_date(ts: OffsetDateTime, payments_per_year: u32) -> bool {

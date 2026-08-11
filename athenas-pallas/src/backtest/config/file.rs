@@ -67,6 +67,7 @@ struct RunConfig {
     maker_fee_bps: Option<DecimalValue>,
     taker_fee_bps: Option<DecimalValue>,
     max_bar_participation: Option<DecimalValue>,
+    reporting_currency: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -333,6 +334,13 @@ impl RunConfig {
         if let Some(value) = self.record_equity_curve {
             config.record_equity_curve = value;
         }
+        if let Some(value) = self.reporting_currency.take() {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(invalid("backtest.reporting_currency", "must not be empty"));
+            }
+            config.reporting_currency = Some(Asset::new(value));
+        }
         self.apply_risk_limits(config)?;
         self.apply_fee_schedule(config)?;
         Ok(())
@@ -565,6 +573,20 @@ mod tests {
     fn rejects_invalid_decimal() {
         let value = DecimalValue::String("ten".into());
         assert!(value.parse("fee_bps").is_err());
+    }
+
+    #[test]
+    fn reporting_currency_parses_and_rejects_empty() {
+        let config =
+            BacktestConfig::load_toml_text("[backtest]\nreporting_currency = \"USD\"\n", None)
+                .unwrap();
+        assert_eq!(config.reporting_currency, Some(Asset::new("USD")));
+
+        let error =
+            BacktestConfig::load_toml_text("[backtest]\nreporting_currency = \" \"\n", None)
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("reporting_currency"), "{error}");
     }
 
     #[test]

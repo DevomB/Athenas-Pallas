@@ -20,7 +20,7 @@ use crate::metrics::{
     per_strategy_pnl, summarize_with_fills_and_rf, PerformanceSummary, RollingMetrics,
     StrategyPnlRow,
 };
-use crate::state::GlobalState;
+use crate::state::{CashFlowRecord, GlobalState};
 
 /// Effective run settings serialized with every report.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -148,6 +148,7 @@ pub(crate) struct ReportDetails {
     pub strategy_diagnostics: serde_json::Map<String, serde_json::Value>,
     pub corp_action_settlements: Vec<CorpActionSettlement>,
     pub roll_ledger: RollLedger,
+    pub cash_flows: Vec<CashFlowRecord>,
 }
 
 /// JSON-serializable run output.
@@ -215,6 +216,9 @@ pub struct BacktestReport {
     /// Auditable dated-futures close/open roll ledger.
     #[serde(skip_serializing_if = "RollLedger::is_empty")]
     pub roll_ledger: RollLedger,
+    /// Non-fill cash movements applied during the run (funding, coupons, settlements, ...).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cash_flows: Vec<CashFlowRecord>,
     /// Per-run reproducibility capsule (config + input/report hashes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reproducibility: Option<ReproducibilityCapsule>,
@@ -255,6 +259,7 @@ pub(crate) fn report_from_summary(
         strategy_diagnostics: details.strategy_diagnostics,
         corp_action_settlements: details.corp_action_settlements,
         roll_ledger: details.roll_ledger,
+        cash_flows: details.cash_flows,
         reproducibility: None,
     }
 }

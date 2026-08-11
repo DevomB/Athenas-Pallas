@@ -392,7 +392,7 @@ fn apply_scheduled_roll_validated(
             policy.root, transition.from
         ))
     })?;
-    let to_ix = state.registry.index_of(&transition.to).ok_or_else(|| {
+    state.registry.index_of(&transition.to).ok_or_else(|| {
         Error::Invalid(format!(
             "dated futures roll '{}': next contract {} is not registered",
             policy.root, transition.to
@@ -412,21 +412,50 @@ fn apply_scheduled_roll_validated(
         open_price,
     )?;
 
-    let (quote, from_mult, to_mult) = {
-        let from_meta = state.registry.meta(from_ix).ok_or_else(|| {
+    apply_roll_account_updates(state, policy, transition, &entry, signed_qty, open_price)?;
+
+    state.last_event_ts = Some(ts);
+    push_roll_fill(state, &entry.close, ts);
+    push_roll_fill(state, &entry.open, ts);
+
+    ledger.push(entry);
+    Ok(Some(ledger.len() - 1))
+}
+
+/// Book one validated roll into account state: realized-PnL cash flow, front/back position and
+/// average-entry rows, base-balance legs, and per-strategy attribution.
+///
+/// Fills keep base balances in step with positions (derivative fills push signed base deltas),
+/// so the roll's close/open legs must apply the same base-balance updates.
+fn apply_roll_account_updates(
+    state: &mut GlobalState,
+    policy: &DatedFuturesRollPolicy,
+    transition: &RollTransition,
+    entry: &RollLedgerEntry,
+    signed_qty: Decimal,
+    open_price: Decimal,
+) -> Result<()> {
+    let from_ix = state.registry.index_of(&transition.from).expect("checked");
+    let to_ix = state.registry.index_of(&transition.to).expect("checked");
+    let (quote, from_base, to_base, from_mult, to_mult) = {
+        let missing = |leg: &InstrumentId| {
             Error::Invalid(format!(
-                "dated futures roll '{}': missing meta for {}",
-                policy.root, transition.from
+                "dated futures roll '{}': missing meta for {leg}",
+                policy.root
             ))
-        })?;
-        let to_meta = state.registry.meta(to_ix).ok_or_else(|| {
-            Error::Invalid(format!(
-                "dated futures roll '{}': missing meta for {}",
-                policy.root, transition.to
-            ))
-        })?;
+        };
+        let from_meta = state
+            .registry
+            .meta(from_ix)
+            .ok_or_else(|| missing(&transition.from))?;
+        let to_meta = state
+            .registry
+            .meta(to_ix)
+            .ok_or_else(|| missing(&transition.to))?;
         (
             from_meta.quote.clone(),
+            from_meta.base.clone(),
+            to_meta.base.clone(),
             from_meta.contract_multiplier.unwrap_or(Decimal::ONE),
             to_meta.contract_multiplier.unwrap_or(Decimal::ONE),
         )
@@ -440,19 +469,46 @@ fn apply_scheduled_roll_validated(
     }
 
     if !entry.realized_pnl.is_zero() {
-        state.apply_balance_delta(&quote, entry.realized_pnl);
+        state.apply_cash_flow(crate::state::CashFlowRecord {
+            ts: entry.roll_at,
+            kind: crate::state::CashFlowKind::RollPnl,
+            instrument: Some(transition.from.clone()),
+            asset: quote,
+            amount: entry.realized_pnl,
+            model: "close_open_roll",
+        });
     }
     state.positions[from_ix.0] = Decimal::ZERO;
     state.average_entry_price[from_ix.0] = None;
     state.positions[to_ix.0] = signed_qty;
     state.average_entry_price[to_ix.0] = Some(open_price);
+    state.apply_balance_delta(&from_base, -signed_qty);
+    state.apply_balance_delta(&to_base, signed_qty);
+    migrate_strategy_attribution(state, from_ix.0, to_ix.0);
+    Ok(())
+}
 
-    state.last_event_ts = Some(ts);
-    push_roll_fill(state, &entry.close, ts);
-    push_roll_fill(state, &entry.open, ts);
-
-    ledger.push(entry);
-    Ok(Some(ledger.len() - 1))
+/// Move per-strategy attribution rows from the closed contract to the opened one, the way
+/// corporate actions keep aggregate and per-strategy rows in ratio: the roll preserves each
+/// sleeve's exposure one-for-one on the new leg.
+fn migrate_strategy_attribution(state: &mut GlobalState, from_ix: usize, to_ix: usize) {
+    let keys: Vec<_> = state
+        .strategy_positions
+        .keys()
+        .filter(|(row, _)| *row == from_ix)
+        .cloned()
+        .collect();
+    for (row, strategy_id) in keys {
+        let Some(qty) = state.strategy_positions.remove(&(row, strategy_id.clone())) else {
+            continue;
+        };
+        if !qty.is_zero() {
+            *state
+                .strategy_positions
+                .entry((to_ix, strategy_id))
+                .or_insert(Decimal::ZERO) += qty;
+        }
+    }
 }
 
 fn push_roll_fill(state: &mut GlobalState, leg: &RollFillLeg, ts: OffsetDateTime) {
