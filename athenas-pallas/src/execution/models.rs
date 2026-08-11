@@ -1,6 +1,6 @@
 //! Named deterministic fee schedules and participation caps for paper fills.
 
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 use rust_decimal::Decimal;
 
 /// Whether the fill takes or provides liquidity (affects maker/taker schedules).

@@ -6,7 +6,7 @@ use databento::HistoricalClient;
 
 use super::request::DatabentoFetchConfig;
 use super::schema::PRICE_SCALE;
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 
 pub(super) fn client_from_env() -> Result<HistoricalClient> {
     HistoricalClient::builder()

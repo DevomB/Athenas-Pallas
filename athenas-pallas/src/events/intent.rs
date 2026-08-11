@@ -1,6 +1,7 @@
 //! Strategy order requests before risk/execution.
 
-use crate::types::{ClientOrderId, InstrumentId, OrderType, Side, StrategyId};
+use super::order::{ClientOrderId, OrderType, Side, StrategyId};
+use crate::instrument::InstrumentId;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 

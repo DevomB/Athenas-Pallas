@@ -91,8 +91,8 @@ pub fn merge_sources_iter(sources: &mut [Box<dyn HistoricalSource>]) -> MergedSo
 mod tests {
     use super::*;
     use crate::events::MarketEvent;
+    use crate::instrument::{ExchangeId, Symbol};
     use crate::series::bar::{default_tick_size, BarSeries, BarSeriesSource};
-    use crate::types::{ExchangeId, Symbol};
     use std::path::{Path, PathBuf};
 
     fn source(base: &Path, file: &str, exchange: &str, symbol: &str) -> BarSeriesSource {

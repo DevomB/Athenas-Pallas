@@ -1,9 +1,8 @@
 //! Private account-side events and execution records.
 
+use super::order::{ClientOrderId, OrderId, OrderStatus, OrderType, Side, StrategyId};
 use super::rfc3339_compat;
-use crate::types::{
-    Asset, ClientOrderId, InstrumentId, OrderId, OrderStatus, OrderType, Side, StrategyId,
-};
+use crate::instrument::{Asset, InstrumentId};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;

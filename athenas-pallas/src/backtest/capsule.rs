@@ -12,7 +12,7 @@ use super::config::BacktestConfig;
 use super::report::{BacktestParameters, BacktestReport, DataSourceMetadata};
 use super::source_loader::data_format_name;
 use crate::data::hash::{sha256_bytes, sha256_file};
-use crate::types::InstrumentId;
+use crate::instrument::InstrumentId;
 
 /// SHA-256 binding for one data-side `*.manifest.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -274,7 +274,7 @@ fn is_generated_file(path: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::backtest::report::{DataMetadata, FinalPosition};
-    use crate::types::InstrumentId;
+    use crate::instrument::InstrumentId;
     use rust_decimal::Decimal;
     use std::collections::HashMap;
     use std::io::Write;

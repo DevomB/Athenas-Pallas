@@ -8,7 +8,7 @@ use databento::{dbn::Schema, historical::timeseries::GetRangeParams};
 use super::client::{client_from_env, format_fixed_price, map_api_error};
 use super::manifest::{format_utc, DatabentoInstrumentDefinition};
 use super::request::DatabentoFetchConfig;
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 
 /// Load the unique active definition matching `symbol`.
 pub fn load_definition_for_symbol(

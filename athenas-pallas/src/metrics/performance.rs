@@ -1,8 +1,8 @@
 //! Equity-curve and fill-ledger performance statistics.
 
 use super::ledger::trade_ledger_from_fills;
+use crate::events::EquityPoint;
 use crate::events::FillRecord;
-use crate::types::EquityPoint;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 

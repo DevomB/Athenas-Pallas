@@ -10,7 +10,8 @@ use std::collections::HashMap;
 
 use crate::events::{Event, FillRecord, OrderIntent, RejectionRecord};
 
-use crate::types::{ClientOrderId, InstrumentId, OpenOrder, OrderId, StrategyId};
+use crate::events::{ClientOrderId, OpenOrder, OrderId, StrategyId};
+use crate::instrument::InstrumentId;
 
 /// Wire protocol version advertised in [`InitMsg`] and required by SDK conformance.
 pub const PROTOCOL_VERSION: u32 = 2;
@@ -118,9 +119,9 @@ pub struct EventMsg {
 pub struct IntentJson {
     pub instrument: InstrumentId,
 
-    pub side: crate::types::Side,
+    pub side: crate::events::Side,
 
-    pub order_type: crate::types::OrderType,
+    pub order_type: crate::events::OrderType,
 
     pub qty: String,
 
@@ -240,10 +241,10 @@ fn intent_to_order(intent: IntentJson) -> crate::Result<OrderIntent> {
     let qty: Decimal = intent
         .qty
         .parse()
-        .map_err(|_| crate::error::Error::Invalid(format!("bad qty {}", intent.qty)))?;
+        .map_err(|_| crate::events::Error::Invalid(format!("bad qty {}", intent.qty)))?;
 
     if qty <= Decimal::ZERO {
-        return Err(crate::error::Error::Invalid("qty must be positive".into()));
+        return Err(crate::events::Error::Invalid("qty must be positive".into()));
     }
 
     let price = parse_optional_decimal(intent.price.as_deref(), "price")?;
@@ -267,7 +268,7 @@ fn parse_optional_decimal(value: Option<&str>, name: &str) -> crate::Result<Opti
     value
         .map(|raw| {
             raw.parse()
-                .map_err(|_| crate::error::Error::Invalid(format!("bad {name} {raw}")))
+                .map_err(|_| crate::events::Error::Invalid(format!("bad {name} {raw}")))
         })
         .transpose()
 }
@@ -276,7 +277,7 @@ fn parse_optional_decimal(value: Option<&str>, name: &str) -> crate::Result<Opti
 mod tests {
     use super::*;
 
-    use crate::types::Side;
+    use crate::events::Side;
 
     #[test]
 
@@ -299,7 +300,7 @@ mod tests {
 
             side: Side::Buy,
 
-            order_type: crate::types::OrderType::StopMarket,
+            order_type: crate::events::OrderType::StopMarket,
 
             qty: "1".into(),
 

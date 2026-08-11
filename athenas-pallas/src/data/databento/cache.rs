@@ -18,7 +18,7 @@ use super::manifest::{
 use super::request::DatabentoFetchConfig;
 use super::schema::AdjustmentMode;
 use crate::data::hash::{sha256_bytes, sha256_file};
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 
 /// Compute the engine CSV cache path for a Databento request.
 pub fn cache_path(cfg: &DatabentoFetchConfig) -> PathBuf {

@@ -1,7 +1,7 @@
 //! Borrowed replay events for the zero-allocation tick-replay fast path.
 
 use super::{Event, MarketEvent};
-use crate::types::InstrumentId;
+use crate::instrument::InstrumentId;
 use rust_decimal::Decimal;
 use time::OffsetDateTime;
 

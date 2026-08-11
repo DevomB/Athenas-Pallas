@@ -1,7 +1,7 @@
 //! Realized PnL statistics from chronological fill records.
 
 use crate::events::FillRecord;
-use crate::types::{Side, StrategyId};
+use crate::events::{Side, StrategyId};
 use rust_decimal::prelude::{Signed, ToPrimitive};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, HashMap};
@@ -194,7 +194,8 @@ impl TradeLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{InstrumentId, OrderId};
+    use crate::events::OrderId;
+    use crate::instrument::InstrumentId;
     use time::OffsetDateTime;
 
     fn fill(symbol: &str, side: Side, qty: &str, price: &str, fee: &str) -> FillRecord {

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 
 /// Configure and compile a strategy directory that contains `CMakeLists.txt`.
 pub fn build_cpp_strategy(dir: &Path) -> Result<PathBuf> {

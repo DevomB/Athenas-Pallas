@@ -8,7 +8,7 @@ use time::macros::format_description;
 use time::{Date, OffsetDateTime, PrimitiveDateTime};
 
 use super::schema::{AdjustmentMode, DatabentoOhlcvSchema, DatabentoSType};
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 
 /// Typed historical Databento request configuration.
 #[derive(Clone, Debug)]

@@ -4,12 +4,12 @@ use rust_decimal::Decimal;
 use time::OffsetDateTime;
 
 use super::request::DatabentoFetchConfig;
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 
 pub(super) fn trade_event(
     record: &databento::dbn::TradeMsg,
     cfg: &DatabentoFetchConfig,
-    instrument: &crate::types::InstrumentId,
+    instrument: &crate::instrument::InstrumentId,
 ) -> Result<Option<crate::events::Event>> {
     Ok(Some(crate::events::Event::Market(
         crate::events::MarketEvent::Trade {
@@ -30,7 +30,7 @@ pub(super) fn trade_event(
 pub(super) fn mbp1_event(
     record: &databento::dbn::Mbp1Msg,
     cfg: &DatabentoFetchConfig,
-    instrument: &crate::types::InstrumentId,
+    instrument: &crate::instrument::InstrumentId,
 ) -> Result<Option<crate::events::Event>> {
     let level = &record.levels[0];
     let (Some(bid), Some(ask)) = (
@@ -58,7 +58,7 @@ pub(super) fn mbp1_event(
 pub(super) fn mbp10_event(
     record: &databento::dbn::Mbp10Msg,
     cfg: &DatabentoFetchConfig,
-    instrument: &crate::types::InstrumentId,
+    instrument: &crate::instrument::InstrumentId,
 ) -> Result<Option<crate::events::Event>> {
     let bids = record
         .levels
@@ -93,7 +93,7 @@ pub(super) fn mbp10_event(
 pub(super) fn mbo_event(
     record: &databento::dbn::MboMsg,
     _cfg: &DatabentoFetchConfig,
-    instrument: &crate::types::InstrumentId,
+    instrument: &crate::instrument::InstrumentId,
 ) -> Result<Option<crate::events::Event>> {
     let action = record
         .action()
@@ -152,7 +152,7 @@ fn mbo_flags(flags: &databento::dbn::FlagSet) -> crate::book::MboFlags {
 pub(super) fn status_event(
     record: &databento::dbn::StatusMsg,
     cfg: &DatabentoFetchConfig,
-    instrument: &crate::types::InstrumentId,
+    instrument: &crate::instrument::InstrumentId,
 ) -> Result<Option<crate::events::Event>> {
     Ok(Some(crate::events::Event::Market(
         crate::events::MarketEvent::Status(crate::events::MarketStatusEvent {
@@ -172,7 +172,7 @@ pub(super) fn status_event(
 pub(super) fn imbalance_event(
     record: &databento::dbn::ImbalanceMsg,
     cfg: &DatabentoFetchConfig,
-    instrument: &crate::types::InstrumentId,
+    instrument: &crate::instrument::InstrumentId,
 ) -> Result<Option<crate::events::Event>> {
     Ok(Some(crate::events::Event::Market(
         crate::events::MarketEvent::AuctionImbalance(crate::events::AuctionImbalanceEvent {
@@ -193,7 +193,7 @@ pub(super) fn imbalance_event(
 pub(super) fn statistic_event(
     record: &databento::dbn::StatMsg,
     cfg: &DatabentoFetchConfig,
-    instrument: &crate::types::InstrumentId,
+    instrument: &crate::instrument::InstrumentId,
 ) -> Result<Option<crate::events::Event>> {
     Ok(Some(crate::events::Event::Market(
         crate::events::MarketEvent::Statistic(crate::events::MarketStatisticEvent {
@@ -286,7 +286,7 @@ mod tests {
         let mut config = cfg();
         config.dataset = "GLBX.MDP3".into();
         config.schema = DatabentoOhlcvSchema::Trades;
-        let instrument = crate::types::InstrumentId::new("databento", "ESZ5");
+        let instrument = crate::instrument::InstrumentId::new("databento", "ESZ5");
 
         let crate::events::Event::Market(crate::events::MarketEvent::Trade {
             price,

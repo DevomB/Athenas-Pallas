@@ -6,9 +6,10 @@ pub mod external;
 pub mod protocol;
 pub mod sizing;
 
+use crate::events::{ClientOrderId, OrderId};
 use crate::events::{Event, OrderIntent, ReplayEvent};
+use crate::instrument::InstrumentId;
 use crate::state::GlobalState;
-use crate::types::{ClientOrderId, InstrumentId, OrderId};
 use rust_decimal::Decimal;
 use time::OffsetDateTime;
 

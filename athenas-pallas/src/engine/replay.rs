@@ -1,8 +1,8 @@
 //! Sync replay of recorded event streams.
 
 use crate::engine::risk::RiskEngine;
-use crate::error::Result;
 use crate::events::Event;
+use crate::events::Result;
 use crate::execution::SyncExecutionGateway;
 use crate::state::GlobalState;
 use crate::strategy::Strategy;

@@ -1,7 +1,7 @@
 //! Public market-data events.
 
 use super::rfc3339_compat;
-use crate::types::InstrumentId;
+use crate::instrument::InstrumentId;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;

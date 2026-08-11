@@ -1,14 +1,15 @@
 //! Order intents and strategy controls applied by synchronous dispatch.
 
 use crate::engine::risk::RiskEngine;
-use crate::error::Result;
+use crate::events::Result;
 use crate::events::{
     AccountEvent, ControlEvent, OrderIntent, OrderIntentSource, RejectionKind, RejectionRecord,
 };
+use crate::events::{ClientOrderId, OrderId, OrderType, Side, TradingState};
 use crate::execution::{AccountEvents, SyncExecutionGateway};
+use crate::instrument::InstrumentId;
 use crate::state::{GlobalState, InstrumentIndex};
 use crate::strategy::StrategyControl;
-use crate::types::{ClientOrderId, InstrumentId, OrderId, OrderType, Side, TradingState};
 use rust_decimal::Decimal;
 use time::OffsetDateTime;
 use tracing::{error, warn};

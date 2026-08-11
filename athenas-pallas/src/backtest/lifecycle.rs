@@ -192,14 +192,14 @@ fn option_expired_on(ts: OffsetDateTime, expiry: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instrument::Asset;
     use crate::instrument::{InstrumentRegistry, OptionContractMeta, OptionKind};
-    use crate::types::Asset;
     use std::collections::HashMap;
 
     #[test]
     fn bond_coupon_credits_quote_on_june_first() {
         let mut map = HashMap::new();
-        let id = crate::types::InstrumentId::new("treasury", "UST10Y");
+        let id = crate::instrument::InstrumentId::new("treasury", "UST10Y");
         map.insert(
             id.clone(),
             InstrumentMeta::bond(
@@ -231,11 +231,11 @@ mod tests {
         underlying_mid: Decimal,
         legs: &[(&str, OptionKind, u64, Decimal)],
     ) -> GlobalState {
-        let underlying = crate::types::InstrumentId::new("test", "SPY");
+        let underlying = crate::instrument::InstrumentId::new("test", "SPY");
         let mut map = HashMap::from([(underlying.clone(), InstrumentMeta::spot("SPY", "USD"))]);
         for (symbol, kind, strike, _) in legs {
             map.insert(
-                crate::types::InstrumentId::new("test", *symbol),
+                crate::instrument::InstrumentId::new("test", *symbol),
                 InstrumentMeta::option_meta(
                     *symbol,
                     "USD",
@@ -262,7 +262,7 @@ mod tests {
             underlying_mid,
         ));
         for (symbol, _, _, qty) in legs {
-            let instrument = crate::types::InstrumentId::new("test", *symbol);
+            let instrument = crate::instrument::InstrumentId::new("test", *symbol);
             let ix = state.registry.index_of(&instrument).unwrap().0;
             state.positions[ix] = *qty;
             state.l1[ix] = Some((
@@ -318,7 +318,7 @@ mod tests {
 
     fn perp_state(qty: Decimal, usd: Decimal, mid: Decimal) -> (GlobalState, usize) {
         let mut map = HashMap::new();
-        let id = crate::types::InstrumentId::new("test", "BTCUSDT");
+        let id = crate::instrument::InstrumentId::new("test", "BTCUSDT");
         map.insert(
             id.clone(),
             InstrumentMeta::perpetual("BTC", "USD", None, Some(Decimal::new(1, 1))), // 10% initial

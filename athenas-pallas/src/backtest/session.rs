@@ -75,7 +75,7 @@ fn spawn_external_strategy(
 mod tests {
     use super::*;
     use crate::backtest::DataFormat;
-    use crate::types::Asset;
+    use crate::instrument::Asset;
     use rust_decimal::Decimal;
     use std::path::PathBuf;
 

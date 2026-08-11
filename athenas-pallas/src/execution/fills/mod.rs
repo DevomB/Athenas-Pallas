@@ -13,10 +13,10 @@ use std::sync::Arc;
 
 use super::{apply_slippage, AccountEvents};
 use super::{FeeSchedule, FillModel, LiquidityRole, ParticipationModel, TouchCrossFillModel};
-use crate::error::{Error, Result};
 use crate::events::{AccountEvent, OrderIntent};
+use crate::events::{Error, Result};
+use crate::events::{OpenOrder, OrderId, OrderStatus, OrderType, Side};
 use crate::state::{GlobalState, InstrumentMeta};
-use crate::types::{OpenOrder, OrderId, OrderStatus, OrderType, Side};
 use rust_decimal::Decimal;
 use smallvec::smallvec;
 
@@ -85,7 +85,7 @@ impl FillEngine {
 
     fn meta<'a>(
         state: &'a GlobalState,
-        inst: &crate::types::InstrumentId,
+        inst: &crate::instrument::InstrumentId,
     ) -> Result<&'a InstrumentMeta> {
         state
             .registry
@@ -95,7 +95,7 @@ impl FillEngine {
 
     fn bar_high_low(
         state: &GlobalState,
-        inst: &crate::types::InstrumentId,
+        inst: &crate::instrument::InstrumentId,
     ) -> Option<(Decimal, Decimal)> {
         let ix = state.registry.index_of(inst)?.0;
         let high = state.bar_high.get(ix).and_then(|c| *c)?;
@@ -105,7 +105,7 @@ impl FillEngine {
 
     fn l1_bid_ask(
         state: &GlobalState,
-        inst: &crate::types::InstrumentId,
+        inst: &crate::instrument::InstrumentId,
     ) -> Option<(Decimal, Decimal)> {
         let ix = state.registry.index_of(inst)?.0;
         state
@@ -314,20 +314,20 @@ impl FillEngine {
     /// (limit cross via the configured [`crate::execution::FillModel`], stop trigger on bar
     /// high/low, then market/limit execution price).
     fn try_fill_resting(&self, state: &GlobalState, o: &OpenOrder, out: &mut AccountEvents) {
-        let price = match o.order_type {
-            OrderType::Limit => self.resting_limit_price(state, o),
-            OrderType::StopMarket => self.resting_stop_market_price(state, o),
-            OrderType::StopLimit => self.resting_stop_limit_price(state, o),
-            OrderType::Market => None,
+        let (price, role) = match o.order_type {
+            OrderType::Limit => (self.resting_limit_price(state, o), LiquidityRole::Maker),
+            OrderType::StopMarket => (
+                self.resting_stop_market_price(state, o),
+                LiquidityRole::Taker,
+            ),
+            OrderType::StopLimit => (
+                self.resting_stop_limit_price(state, o),
+                LiquidityRole::Taker,
+            ),
+            OrderType::Market => (None, LiquidityRole::Taker),
         };
         let (Ok(meta), Some(price)) = (Self::meta(state, &o.instrument), price) else {
             return;
-        };
-        let role = match o.order_type {
-            OrderType::Limit => LiquidityRole::Maker,
-            OrderType::Market | OrderType::StopMarket | OrderType::StopLimit => {
-                LiquidityRole::Taker
-            }
         };
         match self.emit_fill_events(state, o, meta, price, o.remaining_qty, role) {
             Ok(events) => out.extend(events),
@@ -388,7 +388,7 @@ impl FillEngine {
     pub(crate) fn poll_after_market_instrument_sync(
         &self,
         state: &GlobalState,
-        instrument: &crate::types::InstrumentId,
+        instrument: &crate::instrument::InstrumentId,
     ) -> Result<AccountEvents> {
         let mut out = AccountEvents::new();
         self.poll_instrument_into(state, instrument, &mut out)?;
@@ -398,7 +398,7 @@ impl FillEngine {
     fn poll_instrument_into(
         &self,
         state: &GlobalState,
-        instrument: &crate::types::InstrumentId,
+        instrument: &crate::instrument::InstrumentId,
         out: &mut AccountEvents,
     ) -> Result<()> {
         let (mut bid, mut ask) = match Self::l1_bid_ask(state, instrument) {
@@ -418,27 +418,37 @@ impl FillEngine {
             .pollable_ids_into(instrument, bid, ask, high, low, &mut candidate_ids);
         let mut filled_oco_groups = rustc_hash::FxHashSet::default();
         for id in &candidate_ids {
-            let Some(o) = state.open_orders.get(id) else {
-                continue;
-            };
-            if o.oco_group
-                .as_ref()
-                .is_some_and(|group| filled_oco_groups.contains(group))
-            {
-                continue;
-            }
-            let before = out.len();
-            self.try_fill_resting(state, o, out);
-            if out[before..]
-                .iter()
-                .any(|event| matches!(event, AccountEvent::Fill { .. }))
-            {
-                if let Some(group) = &o.oco_group {
-                    filled_oco_groups.insert(group.clone());
-                }
+            if let Some(o) = state.open_orders.get(id) {
+                self.poll_candidate(state, o, &mut filled_oco_groups, out);
             }
         }
         Ok(())
+    }
+
+    /// Evaluate one pollable order, skipping it (and marking its group) per OCO semantics.
+    fn poll_candidate(
+        &self,
+        state: &GlobalState,
+        o: &OpenOrder,
+        filled_oco_groups: &mut rustc_hash::FxHashSet<String>,
+        out: &mut AccountEvents,
+    ) {
+        if o.oco_group
+            .as_ref()
+            .is_some_and(|group| filled_oco_groups.contains(group))
+        {
+            return;
+        }
+        let before = out.len();
+        self.try_fill_resting(state, o, out);
+        if out[before..]
+            .iter()
+            .any(|event| matches!(event, AccountEvent::Fill { .. }))
+        {
+            if let Some(group) = &o.oco_group {
+                filled_oco_groups.insert(group.clone());
+            }
+        }
     }
 }
 
@@ -451,8 +461,8 @@ pub(super) mod test_util {
 
     use crate::events::MarketEvent;
     use crate::instrument::InstrumentRegistry;
+    use crate::instrument::{Asset, InstrumentId};
     use crate::state::{GlobalState, InstrumentMeta};
-    use crate::types::{Asset, InstrumentId};
 
     pub(super) fn setup_l1(bid: Decimal, ask: Decimal) -> (GlobalState, InstrumentId) {
         let inst = InstrumentId::new("test", "BTCUSDT");

@@ -12,8 +12,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::error::{Error, Result};
-use crate::types::InstrumentId;
+use crate::events::{Error, Result};
+use crate::instrument::InstrumentId;
 
 /// Simulation model label stamped on every L3-simulated fill.
 ///
@@ -34,10 +34,10 @@ pub enum BookSide {
 
 impl BookSide {
     /// Book side an aggressive `taker` order consumes: buys lift asks, sells hit bids.
-    pub fn taken_by(taker: crate::types::Side) -> Self {
+    pub fn taken_by(taker: crate::events::Side) -> Self {
         match taker {
-            crate::types::Side::Buy => Self::Ask,
-            crate::types::Side::Sell => Self::Bid,
+            crate::events::Side::Buy => Self::Ask,
+            crate::events::Side::Sell => Self::Bid,
         }
     }
 }
@@ -287,6 +287,11 @@ impl MboBook {
                 }
             }
         }
+        self.prune_level_if_empty(side, price);
+    }
+
+    /// Drop the level's queue when emptied so the caller's best-price loop advances.
+    fn prune_level_if_empty(&mut self, side: BookSide, price: Decimal) {
         let empty = self
             .side_queue_mut(side, price)
             .map(|q| q.is_empty())

@@ -8,9 +8,9 @@ pub use crate::instrument::{InstrumentIndex, InstrumentMeta, InstrumentRegistry}
 
 use self::oms::OrderStore;
 use crate::book::MboBook;
+use crate::events::StrategyId;
 use crate::events::{BookL2Snapshot, FillRecord, RejectionRecord};
 use crate::instrument::{Asset, InstrumentId};
-use crate::types::StrategyId;
 use rust_decimal::Decimal;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
@@ -48,7 +48,7 @@ pub struct GlobalState {
     /// Trading paused (risk/engine).
     pub paused: bool,
     /// Algorithmic trading enabled/disabled (distinct from operator [`Self::paused`]).
-    pub trading_state: crate::types::TradingState,
+    pub trading_state: crate::events::TradingState,
     /// Last bar close per row (fallback for mid).
     pub bar_close: Vec<Option<Decimal>>,
     /// Last bar high per row (intrabar fill checks).
@@ -91,7 +91,7 @@ impl GlobalState {
             risk_day_anchor: None,
             daily_risk_quote: None,
             paused: false,
-            trading_state: crate::types::TradingState::Enabled,
+            trading_state: crate::events::TradingState::Enabled,
             bar_close: vec![None; n],
             bar_high: vec![None; n],
             bar_low: vec![None; n],
@@ -129,7 +129,7 @@ impl GlobalState {
     }
 
     /// Mark-to-market equity in `quote` using mids (open positions valued at [`Self::mid_or_last`]).
-    pub fn mark_equity_quote(&self, quote: &crate::types::Asset) -> Decimal {
+    pub fn mark_equity_quote(&self, quote: &crate::instrument::Asset) -> Decimal {
         self.portfolio_equity_for_quote(quote)
     }
 
@@ -269,14 +269,14 @@ impl GlobalState {
 mod tests {
     use super::*;
     use crate::events::AccountEvent;
-    use crate::types::Asset;
-    use crate::types::{OrderId, Side, StrategyId};
+    use crate::events::{OrderId, Side, StrategyId};
+    use crate::instrument::Asset;
     use rust_decimal::Decimal;
     use std::collections::HashMap;
 
     #[test]
     fn apply_bar_uses_configured_synthetic_spread() {
-        let i = crate::types::InstrumentId::new("test", "BTCUSDT");
+        let i = crate::instrument::InstrumentId::new("test", "BTCUSDT");
         let mut inst = HashMap::new();
         inst.insert(
             i.clone(),
@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn mark_equity_includes_cash() {
-        let i = crate::types::InstrumentId::new("test", "BTCUSDT");
+        let i = crate::instrument::InstrumentId::new("test", "BTCUSDT");
         let mut inst = HashMap::new();
         inst.insert(
             i.clone(),
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn strategy_positions_from_tagged_fills() {
-        let i = crate::types::InstrumentId::new("test", "BTCUSDT");
+        let i = crate::instrument::InstrumentId::new("test", "BTCUSDT");
         let mut inst = HashMap::new();
         inst.insert(
             i.clone(),

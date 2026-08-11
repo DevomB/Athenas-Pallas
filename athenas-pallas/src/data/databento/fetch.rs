@@ -23,7 +23,7 @@ use super::normalize::{
 use super::request::DatabentoFetchConfig;
 use super::schema::DatabentoOhlcvSchema;
 use crate::data::hash::sha256_file;
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 
 pub(super) async fn fetch_to_cache(
     cfg: &DatabentoFetchConfig,
@@ -296,7 +296,7 @@ async fn fetch_events_to_cache(
                     record.hd.publisher_id,
                     record.hd.instrument_id,
                 );
-                let instrument = crate::types::InstrumentId::new("databento", symbol);
+                let instrument = crate::instrument::InstrumentId::new("databento", symbol);
                 if let Some(event) = $convert(record, cfg, &instrument)? {
                     serde_json::to_writer(&mut writer, &event)?;
                     writer.write_all(b"\n")?;

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 
 /// Concrete strategy runtime inferred from the filesystem.
 #[derive(Clone, Debug, PartialEq, Eq)]

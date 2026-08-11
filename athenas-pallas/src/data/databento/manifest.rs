@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 
 pub(super) const CACHE_MANIFEST_VERSION: u32 = 2;
 

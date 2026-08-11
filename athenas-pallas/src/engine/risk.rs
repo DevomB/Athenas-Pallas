@@ -1,9 +1,9 @@
 //! Risk checks applied before execution.
 
-use crate::error::Result;
+use crate::events::Result;
 use crate::events::{OrderIntent, OrderIntentSource};
+use crate::instrument::Asset;
 use crate::state::GlobalState;
-use crate::types::Asset;
 use rust_decimal::Decimal;
 
 /// Single risk rule.
@@ -16,7 +16,7 @@ pub trait RiskCheck: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct MaxPositionSize {
     /// Instrument.
-    pub instrument: crate::types::InstrumentId,
+    pub instrument: crate::instrument::InstrumentId,
     /// Max absolute base position after intent.
     pub max_abs: Decimal,
 }
@@ -28,12 +28,12 @@ impl RiskCheck for MaxPositionSize {
         }
         let current = state.position_qty(&self.instrument);
         let sign = match intent.side {
-            crate::types::Side::Buy => Decimal::ONE,
-            crate::types::Side::Sell => -Decimal::ONE,
+            crate::events::Side::Buy => Decimal::ONE,
+            crate::events::Side::Sell => -Decimal::ONE,
         };
         let projected = current + sign * intent.qty;
         if projected.abs() > self.max_abs {
-            return Err(crate::error::Error::RiskRejected(format!(
+            return Err(crate::events::Error::RiskRejected(format!(
                 "position {projected} exceeds max {}",
                 self.max_abs
             )));
@@ -52,7 +52,7 @@ impl RiskCheck for PauseCheck {
             return Ok(());
         }
         if state.paused {
-            return Err(crate::error::Error::RiskRejected("engine paused".into()));
+            return Err(crate::events::Error::RiskRejected("engine paused".into()));
         }
         Ok(())
     }
@@ -78,7 +78,7 @@ impl RiskCheck for MaxDailyLossQuote {
         let current = state.mark_equity_quote(&self.quote);
         let loss = day_start_eq - current;
         if loss > self.max_loss {
-            return Err(crate::error::Error::RiskRejected(format!(
+            return Err(crate::events::Error::RiskRejected(format!(
                 "max daily loss exceeded: {loss} {} (limit {})",
                 self.quote.0, self.max_loss
             )));
@@ -93,7 +93,7 @@ pub struct RejectShort;
 
 impl RiskCheck for RejectShort {
     fn check(&self, state: &GlobalState, intent: &OrderIntent) -> Result<()> {
-        if intent.side != crate::types::Side::Sell {
+        if intent.side != crate::events::Side::Sell {
             return Ok(());
         }
         let Some(meta) = state.registry.meta_by_id(&intent.instrument) else {
@@ -104,7 +104,7 @@ impl RiskCheck for RejectShort {
         }
         let current = state.position_qty(&intent.instrument);
         if current - intent.qty < Decimal::ZERO {
-            return Err(crate::error::Error::RiskRejected(
+            return Err(crate::events::Error::RiskRejected(
                 "short selling not allowed for equity".into(),
             ));
         }
@@ -167,8 +167,9 @@ impl RiskEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::{OrderType, Side};
     use crate::instrument::InstrumentRegistry;
-    use crate::types::{Asset, InstrumentId, OrderType, Side};
+    use crate::instrument::{Asset, InstrumentId};
     use std::collections::HashMap;
 
     #[test]

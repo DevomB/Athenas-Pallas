@@ -12,8 +12,9 @@ pub use positions::{strategy_position_report, StrategyPositionRow};
 mod tests {
     use super::strategy_position_report;
     use crate::events::AccountEvent;
+    use crate::events::{OrderId, Side, StrategyId};
+    use crate::instrument::{Asset, InstrumentId};
     use crate::state::{GlobalState, InstrumentMeta, InstrumentRegistry};
-    use crate::types::{Asset, InstrumentId, OrderId, Side, StrategyId};
     use rust_decimal::Decimal;
     use std::collections::HashMap;
 

@@ -4,7 +4,8 @@ use rust_decimal::Decimal;
 
 use super::{Strategy, StrategyContext};
 use crate::events::{Event, OrderIntent};
-use crate::types::{InstrumentId, OrderType, Side};
+use crate::events::{OrderType, Side};
+use crate::instrument::InstrumentId;
 
 /// Built-in buy-on-first-bar strategy when no external script is given.
 pub struct BuyAndHold {

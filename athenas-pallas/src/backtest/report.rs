@@ -13,6 +13,7 @@ use super::capsule::ReproducibilityCapsule;
 use super::config::{BacktestConfig, DataFormat};
 use super::corp_actions::CorpActionSettlement;
 use super::source_loader::{data_format_name, resolve_format};
+use crate::events::{ClientOrderId, EquityPoint, OrderId, OrderType, Side, StrategyId};
 use crate::events::{FillRecord, OrderIntent, RejectionRecord};
 use crate::instrument::{InstrumentId, RollLedger};
 use crate::metrics::{
@@ -20,7 +21,6 @@ use crate::metrics::{
     StrategyPnlRow,
 };
 use crate::state::GlobalState;
-use crate::types::{ClientOrderId, EquityPoint, OrderId, OrderType, Side, StrategyId};
 
 /// Effective run settings serialized with every report.
 #[derive(Clone, Debug, Default, Serialize)]

@@ -1,9 +1,9 @@
 //! Synchronous execution for backtest hot loops.
 
-use crate::error::Result;
+use crate::events::OrderId;
 use crate::events::OrderIntent;
+use crate::events::Result;
 use crate::state::GlobalState;
-use crate::types::OrderId;
 
 use super::{AccountEvents, FillEngine};
 
@@ -20,14 +20,14 @@ pub trait SyncExecutionGateway: Send + Sync {
         intent: &OrderIntent,
     ) -> Result<AccountEvents> {
         let _ = (state, intent);
-        Err(crate::error::Error::Invalid(
+        Err(crate::events::Error::Invalid(
             "stop market not supported by this gateway".into(),
         ))
     }
     /// Stop limit.
     fn place_stop_limit(&self, state: &GlobalState, intent: &OrderIntent) -> Result<AccountEvents> {
         let _ = (state, intent);
-        Err(crate::error::Error::Invalid(
+        Err(crate::events::Error::Invalid(
             "stop limit not supported by this gateway".into(),
         ))
     }
@@ -47,7 +47,7 @@ pub trait SyncExecutionGateway: Send + Sync {
     fn poll_after_market_instrument(
         &self,
         state: &GlobalState,
-        instrument: &crate::types::InstrumentId,
+        instrument: &crate::instrument::InstrumentId,
     ) -> Result<AccountEvents> {
         let _ = instrument;
         self.poll_after_market(state)
@@ -111,7 +111,7 @@ impl SyncExecutionGateway for PaperExecution {
     fn poll_after_market_instrument(
         &self,
         state: &GlobalState,
-        instrument: &crate::types::InstrumentId,
+        instrument: &crate::instrument::InstrumentId,
     ) -> Result<AccountEvents> {
         self.inner
             .poll_after_market_instrument_sync(state, instrument)

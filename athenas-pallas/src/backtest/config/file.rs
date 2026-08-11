@@ -9,7 +9,7 @@ use super::{
     parse_asset_class, parse_data_format, parse_option_kind, BacktestConfig, ExtraInstrument,
 };
 use crate::backtest::corp_actions::{CorpAction, CorpActionKind};
-use crate::types::{Asset, InstrumentId};
+use crate::instrument::{Asset, InstrumentId};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]

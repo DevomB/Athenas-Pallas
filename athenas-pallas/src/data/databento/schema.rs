@@ -2,7 +2,7 @@
 
 use databento::dbn::{SType, Schema};
 
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 
 pub(super) const PRICE_SCALE: i128 = 1_000_000_000;
 

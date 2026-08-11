@@ -1,8 +1,8 @@
 use super::GlobalState;
 use crate::book::MboEvent;
 use crate::events::{BookL2Snapshot, MarketEvent};
+use crate::instrument::InstrumentId;
 use crate::series::bar::{ticks_to_decimal, Bar};
-use crate::types::InstrumentId;
 use rust_decimal::Decimal;
 use time::OffsetDateTime;
 
@@ -195,8 +195,8 @@ impl GlobalState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instrument::Asset;
     use crate::instrument::{InstrumentMeta, InstrumentRegistry};
-    use crate::types::Asset;
     use std::collections::HashMap;
 
     fn state(instrument: &InstrumentId) -> GlobalState {

@@ -2,19 +2,19 @@
 
 use std::io::{BufRead, BufReader, Read};
 
-use crate::error::Result;
 use crate::events::Event;
+use crate::events::Result;
 
 /// Parse one JSON object per line into engine events (blank lines skipped).
 pub fn read_events_jsonl(r: impl Read) -> Result<Vec<Event>> {
     let mut out = Vec::new();
     for line in BufReader::new(r).lines() {
-        let line = line.map_err(|e| crate::error::Error::Invalid(e.to_string()))?;
+        let line = line.map_err(|e| crate::events::Error::Invalid(e.to_string()))?;
         let t = line.trim();
         if t.is_empty() {
             continue;
         }
-        let ev: Event = serde_json::from_str(t).map_err(crate::error::Error::from)?;
+        let ev: Event = serde_json::from_str(t).map_err(crate::events::Error::from)?;
         out.push(ev);
     }
     Ok(out)

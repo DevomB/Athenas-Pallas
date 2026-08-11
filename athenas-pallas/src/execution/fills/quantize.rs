@@ -2,12 +2,12 @@
 //! and participation-capped before any money math.
 
 use super::FillEngine;
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 use crate::state::{GlobalState, InstrumentMeta};
 use rust_decimal::Decimal;
 
 impl FillEngine {
-    fn bar_volume(state: &GlobalState, inst: &crate::types::InstrumentId) -> Option<Decimal> {
+    fn bar_volume(state: &GlobalState, inst: &crate::instrument::InstrumentId) -> Option<Decimal> {
         state
             .registry
             .index_of(inst)
@@ -17,7 +17,7 @@ impl FillEngine {
     pub(super) fn apply_participation(
         &self,
         state: &GlobalState,
-        inst: &crate::types::InstrumentId,
+        inst: &crate::instrument::InstrumentId,
         meta: &InstrumentMeta,
         qty: Decimal,
     ) -> Result<Decimal> {
@@ -85,8 +85,8 @@ mod tests {
 
     use super::super::test_util::setup_l1;
     use crate::events::{AccountEvent, MarketEvent, OrderIntent};
+    use crate::events::{OrderType, Side};
     use crate::execution::{FillEngine, PaperConfig, ParticipationModel};
-    use crate::types::{OrderType, Side};
 
     #[test]
     fn participation_cap_reduces_qty_and_is_reported() {

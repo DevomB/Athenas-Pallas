@@ -8,7 +8,7 @@ pub use fills::{FillEngine, PaperConfig};
 pub use models::{FeeSchedule, LiquidityRole, ParticipationModel};
 pub use sync_paper::{PaperExecution, SyncExecutionGateway};
 
-use crate::types::Side;
+use crate::events::Side;
 use rust_decimal::Decimal;
 
 /// Inline buffer for synchronous gateway results.

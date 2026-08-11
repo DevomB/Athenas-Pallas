@@ -4,11 +4,11 @@
 
 use super::settlement::FillSettlement;
 use super::FillEngine;
-use crate::error::{Error, Result};
 use crate::events::{AccountEvent, OrderIntent, RejectionKind, RejectionRecord};
+use crate::events::{Error, Result};
+use crate::events::{OpenOrder, OrderId, OrderStatus, OrderType};
 use crate::execution::{AccountEvents, LiquidityRole};
 use crate::state::{GlobalState, InstrumentMeta};
-use crate::types::{OpenOrder, OrderId, OrderStatus, OrderType};
 use rust_decimal::Decimal;
 use smallvec::smallvec;
 
@@ -154,8 +154,8 @@ mod tests {
 
     use super::super::test_util::setup_l1;
     use crate::events::{AccountEvent, MarketEvent, OrderIntent};
+    use crate::events::{OrderStatus, OrderType, Side};
     use crate::execution::{FeeSchedule, FillEngine, PaperConfig};
-    use crate::types::{OrderStatus, OrderType, Side};
 
     #[test]
     fn oco_fill_cancels_sibling_and_prevents_double_fill() {
@@ -173,7 +173,7 @@ mod tests {
                 price: Some(Decimal::from(99u64)),
                 stop_price: None,
                 qty: Decimal::ONE,
-                client_order_id: Some(crate::types::ClientOrderId(client_id.into())),
+                client_order_id: Some(crate::events::ClientOrderId(client_id.into())),
                 oco_group: Some("bracket-1".into()),
                 source: crate::events::OrderIntentSource::User,
                 strategy_id: None,

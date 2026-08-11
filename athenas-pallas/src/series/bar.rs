@@ -12,8 +12,8 @@ use time::macros::format_description;
 use time::{OffsetDateTime, PrimitiveDateTime};
 
 use crate::events::{Event, MarketEvent};
+use crate::instrument::{ExchangeId, InstrumentId, Symbol};
 use crate::series::source::HistoricalSource;
-use crate::types::{ExchangeId, InstrumentId, Symbol};
 
 /// One OHLCV CSV row.
 #[derive(Clone, Debug, Deserialize)]

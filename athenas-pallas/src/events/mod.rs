@@ -1,18 +1,26 @@
-//! Normalized events fed into the engine.
+//! Normalized events fed into the engine, plus the shared domain vocabulary
+//! (order types, ids, errors) they are built from.
 
 mod account;
 mod control;
+mod error;
 mod intent;
 mod market;
 mod metadata;
+mod order;
 mod replay;
 
 pub use account::{AccountEvent, FillRecord, RejectionKind, RejectionRecord};
 pub use control::{ControlEvent, TimerEvent};
+pub use error::{Error, Result};
 pub use intent::{OrderIntent, OrderIntentSource};
 pub use market::{
     AuctionImbalanceEvent, BookL2Snapshot, MarketDataProvenance, MarketEvent, MarketStatisticEvent,
     MarketStatusEvent,
+};
+pub use order::{
+    ClientOrderId, EquityPoint, OpenOrder, OrderId, OrderStatus, OrderType, Side, StrategyId,
+    TradingState,
 };
 pub use replay::ReplayEvent;
 
@@ -60,7 +68,7 @@ mod rfc3339_compat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::InstrumentId;
+    use crate::instrument::InstrumentId;
     use rust_decimal::Decimal;
     use time::macros::datetime;
 

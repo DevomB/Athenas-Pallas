@@ -7,11 +7,11 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::error::{Error, Result};
 use crate::events::FillRecord;
+use crate::events::{Error, Result};
+use crate::events::{OrderId, Side};
 use crate::instrument::registry::InstrumentId;
 use crate::state::GlobalState;
-use crate::types::{OrderId, Side};
 
 /// One dated contract in a roll chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -478,8 +478,8 @@ fn push_roll_fill(state: &mut GlobalState, leg: &RollFillLeg, ts: OffsetDateTime
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instrument::Asset;
     use crate::instrument::{AssetClass, InstrumentMeta, InstrumentRegistry};
-    use crate::types::Asset;
     use rust_decimal::Decimal;
     use std::collections::HashMap;
     use time::macros::datetime;

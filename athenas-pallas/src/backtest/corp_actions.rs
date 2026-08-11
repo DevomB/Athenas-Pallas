@@ -5,8 +5,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::{Date, OffsetDateTime};
 
+use crate::instrument::InstrumentId;
 use crate::state::GlobalState;
-use crate::types::InstrumentId;
 
 /// Kind of corporate action applied to a held position.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,7 +187,7 @@ fn settle_one(
 fn apply_position_delta(
     state: &mut GlobalState,
     ix: usize,
-    base: &crate::types::Asset,
+    base: &crate::instrument::Asset,
     position_delta: Decimal,
     kind: &CorpActionKind,
 ) {
@@ -211,7 +211,7 @@ fn apply_position_delta(
 }
 
 /// Strategy-attributed rows for instrument `ix` (aggregate and per-strategy stay in ratio).
-fn attributed_keys(state: &GlobalState, ix: usize) -> Vec<(usize, crate::types::StrategyId)> {
+fn attributed_keys(state: &GlobalState, ix: usize) -> Vec<(usize, crate::events::StrategyId)> {
     state
         .strategy_positions
         .keys()
@@ -244,8 +244,8 @@ fn apply_stock_dividend_attribution(state: &mut GlobalState, ix: usize, shares_p
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instrument::Asset;
     use crate::instrument::{InstrumentMeta, InstrumentRegistry};
-    use crate::types::Asset;
     use std::collections::HashMap;
     use time::Month;
 

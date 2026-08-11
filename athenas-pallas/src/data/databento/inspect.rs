@@ -10,7 +10,7 @@ use super::cache::cache_path;
 use super::client::{client_from_env, map_api_error};
 use super::manifest::format_utc;
 use super::request::DatabentoFetchConfig;
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 
 /// Read-only request capability and cost inspection.
 #[derive(Clone, Debug, Serialize)]

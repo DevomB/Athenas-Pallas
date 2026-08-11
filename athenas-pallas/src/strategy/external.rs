@@ -7,15 +7,16 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
-use crate::error::{Error, Result};
+use crate::events::ClientOrderId;
+use crate::events::{Error, Result};
 use crate::events::{Event, OrderIntent};
+use crate::instrument::InstrumentId;
 use crate::instrument::InstrumentMeta;
 use crate::strategy::protocol::{
     intents_to_orders, snapshot_from, EventMsg, FinishMsg, InitMsg, InstrumentInfo, IntentsMsg,
     ReadyMsg, ShutdownMsg, PROTOCOL_VERSION,
 };
 use crate::strategy::{Strategy, StrategyContext, StrategyControl};
-use crate::types::{ClientOrderId, InstrumentId};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -94,7 +95,7 @@ impl ExternalStrategy {
         &mut self,
         instrument: InstrumentId,
         meta: &InstrumentMeta,
-        balances: &std::collections::HashMap<crate::types::Asset, rust_decimal::Decimal>,
+        balances: &std::collections::HashMap<crate::instrument::Asset, rust_decimal::Decimal>,
         fee_bps: rust_decimal::Decimal,
     ) -> Result<()> {
         let instruments = std::collections::HashMap::from([(instrument.clone(), meta.clone())]);
@@ -112,7 +113,7 @@ impl ExternalStrategy {
         &mut self,
         instrument: InstrumentId,
         instruments: &std::collections::HashMap<InstrumentId, InstrumentMeta>,
-        balances: &std::collections::HashMap<crate::types::Asset, rust_decimal::Decimal>,
+        balances: &std::collections::HashMap<crate::instrument::Asset, rust_decimal::Decimal>,
         fee_bps: rust_decimal::Decimal,
         parameters: &std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<()> {

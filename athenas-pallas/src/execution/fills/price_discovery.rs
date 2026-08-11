@@ -2,10 +2,10 @@
 //! (L3 order-by-order, L2 displayed depth, L1 touch, bar/last fallback).
 
 use super::FillEngine;
-use crate::error::{Error, Result};
+use crate::events::Side;
+use crate::events::{Error, Result};
 use crate::execution::FillModel;
 use crate::state::GlobalState;
-use crate::types::Side;
 use rust_decimal::Decimal;
 
 impl FillEngine {
@@ -35,7 +35,7 @@ impl FillEngine {
 
     pub(super) fn market_reference(
         state: &GlobalState,
-        inst: &crate::types::InstrumentId,
+        inst: &crate::instrument::InstrumentId,
         side: Side,
     ) -> Option<Decimal> {
         Self::l1_bid_ask(state, inst)
@@ -48,7 +48,7 @@ impl FillEngine {
 
     pub(super) fn l2_market_reference(
         state: &GlobalState,
-        inst: &crate::types::InstrumentId,
+        inst: &crate::instrument::InstrumentId,
         side: Side,
         qty: Decimal,
     ) -> Result<Option<Decimal>> {
@@ -80,7 +80,7 @@ impl FillEngine {
 
     pub(super) fn l3_market_reference(
         state: &GlobalState,
-        inst: &crate::types::InstrumentId,
+        inst: &crate::instrument::InstrumentId,
         side: Side,
         qty: Decimal,
     ) -> Result<Option<(Decimal, &'static str)>> {
@@ -106,8 +106,8 @@ mod tests {
 
     use super::super::test_util::setup_l1;
     use crate::events::{AccountEvent, MarketEvent, OrderIntent};
+    use crate::events::{OrderType, Side};
     use crate::execution::{FillEngine, PaperConfig};
-    use crate::types::{OrderType, Side};
 
     #[test]
     fn buy_limit_at_ask_fills() {

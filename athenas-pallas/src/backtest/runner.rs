@@ -23,6 +23,7 @@ use crate::engine::{
     finalize_strategy_sync, poll_replay_market_instrument_sync,
     process_pending_intents_for_instrument_sync,
 };
+use crate::events::EquityPoint;
 use crate::events::{Event, MarketEvent, OrderIntent};
 use crate::execution::{FeeSchedule, PaperConfig, PaperExecution, ParticipationModel};
 use crate::instrument::calendar::{is_session_open, SessionFilter};
@@ -34,7 +35,6 @@ use crate::series::bar::{default_tick_size, BarSeries, BarSeriesSource};
 use crate::series::interval::periods_per_year_from_interval_for_class;
 use crate::state::{GlobalState, InstrumentRegistry};
 use crate::strategy::{BuyAndHold, Strategy};
-use crate::types::EquityPoint;
 
 /// Orchestrates one replay run.
 pub struct BacktestRunner;

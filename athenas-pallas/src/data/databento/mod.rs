@@ -39,7 +39,7 @@ use fetch::fetch_to_cache;
 use inspect::inspect_request;
 use manifest::write_json_atomic;
 
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 
 /// Resolve or fetch the cached Databento CSV.
 pub fn ensure_cached_csv(cfg: &DatabentoFetchConfig) -> Result<DatabentoCacheResult> {

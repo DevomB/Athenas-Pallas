@@ -6,7 +6,8 @@
 //! trigger/cross condition could be satisfied by the current L1 or bar high/low — `O(log m + k)`
 //! instead of scanning every open order on the instrument each market event.
 
-use crate::types::{InstrumentId, OpenOrder, OrderId, OrderStatus, OrderType, Side};
+use crate::events::{OpenOrder, OrderId, OrderStatus, OrderType, Side};
+use crate::instrument::InstrumentId;
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -218,7 +219,8 @@ impl OrderStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{InstrumentId, OrderType, Side};
+    use crate::events::{OrderType, Side};
+    use crate::instrument::InstrumentId;
 
     fn pollable_ids(
         store: &OrderStore,

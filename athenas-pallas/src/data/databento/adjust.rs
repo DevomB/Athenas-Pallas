@@ -19,7 +19,7 @@ use super::manifest::{format_utc, AdjustmentFactorRecord, DatabentoAdjustedManif
 use super::request::DatabentoFetchConfig;
 use super::schema::AdjustmentMode;
 use crate::data::hash::sha256_file;
-use crate::error::{Error, Result};
+use crate::events::{Error, Result};
 
 pub(super) fn adjusted_request_is_valid(
     cfg: &DatabentoFetchConfig,
@@ -162,6 +162,8 @@ struct ActiveFactor {
     reason: u32,
 }
 
+type FactorKey = (String, String, u32, u32);
+
 fn active_factors(
     factors: &[AdjustmentFactorRecord],
     mode: AdjustmentMode,
@@ -170,37 +172,45 @@ fn active_factors(
     ordered.sort_by(|left, right| left.ts_created.cmp(&right.ts_created));
     let mut active = BTreeMap::new();
     for factor in ordered {
-        if !factor_applies(&factor, mode) {
-            continue;
-        }
-        let key = (
-            factor.event_id.clone(),
-            factor.ex_date.clone(),
-            factor.option,
-            factor.reason,
-        );
-        match factor.status.as_str() {
-            "apply" => {
-                if !factor.factor.is_finite() || factor.factor <= 0.0 {
-                    return Err(Error::Invalid(format!(
-                        "unsupported nonpositive adjustment factor {} for event {}",
-                        factor.factor, factor.event_id
-                    )));
-                }
-                active.insert(key, factor);
-            }
-            "rescind" => {
-                active.remove(&key);
-            }
-            "pending" => {}
-            status => {
-                return Err(Error::Invalid(format!(
-                    "unknown adjustment factor status '{status}'"
-                )))
-            }
+        if factor_applies(&factor, mode) {
+            apply_factor_transition(&mut active, factor)?;
         }
     }
     active.into_values().map(parse_active_factor).collect()
+}
+
+/// Applies one factor record's `apply`/`rescind`/`pending` transition to the active set.
+fn apply_factor_transition(
+    active: &mut BTreeMap<FactorKey, AdjustmentFactorRecord>,
+    factor: AdjustmentFactorRecord,
+) -> Result<()> {
+    let key = (
+        factor.event_id.clone(),
+        factor.ex_date.clone(),
+        factor.option,
+        factor.reason,
+    );
+    match factor.status.as_str() {
+        "apply" => {
+            if !factor.factor.is_finite() || factor.factor <= 0.0 {
+                return Err(Error::Invalid(format!(
+                    "unsupported nonpositive adjustment factor {} for event {}",
+                    factor.factor, factor.event_id
+                )));
+            }
+            active.insert(key, factor);
+        }
+        "rescind" => {
+            active.remove(&key);
+        }
+        "pending" => {}
+        status => {
+            return Err(Error::Invalid(format!(
+                "unknown adjustment factor status '{status}'"
+            )))
+        }
+    }
+    Ok(())
 }
 
 fn factor_applies(factor: &AdjustmentFactorRecord, mode: AdjustmentMode) -> bool {

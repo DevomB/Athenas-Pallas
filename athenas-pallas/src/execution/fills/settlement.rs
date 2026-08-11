@@ -2,14 +2,14 @@
 //! post-fill balance events consume the same derivation.
 
 use super::FillEngine;
-use crate::error::{Error, Result};
 use crate::events::AccountEvent;
+use crate::events::Side;
+use crate::events::{Error, Result};
 use crate::execution::AccountEvents;
 use crate::instrument::pricing::margin_required;
 use crate::instrument::ticks::{notional_decimal, PriceTicks, QtyLots};
 use crate::instrument::AssetClass;
 use crate::state::{GlobalState, InstrumentMeta};
-use crate::types::Side;
 use rust_decimal::prelude::Signed;
 use rust_decimal::Decimal;
 
@@ -42,7 +42,7 @@ impl FillSettlement {
     pub(super) fn of(
         state: &GlobalState,
         meta: &InstrumentMeta,
-        instrument: &crate::types::InstrumentId,
+        instrument: &crate::instrument::InstrumentId,
         side: Side,
         price: Decimal,
         qty: Decimal,
@@ -56,9 +56,7 @@ impl FillSettlement {
             let projected = current + base_delta;
             let realized_pnl =
                 FillEngine::realized_derivative_pnl(state, meta, instrument, side, price, qty);
-            let opens_exposure = current.is_zero()
-                || current.signum() == base_delta.signum()
-                || (!projected.is_zero() && projected.signum() != current.signum());
+            let opens_exposure = opens_exposure(current, base_delta, projected);
             let initial_margin = meta
                 .margin_initial_rate
                 .map(|_| margin_required(meta, price, projected));
@@ -81,41 +79,47 @@ impl FillSettlement {
     }
 }
 
+/// Whether a fill with `base_delta` opens or grows exposure (including a flip through zero).
+fn opens_exposure(current: Decimal, base_delta: Decimal, projected: Decimal) -> bool {
+    current.is_zero()
+        || current.signum() == base_delta.signum()
+        || (!projected.is_zero() && projected.signum() != current.signum())
+}
+
 impl FillEngine {
     pub(super) fn uses_derivative_margin(meta: &InstrumentMeta) -> bool {
         matches!(meta.asset_class, AssetClass::Future | AssetClass::Perpetual)
     }
 
+    /// Contract multiplier applied to notional for contract-sized asset classes; `1` otherwise.
+    fn class_multiplier(meta: &InstrumentMeta) -> Decimal {
+        match meta.asset_class {
+            AssetClass::Future | AssetClass::Perpetual | AssetClass::Option => {
+                meta.contract_multiplier.unwrap_or(Decimal::ONE)
+            }
+            _ => Decimal::ONE,
+        }
+    }
+
     pub(super) fn notional(meta: &InstrumentMeta, price: Decimal, qty: Decimal) -> Decimal {
         let tick = meta.tick_size.unwrap_or(Decimal::new(1, 8));
         let lot = meta.lot_size.unwrap_or(Decimal::ONE);
+        let mult = Self::class_multiplier(meta);
         if PriceTicks::is_exact(price, tick) && QtyLots::is_exact(qty, lot) {
             if let (Some(pt), Some(ql)) = (
                 PriceTicks::from_decimal(price, tick),
                 QtyLots::from_decimal(qty, lot),
             ) {
-                let base = notional_decimal(pt, ql, tick, lot);
-                return match meta.asset_class {
-                    AssetClass::Future | AssetClass::Perpetual | AssetClass::Option => {
-                        base * meta.contract_multiplier.unwrap_or(Decimal::ONE)
-                    }
-                    _ => base,
-                };
+                return notional_decimal(pt, ql, tick, lot) * mult;
             }
         }
-        match meta.asset_class {
-            AssetClass::Future | AssetClass::Perpetual | AssetClass::Option => {
-                let mult = meta.contract_multiplier.unwrap_or(Decimal::ONE);
-                price * qty * mult
-            }
-            _ => price * qty,
-        }
+        price * qty * mult
     }
 
     fn realized_derivative_pnl(
         state: &GlobalState,
         meta: &InstrumentMeta,
-        instrument: &crate::types::InstrumentId,
+        instrument: &crate::instrument::InstrumentId,
         side: Side,
         price: Decimal,
         qty: Decimal,
@@ -147,42 +151,62 @@ impl FillEngine {
         match settlement {
             FillSettlement::Margin {
                 realized_pnl,
-                initial_margin: None,
+                opens_exposure,
+                initial_margin,
                 ..
             } => {
-                // Ponytail: definitions without a rate keep legacy no-margin behavior; import
-                // point-in-time contract metadata before relying on leverage constraints.
-                (quote_free + *realized_pnl >= fee)
-                    .then_some(())
-                    .ok_or_else(|| {
-                        Error::ExecutionRejected("insufficient quote balance for fee".into())
-                    })
+                let margin_due = if *opens_exposure {
+                    *initial_margin
+                } else {
+                    None
+                };
+                Self::margin_check(quote_free, *realized_pnl, margin_due, fee)
             }
-            FillSettlement::Margin {
-                realized_pnl,
-                opens_exposure: false,
-                ..
-            } => (quote_free + *realized_pnl >= fee)
+            FillSettlement::Spot { quote_cash, .. } => {
+                Self::spot_check(quote_free, base_free, side, *quote_cash, qty, fee)
+            }
+        }
+    }
+
+    /// Spot-regime balance check: buys need free quote for notional plus fee, sells need free base.
+    fn spot_check(
+        quote_free: Decimal,
+        base_free: Decimal,
+        side: Side,
+        quote_cash: Decimal,
+        qty: Decimal,
+        fee: Decimal,
+    ) -> Result<()> {
+        match side {
+            Side::Buy if quote_free < -quote_cash + fee => Err(Error::ExecutionRejected(
+                "insufficient quote balance".into(),
+            )),
+            Side::Sell if base_free < qty => {
+                Err(Error::ExecutionRejected("insufficient base balance".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Margin-regime balance check: fees always settle from free quote (plus realized PnL);
+    /// initial margin is due only when the fill opens or grows exposure.
+    fn margin_check(
+        quote_free: Decimal,
+        realized_pnl: Decimal,
+        margin_due: Option<Decimal>,
+        fee: Decimal,
+    ) -> Result<()> {
+        match margin_due {
+            // Ponytail: definitions without a rate keep legacy no-margin behavior; import
+            // point-in-time contract metadata before relying on leverage constraints.
+            None => (quote_free + realized_pnl >= fee)
                 .then_some(())
                 .ok_or_else(|| {
                     Error::ExecutionRejected("insufficient quote balance for fee".into())
                 }),
-            FillSettlement::Margin {
-                realized_pnl,
-                initial_margin: Some(required),
-                ..
-            } => (quote_free + *realized_pnl >= *required + fee)
+            Some(required) => (quote_free + realized_pnl >= required + fee)
                 .then_some(())
                 .ok_or_else(|| Error::ExecutionRejected("insufficient derivative margin".into())),
-            FillSettlement::Spot { quote_cash, .. } => match side {
-                Side::Buy if quote_free < -*quote_cash + fee => Err(Error::ExecutionRejected(
-                    "insufficient quote balance".into(),
-                )),
-                Side::Sell if base_free < qty => {
-                    Err(Error::ExecutionRejected("insufficient base balance".into()))
-                }
-                _ => Ok(()),
-            },
         }
     }
 
@@ -225,12 +249,13 @@ mod tests {
     use rust_decimal::Decimal;
     use time::OffsetDateTime;
 
-    use crate::error::Error;
+    use crate::events::Error;
     use crate::events::{MarketEvent, OrderIntent};
+    use crate::events::{OrderType, Side};
     use crate::execution::{FillEngine, PaperConfig};
     use crate::instrument::InstrumentRegistry;
+    use crate::instrument::{Asset, InstrumentId};
     use crate::state::{GlobalState, InstrumentMeta};
-    use crate::types::{Asset, InstrumentId, OrderType, Side};
 
     #[test]
     fn market_fill_updates_balances_and_fee() {

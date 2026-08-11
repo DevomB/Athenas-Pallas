@@ -1,6 +1,6 @@
 use super::{GlobalState, InstrumentIndex};
 use crate::events::{AccountEvent, FillRecord, RejectionKind, RejectionRecord};
-use crate::types::{OpenOrder, Side};
+use crate::events::{OpenOrder, Side};
 use rust_decimal::prelude::Signed;
 use rust_decimal::Decimal;
 
@@ -211,8 +211,9 @@ fn next_average_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::{OrderId, StrategyId};
+    use crate::instrument::{Asset, InstrumentId};
     use crate::instrument::{InstrumentMeta, InstrumentRegistry};
-    use crate::types::{Asset, InstrumentId, OrderId, StrategyId};
     use std::collections::HashMap;
 
     #[test]
