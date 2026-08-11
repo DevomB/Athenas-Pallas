@@ -4,6 +4,23 @@
 
 ### Added
 
+- Complete fail-closed option contract metadata: `OptionContractMeta` now carries explicit
+  `settlement` (`cash`/`physical`, no default), `deliverable_qty` (required iff physical),
+  `premium_currency` (validated equal to the option row's quote asset),
+  `auto_exercise_threshold` (explicit positive intrinsic-per-unit), a full `expiry_ts`
+  instant, and `effective_ts`/`provenance` point-in-time columns (`toml` for TOML-configured
+  contracts; Unix-epoch `effective_ts` = statically configured). All fields mirror onto
+  `InstrumentMeta` `option_*` columns and the flat TOML surface (`option_settlement`,
+  `option_deliverable_qty`, `option_premium_currency`, `option_auto_exercise_threshold`,
+  `option_exercise_style`, `expiry_ts = "RFC3339"` or legacy date-only `expiry` plus the new
+  `expiry_time_utc = "HH:MM:SS"` — a date alone is now a config error for options with an
+  actionable message). `validate_instruments` fails closed per field; both `european` and
+  `american` are accepted at the metadata level while American EXECUTION stays gated behind
+  a clear error until the exercise/assignment paths ship. Config-level option economics move
+  into a nested `BacktestConfig::option` / `ExtraInstrument::option` (`OptionEconomics`)
+  block; the Databento definitions path still rejects options (exercise style absent from
+  definitions). No behavioral change for non-option runs (golden report byte-identical).
+
 - Real equity short selling behind an off-by-default policy (`[short_selling]` TOML table,
   `--short-selling` CLI flag): shorts stay cash-regime (negative `balances[base]` is the
   borrowed-share liability) with a `ShortLedger` side-vector on `GlobalState` tracking

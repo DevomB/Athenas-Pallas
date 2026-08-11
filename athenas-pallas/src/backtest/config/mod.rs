@@ -11,9 +11,73 @@ use std::sync::Arc;
 
 use super::corp_actions::CorpAction;
 use crate::instrument::{
-    Asset, AssetClass, InstrumentId, InstrumentMeta, OptionContractMeta, OptionExerciseStyle,
-    OptionKind,
+    Asset, AssetClass, InstrumentId, InstrumentMeta, OptionExerciseStyle, OptionKind,
+    OptionSettlement,
 };
+
+/// Explicit option economics shared by the primary instrument and extras.
+///
+/// Every field is `Option` at the config layer; [`validate_instruments`] fails closed on any
+/// option row whose required economics are missing. Nothing is ever inferred from symbols.
+#[derive(Clone, Debug, Default)]
+pub struct OptionEconomics {
+    /// Explicit option right.
+    pub kind: Option<OptionKind>,
+    /// Explicit option strike.
+    pub strike: Option<Decimal>,
+    /// Linked option underlying.
+    pub underlying: Option<InstrumentId>,
+    /// Explicit exercise convention.
+    pub exercise_style: Option<OptionExerciseStyle>,
+    /// Cash or physical settlement.
+    pub settlement: Option<OptionSettlement>,
+    /// Base units of underlying per contract (physical settlement).
+    pub deliverable_qty: Option<Decimal>,
+    /// Currency the premium settles in.
+    pub premium_currency: Option<Asset>,
+    /// Minimum intrinsic per unit at which the holder auto-exercises.
+    pub auto_exercise_threshold: Option<Decimal>,
+    /// Exact expiration instant.
+    pub expiry_ts: Option<time::OffsetDateTime>,
+    /// Instant the metadata snapshot became effective (Unix epoch = static config).
+    pub effective_ts: Option<time::OffsetDateTime>,
+}
+
+impl OptionEconomics {
+    /// Field-wise merge: `other`'s set fields override, unset fields keep existing values
+    /// (mirrors how scalar TOML/CLI settings compose).
+    pub(crate) fn merge_from(&mut self, other: OptionEconomics) {
+        let OptionEconomics {
+            kind,
+            strike,
+            underlying,
+            exercise_style,
+            settlement,
+            deliverable_qty,
+            premium_currency,
+            auto_exercise_threshold,
+            expiry_ts,
+            effective_ts,
+        } = other;
+        merge_field(&mut self.kind, kind);
+        merge_field(&mut self.strike, strike);
+        merge_field(&mut self.underlying, underlying);
+        merge_field(&mut self.exercise_style, exercise_style);
+        merge_field(&mut self.settlement, settlement);
+        merge_field(&mut self.deliverable_qty, deliverable_qty);
+        merge_field(&mut self.premium_currency, premium_currency);
+        merge_field(&mut self.auto_exercise_threshold, auto_exercise_threshold);
+        merge_field(&mut self.expiry_ts, expiry_ts);
+        merge_field(&mut self.effective_ts, effective_ts);
+    }
+}
+
+/// Overwrite `target` only when `value` is set.
+fn merge_field<T>(target: &mut Option<T>, value: Option<T>) {
+    if value.is_some() {
+        *target = value;
+    }
+}
 
 /// Extra instrument registered alongside the primary backtest symbol.
 #[derive(Clone, Debug)]
@@ -32,12 +96,8 @@ pub struct ExtraInstrument {
     pub expiry: Option<String>,
     /// Optional initial margin rate.
     pub margin_initial_rate: Option<Decimal>,
-    /// Explicit option right.
-    pub option_kind: Option<OptionKind>,
-    /// Explicit option strike.
-    pub option_strike: Option<Decimal>,
-    /// Linked option underlying.
-    pub option_underlying: Option<InstrumentId>,
+    /// Explicit option economics.
+    pub option: OptionEconomics,
     /// Historical CSV for this symbol (multi-instrument replay).
     pub data_path: Option<PathBuf>,
     /// CSV layout for `data_path`.
@@ -79,6 +139,16 @@ pub fn parse_option_kind(s: &str) -> Result<OptionKind, String> {
         "put" => Ok(OptionKind::Put),
         _ => Err(format!("unsupported option kind `{s}`; use call or put")),
     }
+}
+
+/// Parse an explicit option exercise style.
+pub fn parse_option_exercise_style(s: &str) -> Result<OptionExerciseStyle, String> {
+    OptionExerciseStyle::parse(s)
+}
+
+/// Parse an explicit option settlement kind.
+pub fn parse_option_settlement(s: &str) -> Result<OptionSettlement, String> {
+    OptionSettlement::parse(s)
 }
 
 /// Parse user-facing data-format aliases.
@@ -155,9 +225,8 @@ pub struct BacktestConfig {
     pub tick_size: Option<Decimal>,
     pub contract_multiplier: Option<Decimal>,
     pub expiry: Option<String>,
-    pub option_kind: Option<OptionKind>,
-    pub option_strike: Option<Decimal>,
-    pub option_underlying: Option<InstrumentId>,
+    /// Explicit option economics for the primary instrument (fail-closed when incomplete).
+    pub option: OptionEconomics,
     pub record_equity_curve: bool,
     pub strategy_path: Option<PathBuf>,
     /// Arbitrary JSON-compatible parameters forwarded to external strategy initialization.
@@ -237,9 +306,7 @@ impl Default for BacktestConfig {
             tick_size: None,
             contract_multiplier: None,
             expiry: None,
-            option_kind: None,
-            option_strike: None,
-            option_underlying: None,
+            option: OptionEconomics::default(),
             record_equity_curve: true,
             strategy_path: None,
             strategy_parameters: HashMap::new(),
@@ -330,9 +397,7 @@ pub fn instrument_meta_from_config(cfg: &BacktestConfig) -> InstrumentMeta {
         contract_multiplier: cfg.contract_multiplier,
         expiry: cfg.expiry.clone(),
         margin_initial_rate: cfg.margin_initial_rate,
-        option_kind: cfg.option_kind,
-        option_strike: cfg.option_strike,
-        option_underlying: cfg.option_underlying.clone(),
+        option: cfg.option.clone(),
     })
 }
 
@@ -360,9 +425,7 @@ pub fn instrument_meta_from_extra(extra: &ExtraInstrument) -> InstrumentMeta {
         contract_multiplier: extra.contract_multiplier,
         expiry: extra.expiry.clone(),
         margin_initial_rate: extra.margin_initial_rate,
-        option_kind: extra.option_kind,
-        option_strike: extra.option_strike,
-        option_underlying: extra.option_underlying.clone(),
+        option: extra.option.clone(),
     })
 }
 
@@ -375,9 +438,7 @@ struct MetaFields {
     contract_multiplier: Option<Decimal>,
     expiry: Option<String>,
     margin_initial_rate: Option<Decimal>,
-    option_kind: Option<OptionKind>,
-    option_strike: Option<Decimal>,
-    option_underlying: Option<InstrumentId>,
+    option: OptionEconomics,
 }
 
 fn build_instrument_meta(fields: MetaFields) -> InstrumentMeta {
@@ -414,25 +475,42 @@ fn perpetual_meta(fields: MetaFields) -> InstrumentMeta {
     )
 }
 
-/// Listed option: incomplete economics default to sentinel values rejected later by
-/// [`validate_instruments`].
+/// Provenance recorded on option metadata built from config (TOML or programmatic
+/// [`BacktestConfig`] fields).
+pub const OPTION_PROVENANCE_TOML: &str = "toml";
+
+/// Listed option: config fields map one-to-one onto the `option_*` metadata columns with no
+/// sentinel values; incomplete economics stay `None` and are rejected by
+/// [`validate_instruments`] before replay.
 fn option_instrument_meta(fields: MetaFields) -> InstrumentMeta {
-    InstrumentMeta::option_meta(
-        fields.base,
-        fields.quote,
-        OptionContractMeta {
-            contract_multiplier: fields.contract_multiplier.unwrap_or(Decimal::ONE),
-            tick_size: fields.tick_size.unwrap_or(Decimal::new(1, 2)),
-            margin_initial_rate: fields.margin_initial_rate,
-            expiry: fields.expiry.unwrap_or_default(),
-            exercise_style: OptionExerciseStyle::European,
-            kind: fields.option_kind.unwrap_or(OptionKind::Call),
-            strike: fields.option_strike.unwrap_or(Decimal::ZERO),
-            underlying: fields
-                .option_underlying
-                .unwrap_or_else(|| InstrumentId::new("", "")),
-        },
-    )
+    let option = fields.option;
+    // Legacy `expiry` stays informational; when only `expiry_ts` is configured the date
+    // column is derived from it so both views agree.
+    let expiry = fields
+        .expiry
+        .or_else(|| option.expiry_ts.map(|ts| ts.date().to_string()));
+    let mut meta = InstrumentMeta::spot(fields.base, fields.quote);
+    meta.asset_class = AssetClass::Option;
+    meta.contract_multiplier = Some(fields.contract_multiplier.unwrap_or(Decimal::ONE));
+    meta.tick_size = Some(fields.tick_size.unwrap_or(Decimal::new(1, 2)));
+    meta.expiry = expiry;
+    meta.margin_initial_rate = fields.margin_initial_rate;
+    meta.option_kind = option.kind;
+    meta.option_exercise_style = option.exercise_style;
+    meta.option_strike = option.strike;
+    meta.option_underlying = option.underlying;
+    meta.option_settlement = option.settlement;
+    meta.option_deliverable_qty = option.deliverable_qty;
+    meta.option_premium_currency = option.premium_currency;
+    meta.option_auto_exercise_threshold = option.auto_exercise_threshold;
+    meta.option_expiry_ts = option.expiry_ts;
+    meta.option_effective_ts = Some(
+        option
+            .effective_ts
+            .unwrap_or(time::OffsetDateTime::UNIX_EPOCH),
+    );
+    meta.option_provenance = Some(OPTION_PROVENANCE_TOML.to_owned());
+    meta
 }
 
 /// Fixed-income bond: 1000 face, 5% semi-annual coupon defaults.
@@ -471,24 +549,15 @@ fn spot_meta(fields: MetaFields) -> InstrumentMeta {
     } else {
         (lot_size, tick_size)
     };
-    InstrumentMeta {
-        base: Asset::new(base),
-        quote: Asset::new(quote),
-        asset_class,
-        lot_size,
-        contract_multiplier,
-        tick_size,
-        expiry: expiry.clone(),
-        margin_initial_rate,
-        face_value: None,
-        coupon_rate: None,
-        coupon_payments_per_year: None,
-        maturity: expiry,
-        option_kind: None,
-        option_exercise_style: None,
-        option_strike: None,
-        option_underlying: None,
-    }
+    let mut meta = InstrumentMeta::spot(base, quote);
+    meta.asset_class = asset_class;
+    meta.lot_size = lot_size;
+    meta.contract_multiplier = contract_multiplier;
+    meta.tick_size = tick_size;
+    meta.expiry = expiry.clone();
+    meta.margin_initial_rate = margin_initial_rate;
+    meta.maturity = expiry;
+    meta
 }
 
 /// Reject incomplete option economics and shared cash-regime base assets before replay or
@@ -510,18 +579,14 @@ pub fn validate_instruments(
         if meta.asset_class != AssetClass::Option {
             continue;
         }
-        if meta.option_kind.is_none()
-            || meta.option_exercise_style != Some(OptionExerciseStyle::European)
-            || meta
-                .option_strike
-                .is_none_or(|strike| strike <= Decimal::ZERO)
-            || meta
-                .contract_multiplier
-                .is_none_or(|multiplier| multiplier <= Decimal::ZERO)
-            || meta.expiry.as_deref().is_none_or(str::is_empty)
-        {
+        validate_option_economics(instrument, meta)?;
+        // Metadata-level acceptance covers both exercise styles; American EXECUTION paths
+        // (early exercise / scheduled assignment) have not shipped yet, so replay fails
+        // closed rather than silently treating an American contract as European.
+        if meta.option_exercise_style == Some(OptionExerciseStyle::American) {
             return Err(crate::Error::Invalid(format!(
-                "option {instrument} requires European exercise style, option_kind, positive option_strike, contract_multiplier, and expiry"
+                "option {instrument}: American exercise execution is not yet supported; \
+                 configure option_exercise_style = \"european\""
             )));
         }
         let underlying = meta.option_underlying.as_ref().ok_or_else(|| {
@@ -539,6 +604,108 @@ pub fn validate_instruments(
         }
     }
     Ok(())
+}
+
+/// Fail-closed per-row option economics: every field explicit, nothing inferred.
+fn validate_option_economics(
+    instrument: &InstrumentId,
+    meta: &InstrumentMeta,
+) -> crate::Result<()> {
+    let invalid = |message: String| Err(crate::Error::Invalid(message));
+    if meta.option_kind.is_none() {
+        return invalid(format!(
+            "option {instrument} requires option_kind (call or put)"
+        ));
+    }
+    if meta.option_exercise_style.is_none() {
+        return invalid(format!(
+            "option {instrument} requires option_exercise_style (european or american)"
+        ));
+    }
+    if meta
+        .option_strike
+        .is_none_or(|strike| strike <= Decimal::ZERO)
+    {
+        return invalid(format!(
+            "option {instrument} requires a positive option_strike"
+        ));
+    }
+    if meta
+        .contract_multiplier
+        .is_none_or(|multiplier| multiplier <= Decimal::ZERO)
+    {
+        return invalid(format!(
+            "option {instrument} requires a positive contract_multiplier"
+        ));
+    }
+    if meta.option_expiry_ts.is_none() {
+        return invalid(format!(
+            "option {instrument} requires a full expiration instant: set expiry_ts = \"RFC3339\" \
+             or a date-only expiry = \"YYYY-MM-DD\" plus expiry_time_utc = \"HH:MM:SS\" \
+             (a date alone does not identify the expiry instant)"
+        ));
+    }
+    validate_option_settlement_fields(instrument, meta)?;
+    match meta.option_premium_currency.as_ref() {
+        None => {
+            return invalid(format!(
+                "option {instrument} requires option_premium_currency"
+            ))
+        }
+        // The engine settles premiums through the option row's quote balance, so a
+        // premium currency differing from the quote asset has no funding path.
+        Some(premium) if *premium != meta.quote => {
+            return invalid(format!(
+                "option {instrument} premium currency {premium} must equal the quote asset {}",
+                meta.quote
+            ))
+        }
+        Some(_) => {}
+    }
+    if meta
+        .option_auto_exercise_threshold
+        .is_none_or(|threshold| threshold <= Decimal::ZERO)
+    {
+        return invalid(format!(
+            "option {instrument} requires a positive option_auto_exercise_threshold \
+             (intrinsic value per unit below which the holder abandons the contract)"
+        ));
+    }
+    Ok(())
+}
+
+/// Settlement kind plus its deliverable: physical requires a positive deliverable quantity;
+/// cash forbids one (it would be dead configuration masking an intent mismatch).
+fn validate_option_settlement_fields(
+    instrument: &InstrumentId,
+    meta: &InstrumentMeta,
+) -> crate::Result<()> {
+    match meta.option_settlement {
+        None => Err(crate::Error::Invalid(format!(
+            "option {instrument} requires option_settlement (cash or physical)"
+        ))),
+        Some(OptionSettlement::Physical) => {
+            if meta
+                .option_deliverable_qty
+                .is_none_or(|qty| qty <= Decimal::ZERO)
+            {
+                return Err(crate::Error::Invalid(format!(
+                    "option {instrument} with physical settlement requires a positive \
+                     option_deliverable_qty (base units of underlying per contract)"
+                )));
+            }
+            Ok(())
+        }
+        Some(OptionSettlement::Cash) => {
+            if meta.option_deliverable_qty.is_some() {
+                return Err(crate::Error::Invalid(format!(
+                    "option {instrument} with cash settlement must not set \
+                     option_deliverable_qty; use settlement = physical for delivery"
+                )));
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Reject registries where two cash-regime rows (asset classes outside Future/Perpetual) share
@@ -619,14 +786,27 @@ mod tests {
         let config = BacktestConfig {
             instrument: option.clone(),
             asset_class: AssetClass::Option,
-            option_kind: Some(OptionKind::Call),
-            option_strike: Some(Decimal::from(100u64)),
-            option_underlying: Some(underlying.clone()),
+            option: OptionEconomics {
+                kind: Some(OptionKind::Call),
+                strike: Some(Decimal::from(100u64)),
+                underlying: Some(underlying.clone()),
+                exercise_style: Some(OptionExerciseStyle::European),
+                settlement: Some(OptionSettlement::Cash),
+                deliverable_qty: None,
+                premium_currency: Some(Asset::new("USD")),
+                auto_exercise_threshold: Some(Decimal::new(1, 2)),
+                expiry_ts: Some(time::macros::datetime!(2025-01-17 20:00:00 UTC)),
+                effective_ts: None,
+            },
             contract_multiplier: Some(Decimal::from(100u64)),
             expiry: Some("2025-01-17".into()),
             ..BacktestConfig::default()
         };
         let option_meta = instrument_meta_from_config(&config);
+        assert_eq!(
+            option_meta.option_provenance.as_deref(),
+            Some(OPTION_PROVENANCE_TOML)
+        );
         let mut instruments = HashMap::from([(option.clone(), option_meta)]);
         assert!(validate_instruments(&config, &instruments).is_err());
 
@@ -640,9 +820,7 @@ mod tests {
             contract_multiplier: None,
             expiry: None,
             margin_initial_rate: None,
-            option_kind: None,
-            option_strike: None,
-            option_underlying: None,
+            option: OptionEconomics::default(),
             data_path: Some(PathBuf::from("spy.csv")),
             data_format: Some(DataFormat::Ohlcv),
         });
@@ -651,6 +829,8 @@ mod tests {
         instruments.get_mut(&option).unwrap().option_exercise_style =
             Some(OptionExerciseStyle::American);
         let error = validate_instruments(&config, &instruments).unwrap_err();
-        assert!(error.to_string().contains("European exercise style"));
+        assert!(error
+            .to_string()
+            .contains("American exercise execution is not yet supported"));
     }
 }

@@ -16,7 +16,7 @@ pub use pricing::{
 };
 pub use registry::{
     AssetClass, InstrumentId, InstrumentMeta, InstrumentRegistry, OptionContractMeta,
-    OptionExerciseStyle,
+    OptionExerciseStyle, OptionSettlement,
 };
 pub use roll::{
     apply_due_rolls, apply_scheduled_roll, build_roll_entry, DatedContractLeg,

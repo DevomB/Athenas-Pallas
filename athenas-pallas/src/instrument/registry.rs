@@ -68,7 +68,61 @@ pub enum OptionExerciseStyle {
     American,
 }
 
+impl OptionExerciseStyle {
+    /// Canonical lowercase name (wire format for reports and strategy protocol).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::European => "european",
+            Self::American => "american",
+        }
+    }
+
+    /// Parse an explicit user-facing exercise-style label (no symbol inference).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "european" => Ok(Self::European),
+            "american" => Ok(Self::American),
+            other => Err(format!(
+                "unsupported option exercise style `{other}`; use european or american"
+            )),
+        }
+    }
+}
+
+/// How an option contract settles when exercised or assigned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionSettlement {
+    /// Intrinsic value settles in the quote currency.
+    Cash,
+    /// The deliverable quantity of the underlying moves at the strike.
+    Physical,
+}
+
+impl OptionSettlement {
+    /// Canonical lowercase name (wire format for reports and strategy protocol).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Cash => "cash",
+            Self::Physical => "physical",
+        }
+    }
+
+    /// Parse an explicit user-facing settlement label (no symbol inference).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cash" => Ok(Self::Cash),
+            "physical" => Ok(Self::Physical),
+            other => Err(format!(
+                "unsupported option settlement `{other}`; use cash or physical"
+            )),
+        }
+    }
+}
+
 /// Typed economics required for one listed option.
+///
+/// Every field is explicit: nothing here is ever inferred from a symbol, and the
+/// engine fails closed when config leaves a required field unset.
 #[derive(Clone, Debug)]
 pub struct OptionContractMeta {
     /// Quote value of one price point.
@@ -77,16 +131,31 @@ pub struct OptionContractMeta {
     pub tick_size: rust_decimal::Decimal,
     /// Optional short-option margin rate.
     pub margin_initial_rate: Option<rust_decimal::Decimal>,
-    /// Expiration date.
+    /// Expiration date (`YYYY-MM-DD`, informational; settlement keys off [`Self::expiry_ts`]).
     pub expiry: String,
+    /// Exact expiration instant (drives the placement gate and expiry settlement).
+    pub expiry_ts: time::OffsetDateTime,
     /// Exercise convention.
     pub exercise_style: OptionExerciseStyle,
+    /// Cash or physical settlement (required; no default).
+    pub settlement: OptionSettlement,
+    /// Base units of underlying delivered per contract (required iff physical settlement).
+    pub deliverable_qty: Option<rust_decimal::Decimal>,
+    /// Currency the premium settles in (must match the option row's quote asset).
+    pub premium_currency: Asset,
+    /// Minimum intrinsic value per unit at which the holder exercises (required explicit).
+    pub auto_exercise_threshold: rust_decimal::Decimal,
     /// Call or put.
     pub kind: OptionKind,
     /// Strike in quote units.
     pub strike: rust_decimal::Decimal,
     /// Linked underlying instrument.
     pub underlying: InstrumentId,
+    /// Instant this metadata snapshot became effective (Unix epoch = statically configured
+    /// for the whole run).
+    pub effective_ts: time::OffsetDateTime,
+    /// Where the metadata came from (`toml` for TOML-configured contracts).
+    pub provenance: String,
 }
 
 /// Static metadata for an instrument.
@@ -124,15 +193,29 @@ pub struct InstrumentMeta {
     pub option_strike: Option<rust_decimal::Decimal>,
     /// Linked underlying instrument for option settlement.
     pub option_underlying: Option<InstrumentId>,
+    /// Cash or physical option settlement.
+    pub option_settlement: Option<OptionSettlement>,
+    /// Base units of underlying delivered per contract (physical settlement).
+    pub option_deliverable_qty: Option<rust_decimal::Decimal>,
+    /// Currency the option premium settles in.
+    pub option_premium_currency: Option<Asset>,
+    /// Minimum intrinsic per unit at which the holder auto-exercises.
+    pub option_auto_exercise_threshold: Option<rust_decimal::Decimal>,
+    /// Exact option expiration instant.
+    pub option_expiry_ts: Option<time::OffsetDateTime>,
+    /// Instant the option metadata snapshot became effective.
+    pub option_effective_ts: Option<time::OffsetDateTime>,
+    /// Where the option metadata came from (e.g. `toml`).
+    pub option_provenance: Option<String>,
 }
 
 impl InstrumentMeta {
-    /// Crypto-style spot pair.
-    pub fn spot(base: impl Into<Asset>, quote: impl Into<Asset>) -> Self {
+    /// All-`None` metadata base shared by every constructor.
+    fn empty(base: Asset, quote: Asset, asset_class: AssetClass) -> Self {
         Self {
-            base: base.into(),
-            quote: quote.into(),
-            asset_class: AssetClass::Crypto,
+            base,
+            quote,
+            asset_class,
             lot_size: None,
             contract_multiplier: None,
             tick_size: None,
@@ -146,7 +229,19 @@ impl InstrumentMeta {
             option_exercise_style: None,
             option_strike: None,
             option_underlying: None,
+            option_settlement: None,
+            option_deliverable_qty: None,
+            option_premium_currency: None,
+            option_auto_exercise_threshold: None,
+            option_expiry_ts: None,
+            option_effective_ts: None,
+            option_provenance: None,
         }
+    }
+
+    /// Crypto-style spot pair.
+    pub fn spot(base: impl Into<Asset>, quote: impl Into<Asset>) -> Self {
+        Self::empty(base.into(), quote.into(), AssetClass::Crypto)
     }
 
     /// Listed future (qty = contracts).
@@ -159,22 +254,11 @@ impl InstrumentMeta {
         expiry: Option<String>,
     ) -> Self {
         Self {
-            base: base.into(),
-            quote: quote.into(),
-            asset_class: AssetClass::Future,
             lot_size,
             contract_multiplier: Some(contract_multiplier),
             tick_size: Some(tick_size),
             expiry,
-            margin_initial_rate: None,
-            face_value: None,
-            coupon_rate: None,
-            coupon_payments_per_year: None,
-            maturity: None,
-            option_kind: None,
-            option_exercise_style: None,
-            option_strike: None,
-            option_underlying: None,
+            ..Self::empty(base.into(), quote.into(), AssetClass::Future)
         }
     }
 
@@ -186,22 +270,9 @@ impl InstrumentMeta {
         margin_initial_rate: Option<rust_decimal::Decimal>,
     ) -> Self {
         Self {
-            base: base.into(),
-            quote: quote.into(),
-            asset_class: AssetClass::Perpetual,
-            lot_size: None,
             contract_multiplier,
-            tick_size: None,
-            expiry: None,
             margin_initial_rate,
-            face_value: None,
-            coupon_rate: None,
-            coupon_payments_per_year: None,
-            maturity: None,
-            option_kind: None,
-            option_exercise_style: None,
-            option_strike: None,
-            option_underlying: None,
+            ..Self::empty(base.into(), quote.into(), AssetClass::Perpetual)
         }
     }
 
@@ -215,22 +286,11 @@ impl InstrumentMeta {
         maturity: Option<String>,
     ) -> Self {
         Self {
-            base: base.into(),
-            quote: quote.into(),
-            asset_class: AssetClass::Bond,
-            lot_size: None,
-            contract_multiplier: None,
-            tick_size: None,
-            expiry: None,
-            margin_initial_rate: None,
             face_value: Some(face_value),
             coupon_rate: Some(coupon_rate),
             coupon_payments_per_year: Some(coupon_payments_per_year),
             maturity,
-            option_kind: None,
-            option_exercise_style: None,
-            option_strike: None,
-            option_underlying: None,
+            ..Self::empty(base.into(), quote.into(), AssetClass::Bond)
         }
     }
 
@@ -241,22 +301,22 @@ impl InstrumentMeta {
         contract: OptionContractMeta,
     ) -> Self {
         Self {
-            base: base.into(),
-            quote: quote.into(),
-            asset_class: AssetClass::Option,
-            lot_size: None,
             contract_multiplier: Some(contract.contract_multiplier),
             tick_size: Some(contract.tick_size),
             expiry: Some(contract.expiry),
             margin_initial_rate: contract.margin_initial_rate,
-            face_value: None,
-            coupon_rate: None,
-            coupon_payments_per_year: None,
-            maturity: None,
             option_kind: Some(contract.kind),
             option_exercise_style: Some(contract.exercise_style),
             option_strike: Some(contract.strike),
             option_underlying: Some(contract.underlying),
+            option_settlement: Some(contract.settlement),
+            option_deliverable_qty: contract.deliverable_qty,
+            option_premium_currency: Some(contract.premium_currency),
+            option_auto_exercise_threshold: Some(contract.auto_exercise_threshold),
+            option_expiry_ts: Some(contract.expiry_ts),
+            option_effective_ts: Some(contract.effective_ts),
+            option_provenance: Some(contract.provenance),
+            ..Self::empty(base.into(), quote.into(), AssetClass::Option)
         }
     }
 }

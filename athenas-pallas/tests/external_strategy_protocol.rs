@@ -160,9 +160,7 @@ fn equity_extra_aapl() -> ExtraInstrument {
         contract_multiplier: None,
         expiry: None,
         margin_initial_rate: None,
-        option_kind: None,
-        option_strike: None,
-        option_underlying: None,
+        option: Default::default(),
         data_path: None,
         data_format: None,
     }

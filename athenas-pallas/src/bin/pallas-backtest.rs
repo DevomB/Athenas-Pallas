@@ -450,15 +450,15 @@ fn apply_databento_definition(
         .map(|value| value.parse())
         .transpose()?;
     cfg.expiry = definition.expiration;
-    cfg.option_kind = definition
+    cfg.option.kind = definition
         .option_kind
         .map(|value| parse_option_kind(&value).map_err(athenas_pallas::Error::Invalid))
         .transpose()?;
-    cfg.option_strike = definition
+    cfg.option.strike = definition
         .option_strike
         .map(|value| value.parse())
         .transpose()?;
-    cfg.option_underlying = definition
+    cfg.option.underlying = definition
         .option_underlying
         .map(|symbol| athenas_pallas::types::InstrumentId::new("databento", symbol));
     Ok(())

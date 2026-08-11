@@ -175,6 +175,38 @@ fn short_disabled_matches_legacy_rejection() {
         .is_none());
 }
 
+/// Borrow-event kinds recorded in a report's `short_selling` section, in order.
+fn borrow_event_kinds(report: &BacktestReport) -> Vec<BorrowEventKind> {
+    report
+        .short_selling
+        .as_ref()
+        .unwrap()
+        .borrow_events
+        .iter()
+        .map(|event| event.kind)
+        .collect()
+}
+
+/// Flat +100 PnL scenario shared by the partial/full cover variants: proceeds 1000 minus
+/// cover 900, position flat, no fees or borrow cost, ledger fully returned.
+fn assert_cover_scenario_economics(report: &BacktestReport) {
+    assert_eq!(pnl(report), Decimal::from(100u64));
+    assert_eq!(final_qty(report, &example_instrument()), Decimal::ZERO);
+    assert_eq!(report.total_fees.parse::<Decimal>().unwrap(), Decimal::ZERO);
+    let short = report.short_selling.as_ref().unwrap();
+    assert_eq!(short.margin_model, "reg_t_simple");
+    assert_eq!(short.initial_pct, "0.5");
+    assert_eq!(short.maintenance_pct, "0.3");
+    assert_eq!(
+        short.total_borrow_cost.parse::<Decimal>().unwrap(),
+        Decimal::ZERO
+    );
+    assert_eq!(
+        short.borrow_events.last().unwrap().kind,
+        BorrowEventKind::Return
+    );
+}
+
 #[test]
 fn short_open_partial_cover_full_cover_reversal_agree() {
     // Bars: 100, 100, 90, 90, 90. Short 10 on bar 1 fills bar 2 open @100 (+1000).
@@ -202,35 +234,11 @@ fn short_open_partial_cover_full_cover_reversal_agree() {
         vec![(1, Side::Sell, Decimal::TEN), (3, Side::Buy, Decimal::TEN)],
     );
 
-    // Economics agree: proceeds 1000 - cover 900 = +100 PnL, flat, everything released.
-    for report in [&report_partial, &report_full] {
-        assert_eq!(pnl(report), Decimal::from(100u64));
-        assert_eq!(final_qty(report, &example_instrument()), Decimal::ZERO);
-        assert_eq!(report.total_fees.parse::<Decimal>().unwrap(), Decimal::ZERO);
-        let short = report.short_selling.as_ref().unwrap();
-        assert_eq!(short.margin_model, "reg_t_simple");
-        assert_eq!(short.initial_pct, "0.5");
-        assert_eq!(short.maintenance_pct, "0.3");
-        assert_eq!(
-            short.total_borrow_cost.parse::<Decimal>().unwrap(),
-            Decimal::ZERO
-        );
-        assert_eq!(
-            short.borrow_events.last().unwrap().kind,
-            BorrowEventKind::Return
-        );
-    }
+    assert_cover_scenario_economics(&report_partial);
+    assert_cover_scenario_economics(&report_full);
     assert_eq!(report_partial.pnl, report_full.pnl);
-    let events_partial: Vec<BorrowEventKind> = report_partial
-        .short_selling
-        .as_ref()
-        .unwrap()
-        .borrow_events
-        .iter()
-        .map(|event| event.kind)
-        .collect();
     assert_eq!(
-        events_partial,
+        borrow_event_kinds(&report_partial),
         vec![
             BorrowEventKind::Open,
             BorrowEventKind::Cover,
@@ -256,15 +264,10 @@ fn short_open_partial_cover_full_cover_reversal_agree() {
         final_qty(&report_reversal, &example_instrument()),
         Decimal::from(2u64)
     );
-    let kinds: Vec<BorrowEventKind> = report_reversal
-        .short_selling
-        .as_ref()
-        .unwrap()
-        .borrow_events
-        .iter()
-        .map(|event| event.kind)
-        .collect();
-    assert_eq!(kinds, vec![BorrowEventKind::Open, BorrowEventKind::Return]);
+    assert_eq!(
+        borrow_event_kinds(&report_reversal),
+        vec![BorrowEventKind::Open, BorrowEventKind::Return]
+    );
     assert_eq!(report_reversal.fill_count, 3);
 }
 

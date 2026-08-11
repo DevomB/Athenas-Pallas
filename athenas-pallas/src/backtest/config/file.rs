@@ -6,8 +6,9 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use super::{
-    parse_asset_class, parse_data_format, parse_day_expiry, parse_oco_trigger, parse_option_kind,
-    BacktestConfig, ExtraInstrument,
+    parse_asset_class, parse_data_format, parse_day_expiry, parse_oco_trigger,
+    parse_option_exercise_style, parse_option_kind, parse_option_settlement, BacktestConfig,
+    ExtraInstrument, OptionEconomics,
 };
 use crate::backtest::corp_actions::{CorpAction, CorpActionKind};
 use crate::execution::{BorrowRecall, BorrowTerms, ShortMarginModel};
@@ -169,8 +170,143 @@ struct InstrumentConfig {
     option_kind: Option<String>,
     option_strike: Option<DecimalValue>,
     option_underlying: Option<String>,
+    option_exercise_style: Option<String>,
+    option_settlement: Option<String>,
+    option_deliverable_qty: Option<DecimalValue>,
+    option_premium_currency: Option<String>,
+    option_auto_exercise_threshold: Option<DecimalValue>,
+    expiry_ts: Option<String>,
+    expiry_time_utc: Option<String>,
+    option_effective_ts: Option<String>,
     base_asset: Option<String>,
     quote_asset: Option<String>,
+}
+
+/// Flat option fields shared by `[instrument]` and `[[instruments]]` rows (collected out of
+/// each table's serde struct because `deny_unknown_fields` forbids `flatten`).
+///
+/// Everything is explicit; the exact expiry instant comes from `expiry_ts = "RFC3339"` or
+/// the legacy date-only `expiry` combined with `expiry_time_utc = "HH:MM:SS"`. A date alone
+/// is rejected later by instrument validation.
+#[derive(Default)]
+struct OptionEconomicsConfig {
+    option_kind: Option<String>,
+    option_strike: Option<DecimalValue>,
+    option_underlying: Option<String>,
+    option_exercise_style: Option<String>,
+    option_settlement: Option<String>,
+    option_deliverable_qty: Option<DecimalValue>,
+    option_premium_currency: Option<String>,
+    option_auto_exercise_threshold: Option<DecimalValue>,
+    /// Full RFC 3339 expiration instant (e.g. `2024-06-21T20:00:00Z`).
+    expiry_ts: Option<String>,
+    /// UTC expiry time-of-day combined with the date-only `expiry` field.
+    expiry_time_utc: Option<String>,
+    /// RFC 3339 instant this metadata snapshot became effective (defaults to the Unix
+    /// epoch: statically configured for the whole run).
+    option_effective_ts: Option<String>,
+}
+
+impl OptionEconomicsConfig {
+    /// Parse into typed [`OptionEconomics`]; `scope` names the TOML table in errors.
+    fn parse(self, scope: &str, expiry: Option<&str>) -> crate::Result<OptionEconomics> {
+        let expiry_ts = resolve_expiry_ts(scope, self.expiry_ts, expiry, self.expiry_time_utc)?;
+        Ok(OptionEconomics {
+            kind: self
+                .option_kind
+                .map(|value| parse_option_kind(&value).map_err(crate::Error::Invalid))
+                .transpose()?,
+            strike: parse_positive(self.option_strike, &format!("{scope}.option_strike"))?,
+            underlying: self
+                .option_underlying
+                .map(|value| super::parse_instrument(&value).map_err(crate::Error::Invalid))
+                .transpose()?,
+            exercise_style: self
+                .option_exercise_style
+                .map(|value| parse_option_exercise_style(&value).map_err(crate::Error::Invalid))
+                .transpose()?,
+            settlement: self
+                .option_settlement
+                .map(|value| parse_option_settlement(&value).map_err(crate::Error::Invalid))
+                .transpose()?,
+            deliverable_qty: parse_positive(
+                self.option_deliverable_qty,
+                &format!("{scope}.option_deliverable_qty"),
+            )?,
+            premium_currency: self
+                .option_premium_currency
+                .map(|value| {
+                    let value = value.trim();
+                    if value.is_empty() {
+                        return Err(invalid(
+                            &format!("{scope}.option_premium_currency"),
+                            "must not be empty",
+                        ));
+                    }
+                    Ok(Asset::new(value))
+                })
+                .transpose()?,
+            auto_exercise_threshold: parse_positive(
+                self.option_auto_exercise_threshold,
+                &format!("{scope}.option_auto_exercise_threshold"),
+            )?,
+            expiry_ts,
+            effective_ts: self
+                .option_effective_ts
+                .map(|value| parse_config_datetime(&format!("{scope}.option_effective_ts"), &value))
+                .transpose()?,
+        })
+    }
+}
+
+/// Resolve the exact expiration instant from `expiry_ts`, or the date-only `expiry`
+/// combined with `expiry_time_utc`. Setting both forms is a hard error (one source of
+/// truth); a lone `expiry_time_utc` without a date is likewise rejected here.
+fn resolve_expiry_ts(
+    scope: &str,
+    expiry_ts: Option<String>,
+    expiry: Option<&str>,
+    expiry_time_utc: Option<String>,
+) -> crate::Result<Option<time::OffsetDateTime>> {
+    match (expiry_ts, expiry_time_utc) {
+        (Some(_), Some(_)) => Err(invalid(
+            &format!("{scope}.expiry_ts"),
+            "conflicts with expiry_time_utc; set expiry_ts alone or expiry plus expiry_time_utc",
+        )),
+        (Some(value), None) => {
+            parse_config_datetime(&format!("{scope}.expiry_ts"), &value).map(Some)
+        }
+        (None, Some(time_of_day)) => {
+            let Some(date) = expiry else {
+                return Err(invalid(
+                    &format!("{scope}.expiry_time_utc"),
+                    "requires the date-only expiry field alongside it",
+                ));
+            };
+            let date = parse_config_date(&format!("{scope}.expiry"), date)?;
+            let format = time::format_description::parse_borrowed::<2>("[hour]:[minute]:[second]")
+                .map_err(|error| crate::Error::Invalid(error.to_string()))?;
+            let time_of_day = time::Time::parse(time_of_day.trim(), &format).map_err(|error| {
+                invalid(
+                    &format!("{scope}.expiry_time_utc"),
+                    &format!("must be HH:MM:SS: {error}"),
+                )
+            })?;
+            Ok(Some(date.with_time(time_of_day).assume_utc()))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+/// Parse an RFC 3339 instant from config text.
+fn parse_config_datetime(field: &str, value: &str) -> crate::Result<time::OffsetDateTime> {
+    time::OffsetDateTime::parse(value.trim(), &time::format_description::well_known::Rfc3339)
+        .map_err(|error| {
+            invalid(
+                field,
+                &format!("must be RFC 3339 (e.g. 2024-06-21T20:00:00Z), got `{value}`: {error}"),
+            )
+        })
 }
 
 #[derive(Default, Deserialize)]
@@ -253,6 +389,14 @@ struct ExtraInstrumentConfig {
     option_kind: Option<String>,
     option_strike: Option<DecimalValue>,
     option_underlying: Option<String>,
+    option_exercise_style: Option<String>,
+    option_settlement: Option<String>,
+    option_deliverable_qty: Option<DecimalValue>,
+    option_premium_currency: Option<String>,
+    option_auto_exercise_threshold: Option<DecimalValue>,
+    expiry_ts: Option<String>,
+    expiry_time_utc: Option<String>,
+    option_effective_ts: Option<String>,
     data: Option<String>,
     data_format: Option<String>,
 }
@@ -418,12 +562,21 @@ impl InstrumentConfig {
         if self.expiry.is_some() {
             config.expiry = self.expiry;
         }
-        apply_option_economics(
-            config,
-            self.option_kind,
-            self.option_strike,
-            self.option_underlying,
-        )?;
+        let option = OptionEconomicsConfig {
+            option_kind: self.option_kind,
+            option_strike: self.option_strike,
+            option_underlying: self.option_underlying,
+            option_exercise_style: self.option_exercise_style,
+            option_settlement: self.option_settlement,
+            option_deliverable_qty: self.option_deliverable_qty,
+            option_premium_currency: self.option_premium_currency,
+            option_auto_exercise_threshold: self.option_auto_exercise_threshold,
+            expiry_ts: self.expiry_ts,
+            expiry_time_utc: self.expiry_time_utc,
+            option_effective_ts: self.option_effective_ts,
+        }
+        .parse("instrument", config.expiry.as_deref())?;
+        config.option.merge_from(option);
         if self.base_asset.is_some() {
             config.base_asset = self.base_asset;
         }
@@ -432,27 +585,6 @@ impl InstrumentConfig {
         }
         Ok(())
     }
-}
-
-/// Parsed option right/strike/underlying; completeness is enforced later by instrument
-/// validation, not here.
-fn apply_option_economics(
-    config: &mut BacktestConfig,
-    kind: Option<String>,
-    strike: Option<DecimalValue>,
-    underlying: Option<String>,
-) -> crate::Result<()> {
-    if let Some(value) = kind {
-        config.option_kind = Some(parse_option_kind(&value).map_err(crate::Error::Invalid)?);
-    }
-    if let Some(value) = strike {
-        config.option_strike = Some(value.positive("instrument.option_strike")?);
-    }
-    if let Some(value) = underlying {
-        config.option_underlying =
-            Some(super::parse_instrument(&value).map_err(crate::Error::Invalid)?);
-    }
-    Ok(())
 }
 
 impl RunConfig {
@@ -585,6 +717,20 @@ fn parse_config_date(field: &str, value: &str) -> crate::Result<time::Date> {
 
 impl ExtraInstrumentConfig {
     fn parse(self, base_dir: Option<&Path>) -> crate::Result<ExtraInstrument> {
+        let option = OptionEconomicsConfig {
+            option_kind: self.option_kind,
+            option_strike: self.option_strike,
+            option_underlying: self.option_underlying,
+            option_exercise_style: self.option_exercise_style,
+            option_settlement: self.option_settlement,
+            option_deliverable_qty: self.option_deliverable_qty,
+            option_premium_currency: self.option_premium_currency,
+            option_auto_exercise_threshold: self.option_auto_exercise_threshold,
+            expiry_ts: self.expiry_ts,
+            expiry_time_utc: self.expiry_time_utc,
+            option_effective_ts: self.option_effective_ts,
+        }
+        .parse("instruments", self.expiry.as_deref())?;
         Ok(ExtraInstrument {
             instrument: InstrumentId::new(self.exchange, self.symbol),
             asset_class: parse_asset_class(&self.asset_class).map_err(crate::Error::Invalid)?,
@@ -599,15 +745,7 @@ impl ExtraInstrumentConfig {
                 .margin_initial_rate
                 .map(|value| value.rate("instruments.margin_initial_rate"))
                 .transpose()?,
-            option_kind: self
-                .option_kind
-                .map(|value| parse_option_kind(&value).map_err(crate::Error::Invalid))
-                .transpose()?,
-            option_strike: parse_positive(self.option_strike, "instruments.option_strike")?,
-            option_underlying: self
-                .option_underlying
-                .map(|value| super::parse_instrument(&value).map_err(crate::Error::Invalid))
-                .transpose()?,
+            option,
             data_path: self.data.map(|path| resolve_path(base_dir, &path)),
             data_format: self
                 .data_format
@@ -838,6 +976,88 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("must be YYYY-MM-DD"), "{error}");
+    }
+
+    #[test]
+    fn option_economics_parse_from_toml_with_explicit_expiry_instant() {
+        let config = BacktestConfig::load_toml_text(
+            concat!(
+                "[instrument]\n",
+                "exchange = \"test\"\n",
+                "symbol = \"SPY_C500\"\n",
+                "asset_class = \"option\"\n",
+                "contract_multiplier = \"100\"\n",
+                "option_kind = \"call\"\n",
+                "option_strike = \"500\"\n",
+                "option_underlying = \"test:SPY\"\n",
+                "option_exercise_style = \"european\"\n",
+                "option_settlement = \"physical\"\n",
+                "option_deliverable_qty = \"100\"\n",
+                "option_premium_currency = \"USD\"\n",
+                "option_auto_exercise_threshold = \"0.01\"\n",
+                "expiry_ts = \"2024-06-21T20:00:00Z\"\n",
+            ),
+            None,
+        )
+        .unwrap();
+        let option = &config.option;
+        assert_eq!(option.kind, Some(crate::instrument::OptionKind::Call));
+        assert_eq!(option.strike, Some(Decimal::from(500u64)));
+        assert_eq!(option.underlying, Some(InstrumentId::new("test", "SPY")));
+        assert_eq!(
+            option.exercise_style,
+            Some(crate::instrument::OptionExerciseStyle::European)
+        );
+        assert_eq!(
+            option.settlement,
+            Some(crate::instrument::OptionSettlement::Physical)
+        );
+        assert_eq!(option.deliverable_qty, Some(Decimal::from(100u64)));
+        assert_eq!(option.premium_currency, Some(Asset::new("USD")));
+        assert_eq!(option.auto_exercise_threshold, Some(Decimal::new(1, 2)));
+        assert_eq!(
+            option.expiry_ts,
+            Some(time::macros::datetime!(2024-06-21 20:00:00 UTC))
+        );
+
+        // Legacy date-only expiry combines with the required expiry_time_utc.
+        let combined = BacktestConfig::load_toml_text(
+            "[instrument]\nexpiry = \"2024-06-21\"\nexpiry_time_utc = \"20:00:00\"\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            combined.option.expiry_ts,
+            Some(time::macros::datetime!(2024-06-21 20:00:00 UTC))
+        );
+
+        let conflicting = BacktestConfig::load_toml_text(
+            "[instrument]\nexpiry_ts = \"2024-06-21T20:00:00Z\"\nexpiry_time_utc = \"20:00:00\"\n",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            conflicting.contains("conflicts with expiry_time_utc"),
+            "{conflicting}"
+        );
+
+        let dangling_time =
+            BacktestConfig::load_toml_text("[instrument]\nexpiry_time_utc = \"20:00:00\"\n", None)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            dangling_time.contains("requires the date-only expiry"),
+            "{dangling_time}"
+        );
+
+        let bad_style = BacktestConfig::load_toml_text(
+            "[instrument]\noption_exercise_style = \"bermudan\"\n",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(bad_style.contains("european or american"), "{bad_style}");
     }
 
     #[test]

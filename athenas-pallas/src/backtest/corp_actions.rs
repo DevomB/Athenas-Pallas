@@ -259,27 +259,11 @@ mod tests {
     fn equity_state(shares: Decimal, cash: Decimal) -> (GlobalState, InstrumentId) {
         let id = InstrumentId::new("XNYS", "AAPL");
         let mut map = HashMap::new();
-        map.insert(
-            id.clone(),
-            InstrumentMeta {
-                base: Asset::new("AAPL"),
-                quote: Asset::new("USD"),
-                asset_class: crate::instrument::AssetClass::Equity,
-                lot_size: Some(Decimal::ONE),
-                contract_multiplier: None,
-                tick_size: Some(Decimal::new(1, 2)),
-                expiry: None,
-                margin_initial_rate: None,
-                face_value: None,
-                coupon_rate: None,
-                coupon_payments_per_year: None,
-                maturity: None,
-                option_kind: None,
-                option_exercise_style: None,
-                option_strike: None,
-                option_underlying: None,
-            },
-        );
+        let mut meta = InstrumentMeta::spot("AAPL", "USD");
+        meta.asset_class = crate::instrument::AssetClass::Equity;
+        meta.lot_size = Some(Decimal::ONE);
+        meta.tick_size = Some(Decimal::new(1, 2));
+        map.insert(id.clone(), meta);
         let mut bal = HashMap::new();
         bal.insert(Asset::new("USD"), cash);
         bal.insert(Asset::new("AAPL"), shares);
