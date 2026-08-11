@@ -112,6 +112,11 @@ struct Args {
     risk_report: bool,
     #[arg(
         long,
+        help = "Emit the research metrics, cost-attribution, and side-attribution report sections (off by default for report-shape stability); same gate as [research] metrics = true in --config TOML"
+    )]
+    research_metrics: bool,
+    #[arg(
+        long,
         help = "Economics mode: permissive (default; derived defaults allowed and named in the report) or strict (any derived economic default is a config error)"
     )]
     economics: Option<String>,
@@ -306,6 +311,9 @@ fn apply_cli_toggles(args: &Args, cfg: &mut BacktestConfig) {
     }
     if args.risk_report {
         cfg.risk.report = true;
+    }
+    if args.research_metrics {
+        cfg.research.metrics = true;
     }
     if args.verbose {
         cfg.verbose = true;

@@ -11,7 +11,9 @@ use serde::Serialize;
 use time::OffsetDateTime;
 
 /// Why cash moved outside a trade fill.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+///
+/// Ordered by declaration so attribution groupings sort deterministically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CashFlowKind {
     /// Standalone fee charge not attached to a fill.

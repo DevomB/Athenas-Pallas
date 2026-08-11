@@ -4,6 +4,42 @@
 
 ### Added
 
+- Research metrics, cost and side attribution, and capsule input hashes. New `[research]
+  metrics = true` gate (CLI `--research-metrics`; DEFAULT FALSE so default report shapes —
+  and the golden fixtures hashed into reproducibility capsules — stay byte-stable) emits
+  three skip-if-none report sections, every value beside its stable methodology name:
+  `research_metrics` with CAGR (`cagr_calendar_days`: `(last/first)^(365/days) - 1` over
+  the fractional calendar-day span between the first and last equity samples), annualized
+  volatility (`ann_vol_sqrt_t`: sample stdev of per-period returns x
+  `sqrt(periods_per_year)`), Calmar (`calmar_cagr_over_max_dd`; `None` when the drawdown
+  is zero — never infinity), and historical VaR/ES at 0.95 and 0.99 over the full return
+  sample (`historical_var` / `historical_es`: sort returns ascending, `k = ceil((1 -
+  confidence) x n)` clamped to >= 1 with an epsilon guard, VaR = negated k-th worst
+  return, ES = negated mean of the k tail returns; empty when `record_equity_curve =
+  false` — streaming accumulators cannot honestly produce empirical quantiles, while
+  CAGR/vol/Calmar stream from `RollingMetrics`, which now tracks first/last sample
+  timestamps). `cost_attribution` (`fill_fees_plus_cash_flow_ledger`) aggregates BOTH cost
+  substrates — fill fees live on `FillRecord::fee`, never in the cash-flow ledger — as
+  fees by instrument x strategy plus `CashFlowLedger` amounts by kind x instrument, with
+  exact Decimal conservation identities documented on the type and pinned by test:
+  `total_fill_fees` == the fee-row sum == the report's `total_fees`; `cash_flow_credits -
+  cash_flow_debits` == the signed cash-row sum == the ledger's signed sum; `total_cost =
+  total_fill_fees + cash_flow_debits - cash_flow_credits`. `attribution`
+  (`avg_cost_side_before_fill`) reruns the shared average-cost engine per (instrument,
+  strategy) sub-book and splits realized PnL long vs short by the position sign BEFORE
+  each closing fill (a reversal books its realized portion against the old side), rows
+  `{instrument, strategy_id?, side, realized_pnl, closed_qty}`; the row sum partitions the
+  per-sub-book ledger total exactly (tested). The reproducibility capsule gains
+  skip-if-empty `economic_models` (a copy of the report's `parameters.economic_models` —
+  single source), `reporting_currency` (closing the P0 deferral), and
+  `auxiliary_input_hashes` `{role, path, sha256}` for EVERY path-configured economic input
+  enumerated from the run config — per-instrument perp `funding_source` CSVs (primary then
+  extras), `[fx.financing]` long/short rate CSVs, and `[analytics]` rate/div_yield/vol CSV
+  series — hashed via the shared `sha256_file` at capsule time (a missing file is skipped;
+  the run already fails closed at load when a configured source cannot serve). Two
+  identical runs produce identical capsules including aux hashes; touching an input CSV
+  changes only its hash entry (tested). Default runs are byte-identical (golden-gated).
+  New `tests/research_metrics.rs` covers all of the above with hand-computed numbers.
 - Portfolio accounting and risk reporting. `[risk] report = true` (CLI `--risk-report`;
   DEFAULT FALSE so default report shapes stay byte-stable) turns on a streaming
   `ExposureTracker` sampled at every equity-record point (RollingMetrics pattern: running

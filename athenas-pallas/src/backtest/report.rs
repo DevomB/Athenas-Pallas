@@ -17,9 +17,10 @@ use crate::events::{ClientOrderId, EquityPoint, OrderId, OrderType, Side, Strate
 use crate::events::{FillRecord, OrderIntent, RejectionRecord};
 use crate::instrument::{InstrumentId, RollLedger};
 use crate::metrics::{
-    per_strategy_pnl, summarize_with_fills_and_rf, ExposureMetrics, GreeksExposure,
-    OptionAnalyticsFailure, OptionAnalyticsRow, PerformanceSummary, RollingMetrics, StrategyPnlRow,
-    StressScenarioResult,
+    cost_attribution, per_strategy_pnl, research_metrics, side_attribution,
+    summarize_with_fills_and_rf, CostAttribution, ExposureMetrics, GreeksExposure,
+    OptionAnalyticsFailure, OptionAnalyticsRow, PerformanceSummary, ResearchMetrics,
+    RollingMetrics, SideAttribution, StrategyPnlRow, StressScenarioResult,
 };
 use crate::state::options::RecognizedStructure;
 use crate::state::{BorrowEvent, CashFlowRecord, GlobalState, LiquidationRecord};
@@ -426,6 +427,19 @@ pub struct BacktestReport {
     /// emitted only when `[risk] report = true`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_drawdown_recovery_days: Option<f64>,
+    /// Extended research metrics: CAGR, annualized vol, Calmar, historical VaR/ES — every
+    /// value beside its methodology name (emitted only when `[research] metrics = true`
+    /// so default report shapes stay byte-stable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub research_metrics: Option<ResearchMetrics>,
+    /// Cost attribution over fill fees and the cash-flow ledger, with exact conservation
+    /// identities documented on the type (same `[research]` gate).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_attribution: Option<CostAttribution>,
+    /// Realized PnL split long vs short per instrument per strategy (same `[research]`
+    /// gate).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<SideAttribution>,
     /// Per-run reproducibility capsule (config + input/report hashes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reproducibility: Option<ReproducibilityCapsule>,
@@ -474,6 +488,9 @@ pub(crate) fn report_from_summary(
         liquidations: details.liquidations,
         max_drawdown_duration_days: None,
         max_drawdown_recovery_days: None,
+        research_metrics: None,
+        cost_attribution: None,
+        attribution: None,
         reproducibility: None,
     }
 }
@@ -507,7 +524,22 @@ pub(crate) fn finalize_report(
     } else {
         metrics.streaming_summary(periods_per_year, fills, cfg.risk_free_annual)
     };
+    // Research sections are gated (default off) so default report shapes — and the golden
+    // fixtures hashed into reproducibility capsules — stay byte-stable.
+    let research = cfg.research.metrics.then(|| {
+        research_metrics(
+            metrics,
+            &summary.returns,
+            periods_per_year,
+            summary.max_drawdown.max(metrics.max_drawdown()),
+        )
+    });
     let mut report = report_from_summary(summary, started.elapsed().as_millis() as u64, details);
+    if cfg.research.metrics {
+        report.research_metrics = research;
+        report.cost_attribution = Some(cost_attribution(&report.fills, &report.cash_flows));
+        report.attribution = Some(side_attribution(&report.fills));
+    }
     if report.max_drawdown == 0.0 {
         report.max_drawdown = metrics.max_drawdown();
     }

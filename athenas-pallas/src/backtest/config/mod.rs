@@ -358,6 +358,15 @@ pub fn validate_risk_settings(config: &BacktestConfig) -> crate::Result<()> {
     Ok(())
 }
 
+/// `[research]` run policies: extended research metrics and attribution sections.
+#[derive(Clone, Debug, Default)]
+pub struct ResearchSettings {
+    /// Emit the research metrics, cost-attribution, and side-attribution report sections
+    /// (`[research] metrics = true`, CLI `--research-metrics`). DEFAULT FALSE so default
+    /// report shapes stay byte-stable.
+    pub metrics: bool,
+}
+
 /// Optional progress callback for CLI/integration consumers (`bar N` messages).
 pub type ProgressHook = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -452,6 +461,8 @@ pub struct BacktestConfig {
     /// `[risk]` policies: risk report section (default off), gross-exposure cap, stress
     /// scenarios.
     pub risk: RiskSettings,
+    /// `[research]` policies: research metrics/attribution sections (default off).
+    pub research: ResearchSettings,
 }
 
 impl std::fmt::Debug for BacktestConfig {
@@ -517,6 +528,7 @@ impl Default for BacktestConfig {
             futures_variation_margin: None,
             fx_financing: None,
             risk: RiskSettings::default(),
+            research: ResearchSettings::default(),
         }
     }
 }

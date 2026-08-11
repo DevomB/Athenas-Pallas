@@ -59,6 +59,8 @@ pub struct RollingMetrics {
     max_dd_recovery_ts: Option<time::OffsetDateTime>,
     prev: Option<Decimal>,
     first: Option<Decimal>,
+    first_ts: Option<time::OffsetDateTime>,
+    last_ts: Option<time::OffsetDateTime>,
     last: Decimal,
     n_returns: usize,
     mean: f64,
@@ -79,7 +81,9 @@ impl RollingMetrics {
         let e = equity.to_f64().unwrap_or(0.0);
         if self.first.is_none() {
             self.first = Some(equity);
+            self.first_ts = Some(ts);
         }
+        self.last_ts = Some(ts);
         self.last = equity;
         if equity > self.peak {
             self.peak = equity;
@@ -146,6 +150,31 @@ impl RollingMetrics {
     /// Annualized Sharpe from Welford stats.
     pub fn sharpe(&self, periods_per_year: f64) -> f64 {
         self.sharpe_excess(periods_per_year, 0.0)
+    }
+
+    /// Streaming CAGR (methodology `cagr_calendar_days`): `(last/first)^(365/days) - 1`
+    /// where `days` is the fractional calendar-day span between the first and last equity
+    /// samples. `None` without a positive first equity, a positive elapsed span, or a
+    /// positive last equity (a wiped-out account has no compoundable growth rate).
+    pub fn cagr(&self) -> Option<f64> {
+        let first = self.first?.to_f64().unwrap_or(0.0);
+        let last = self.last.to_f64().unwrap_or(0.0);
+        let days = ((self.last_ts? - self.first_ts?).as_seconds_f64() / 86_400.0).max(0.0);
+        if first <= 0.0 || last <= 0.0 || days <= 0.0 {
+            return None;
+        }
+        Some((last / first).powf(365.0 / days) - 1.0)
+    }
+
+    /// Streaming annualized volatility (methodology `ann_vol_sqrt_t`): sample standard
+    /// deviation of per-period simple returns times `sqrt(periods_per_year)`. `None` with
+    /// fewer than two returns.
+    pub fn ann_vol(&self, periods_per_year: f64) -> Option<f64> {
+        if self.n_returns < 2 {
+            return None;
+        }
+        let var = self.m2 / (self.n_returns - 1) as f64;
+        Some(var.sqrt() * periods_per_year.sqrt())
     }
 
     fn sharpe_excess(&self, periods_per_year: f64, rf_per_period: f64) -> f64 {

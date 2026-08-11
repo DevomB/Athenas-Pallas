@@ -24,8 +24,8 @@ pub use crate::series::interval::{
 };
 pub use crate::strategy::BuyAndHold;
 pub use capsule::{
-    engine_version, ManifestHashEntry, ReproducibilityCapsule, ResolvedExtraInstrument,
-    ResolvedRunConfig,
+    engine_version, AuxiliaryInputHash, ManifestHashEntry, ReproducibilityCapsule,
+    ResolvedExtraInstrument, ResolvedRunConfig,
 };
 pub use config::{
     parse_asset_class, parse_base_quote, parse_data_format, parse_economics_mode, parse_instrument,

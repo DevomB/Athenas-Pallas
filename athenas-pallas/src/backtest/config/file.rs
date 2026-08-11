@@ -38,6 +38,16 @@ struct FileConfig {
     futures: Option<FuturesFileConfig>,
     fx: Option<FxFileConfig>,
     risk: Option<RiskFileConfig>,
+    research: Option<ResearchFileConfig>,
+}
+
+/// `[research]` table: research metrics/attribution report sections.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ResearchFileConfig {
+    /// Emit the research metrics and attribution sections (default false for shape
+    /// stability).
+    metrics: Option<bool>,
 }
 
 /// `[risk]` table: risk report toggle, gross-exposure cap, stress scenarios.
@@ -894,10 +904,10 @@ impl FileConfig {
                 .as_mut()
                 .and_then(|run| run.slippage_bps.take()),
         )?;
-        if let Some(instrument) = self.instrument {
+        if let Some(instrument) = self.instrument.take() {
             instrument.apply(config, base_dir)?;
         }
-        if let Some(run) = self.backtest {
+        if let Some(run) = self.backtest.take() {
             run.apply(config, base_dir)?;
         }
         if let Some(value) = fee_bps {
@@ -906,56 +916,71 @@ impl FileConfig {
         if let Some(value) = slippage_bps {
             config.slippage_bps = value;
         }
-        if let Some(rows) = self.balances {
+        if let Some(rows) = self.balances.take() {
             config.balances = parse_balances(rows)?;
         }
-        if let Some(rows) = self.instruments {
+        if let Some(rows) = self.instruments.take() {
             config.extra_instruments = rows
                 .into_iter()
                 .map(|row| row.parse(base_dir))
                 .collect::<crate::Result<_>>()?;
         }
-        if let Some(parameters) = self.strategy_parameters {
+        if let Some(parameters) = self.strategy_parameters.take() {
             config.strategy_parameters = parameters;
         }
-        if let Some(rows) = self.corp_actions {
+        if let Some(rows) = self.corp_actions.take() {
             config.corp_actions = rows
                 .into_iter()
                 .map(CorpActionConfig::parse)
                 .collect::<crate::Result<_>>()?;
         }
-        if let Some(policy) = self.roll_policy {
+        if let Some(policy) = self.roll_policy.take() {
             policy.validate()?;
             config.roll_policy = Some(policy);
         }
-        if let Some(orders) = self.orders {
+        self.apply_policies(config, base_dir)
+    }
+
+    /// Run-policy tables: order lifecycle, short selling, options, analytics, economics
+    /// mode, futures/fx policies, risk, and research reporting.
+    fn apply_policies(
+        &mut self,
+        config: &mut BacktestConfig,
+        base_dir: Option<&Path>,
+    ) -> crate::Result<()> {
+        if let Some(orders) = self.orders.take() {
             orders.apply(config)?;
         }
-        if let Some(short_selling) = self.short_selling {
+        if let Some(short_selling) = self.short_selling.take() {
             short_selling.apply(config)?;
         }
-        if let Some(options) = self.options {
+        if let Some(options) = self.options.take() {
             options.apply(config)?;
         }
-        if let Some(analytics) = self.analytics {
+        if let Some(analytics) = self.analytics.take() {
             analytics.apply(config, base_dir)?;
         }
-        if let Some(value) = self.economics {
+        if let Some(value) = self.economics.take() {
             config.economics = parse_economics_mode(&value).map_err(crate::Error::Invalid)?;
         }
-        if let Some(futures) = self.futures {
+        if let Some(futures) = self.futures.take() {
             if let Some(value) = futures.variation_margin {
                 config.futures_variation_margin =
                     Some(VariationMarginModel::parse(&value).map_err(crate::Error::Invalid)?);
             }
         }
-        if let Some(fx) = self.fx {
+        if let Some(fx) = self.fx.take() {
             if let Some(financing) = fx.financing {
                 config.fx_financing = Some(financing.parse(base_dir)?);
             }
         }
-        if let Some(risk) = self.risk {
+        if let Some(risk) = self.risk.take() {
             risk.apply(config)?;
+        }
+        if let Some(research) = self.research.take() {
+            if let Some(value) = research.metrics {
+                config.research.metrics = value;
+            }
         }
         Ok(())
     }

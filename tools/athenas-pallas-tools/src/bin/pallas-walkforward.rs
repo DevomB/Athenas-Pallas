@@ -890,6 +890,9 @@ mod tests {
             liquidations: Vec::new(),
             max_drawdown_duration_days: None,
             max_drawdown_recovery_days: None,
+            research_metrics: None,
+            cost_attribution: None,
+            attribution: None,
             reproducibility: None,
         }
     }

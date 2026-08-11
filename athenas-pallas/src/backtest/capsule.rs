@@ -88,6 +88,18 @@ pub struct ResolvedExtraInstrument {
     pub data_format: Option<String>,
 }
 
+/// SHA-256 binding for one path-configured auxiliary economic input (funding-rate CSVs,
+/// FX financing rate CSVs, analytics rate/div_yield/vol CSV series).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AuxiliaryInputHash {
+    /// What the input feeds, e.g. `funding_source:test:BTCUSD` or `analytics_rate`.
+    pub role: String,
+    /// Resolved file path as configured.
+    pub path: String,
+    /// Lowercase hex SHA-256 of the file bytes at capsule time.
+    pub sha256: String,
+}
+
 /// Complete reproducibility envelope attached to every backtest report.
 #[derive(Clone, Debug, Serialize)]
 pub struct ReproducibilityCapsule {
@@ -101,6 +113,19 @@ pub struct ReproducibilityCapsule {
     pub engine_version: String,
     /// SHA-256 of the report JSON excluding the `reproducibility` field.
     pub report_hash: String,
+    /// Named economic models observed during the run (single source: a copy of the
+    /// report's `parameters.economic_models`; omitted when empty so default capsules are
+    /// byte-stable).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub economic_models: std::collections::BTreeMap<String, String>,
+    /// Configured NAV reporting currency, when one was named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reporting_currency: Option<String>,
+    /// SHA-256 bindings for every path-configured economic input in the run config
+    /// (config enumeration order; a file missing at capsule time is skipped — the run
+    /// already failed closed at load if a configured source could not serve).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub auxiliary_input_hashes: Vec<AuxiliaryInputHash>,
 }
 
 impl ReproducibilityCapsule {
@@ -120,8 +145,67 @@ impl ReproducibilityCapsule {
             strategy_source_hash,
             engine_version,
             report_hash,
+            economic_models: report.parameters.economic_models.clone(),
+            reporting_currency: cfg
+                .reporting_currency
+                .as_ref()
+                .map(std::string::ToString::to_string),
+            auxiliary_input_hashes: hash_auxiliary_inputs(cfg),
         }
     }
+}
+
+/// Enumerate every path-configured economic input from `cfg` and hash the files that
+/// exist: per-instrument perp `funding_source` CSVs (primary then extras, config order),
+/// `[fx.financing]` long/short rate CSVs, and `[analytics]` rate/div_yield/vol CSV
+/// series. Inline analytics constants carry no file and are skipped.
+fn hash_auxiliary_inputs(cfg: &BacktestConfig) -> Vec<AuxiliaryInputHash> {
+    let mut inputs: Vec<(String, String)> = Vec::new();
+    let mut funding = |instrument: &InstrumentId, source: &Option<String>| {
+        if let Some(path) = source.as_deref().and_then(csv_label_path) {
+            inputs.push((format!("funding_source:{instrument}"), path.to_owned()));
+        }
+    };
+    funding(&cfg.instrument, &cfg.instrument_economics.funding_source);
+    for extra in &cfg.extra_instruments {
+        funding(&extra.instrument, &extra.economics.funding_source);
+    }
+    if let Some(financing) = &cfg.fx_financing {
+        for (role, label) in [
+            ("fx_financing_long_rate_source", &financing.long_rate_source),
+            (
+                "fx_financing_short_rate_source",
+                &financing.short_rate_source,
+            ),
+        ] {
+            if let Some(path) = csv_label_path(label) {
+                inputs.push((role.to_owned(), path.to_owned()));
+            }
+        }
+    }
+    for (role, input) in [
+        ("analytics_rate", &cfg.analytics.rate),
+        ("analytics_div_yield", &cfg.analytics.div_yield),
+        ("analytics_vol", &cfg.analytics.vol),
+    ] {
+        if let Some(crate::analytics::InputSource::Series { source, .. }) = input {
+            if let Some(path) = csv_label_path(source) {
+                inputs.push((role.to_owned(), path.to_owned()));
+            }
+        }
+    }
+    inputs
+        .into_iter()
+        .filter_map(|(role, path)| {
+            let sha256 = sha256_file(Path::new(&path)).ok()?;
+            Some(AuxiliaryInputHash { role, path, sha256 })
+        })
+        .collect()
+}
+
+/// Path behind a `csv:<path>` source label (`None` for any other label form).
+fn csv_label_path(label: &str) -> Option<&str> {
+    label.trim().strip_prefix("csv:")
 }
 
 impl ResolvedRunConfig {
@@ -352,6 +436,9 @@ mod tests {
             liquidations: Vec::new(),
             max_drawdown_duration_days: None,
             max_drawdown_recovery_days: None,
+            research_metrics: None,
+            cost_attribution: None,
+            attribution: None,
             reproducibility: None,
         }
     }
