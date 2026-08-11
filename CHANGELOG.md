@@ -4,6 +4,32 @@
 
 ### Added
 
+- Option analytics: BSM/Black-76/CRR pricing, implied volatility, put-call parity, and a
+  quote-driven vol surface — execution-independent by construction. New engine-layer
+  `athenas-pallas/src/analytics/` module (f64 throughout; Decimal settlement untouched;
+  imports instrument/events only, and a layering-guard test walks `src/` asserting no
+  `crate::analytics` import under `execution/`, `engine/`, or `state/`): A&S 7.1.26
+  `norm_cdf`/`norm_pdf` (documented 1.5e-7 max error, tested to 1e-7), BSM and Black-76
+  (caller supplies the forward) price + delta/gamma/vega/theta/rho (theta per YEAR), CRR
+  binomial American pricing (steps 1..=2000, default 200, model name
+  `crr_binomial_{steps}`), implied vol via bracketed bisection [1e-4, 5.0] + Newton polish
+  (tol 1e-8, max_iter 100, typed `OutOfBounds`/`NoConvergence`/`ArbitrageViolation`
+  errors), spot/forward parity checks (`ParityReport{holds, lhs, rhs, deviation}`), and a
+  `VolSurface` keyed `(expiry_ts, strike, kind)` under the one named
+  `linear_strike_nearest_expiry` policy (NO extrapolation — typed error). All model inputs
+  are SOURCED (`SourcedF64{value, source}`): the new `[analytics]` TOML table (disabled by
+  default; `--analytics` on the CLI) takes rate/div_yield/vol as inline
+  `{ value, source }` or `{ csv }` `ts,value` series resolved last-at-or-before each
+  evaluation instant, and missing sources fail closed with named errors — never a default.
+  Integration is REPORTING ONLY, evaluated once at replay finish: a skip-if-none
+  `analytics` report section with per-option rows `{instrument, model, value, delta,
+  gamma, vega, theta, rho, vol_source, rate_source}` plus recorded (never silent)
+  per-row failures, and the reserved v3 `analytics_greeks` snapshot block is ACTIVATED for
+  external strategies when enabled and resolvable (additive per `trading/protocol.md`, no
+  version bump; conformance probes cover it). New `benches/analytics.rs` criterion bench
+  (1000 IV solves, 1000-quote surface build; reported, not gated). No new dependencies;
+  theoretical values never feed fills, margin, or settlement.
+
 - Short-option margin, covered/secured structures, and NAMED multi-leg policies. The margin
   regime is now a three-way split (`Cash` | `FuturesStyle` | `PremiumStyle`): options keep
   premium cash-regime settlement, but sells beyond inventory require the configured

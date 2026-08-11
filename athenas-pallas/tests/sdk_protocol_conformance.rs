@@ -102,6 +102,7 @@ fn sample_snapshot() -> StrategySnapshot {
         restricted_proceeds: None,
         free_collateral: None,
         margin_required: None,
+        analytics_greeks: None,
     }
 }
 
@@ -114,6 +115,26 @@ fn sample_short_snapshot() -> StrategySnapshot {
         restricted_proceeds: Some("1000".into()),
         free_collateral: Some("450".into()),
         margin_required: Some("50".into()),
+        ..sample_snapshot()
+    }
+}
+
+/// Snapshot with the v3 reserved `analytics_greeks` block active (emitted only while
+/// `[analytics]` is enabled and its sourced inputs resolve; additive, no version bump).
+fn sample_analytics_snapshot() -> StrategySnapshot {
+    StrategySnapshot {
+        analytics_greeks: Some(vec![athenas_pallas::metrics::OptionAnalyticsRow {
+            instrument: InstrumentId::new("cboe", "SPY_C500"),
+            model: "black_scholes_merton".into(),
+            value: 4.6150,
+            delta: 0.5695,
+            gamma: 0.0394,
+            vega: 19.6853,
+            theta: -10.4062,
+            rho: 13.0656,
+            vol_source: "manual:test".into(),
+            rate_source: "manual:fomc-2024".into(),
+        }]),
         ..sample_snapshot()
     }
 }
@@ -138,6 +159,13 @@ fn sample_event(seq: u64) -> EventMsg {
 fn sample_short_event(seq: u64) -> EventMsg {
     EventMsg {
         ctx: sample_short_snapshot(),
+        ..sample_event(seq)
+    }
+}
+
+fn sample_analytics_event(seq: u64) -> EventMsg {
+    EventMsg {
+        ctx: sample_analytics_snapshot(),
         ..sample_event(seq)
     }
 }
@@ -218,6 +246,24 @@ fn assert_probe_intents(intents: &IntentsMsg, seq: u64) {
     assert!(orders[0].reduce_only);
 }
 
+/// Send one engine-authored event and assert the probe's intents echo its seq.
+fn exchange_event(
+    writer: &mut impl Write,
+    reader: &mut impl BufRead,
+    event: &EventMsg,
+    context: &str,
+) {
+    writeln!(writer, "{}", serde_json::to_string(event).unwrap()).unwrap();
+    writer.flush().unwrap();
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .unwrap_or_else(|error| panic!("{context} intents line: {error}"));
+    let intents: IntentsMsg = serde_json::from_str(line.trim())
+        .unwrap_or_else(|error| panic!("{context} intents json: {error}"));
+    assert_probe_intents(&intents, event.seq);
+}
+
 fn drive_probe(mut child: std::process::Child) {
     let stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");
@@ -246,29 +292,20 @@ fn drive_probe(mut child: std::process::Child) {
         ready.capabilities
     );
 
-    let event = sample_event(1);
-    writeln!(writer, "{}", serde_json::to_string(&event).unwrap()).unwrap();
-    writer.flush().unwrap();
-
-    line.clear();
-    reader.read_line(&mut line).expect("event intents line");
-    let intents: IntentsMsg = serde_json::from_str(line.trim()).expect("intents json");
-    assert_probe_intents(&intents, 1);
-
+    exchange_event(&mut writer, &mut reader, &sample_event(1), "event");
     // Second event carries the activated short-selling account fields; the SDK must parse
     // the extended ctx (and the Python probe asserts the fields it read).
-    let short_event = sample_short_event(2);
-    writeln!(writer, "{}", serde_json::to_string(&short_event).unwrap()).unwrap();
-    writer.flush().unwrap();
+    exchange_event(&mut writer, &mut reader, &sample_short_event(2), "short");
+    // Third event carries the activated `analytics_greeks` block; the SDK must parse the
+    // extended ctx (and the Python probe asserts the row fields it read).
+    exchange_event(
+        &mut writer,
+        &mut reader,
+        &sample_analytics_event(3),
+        "analytics",
+    );
 
-    line.clear();
-    reader
-        .read_line(&mut line)
-        .expect("short event intents line");
-    let short_intents: IntentsMsg = serde_json::from_str(line.trim()).expect("short intents json");
-    assert_probe_intents(&short_intents, 2);
-
-    let finish = sample_finish(3);
+    let finish = sample_finish(4);
     writeln!(writer, "{}", serde_json::to_string(&finish).unwrap()).unwrap();
     writer.flush().unwrap();
 
@@ -277,7 +314,7 @@ fn drive_probe(mut child: std::process::Child) {
     let finish_intents: IntentsMsg =
         serde_json::from_str(line.trim()).expect("finish intents json");
     assert_eq!(finish_intents.msg, "intents");
-    assert_eq!(finish_intents.seq, 3);
+    assert_eq!(finish_intents.seq, 4);
     assert!(finish_intents.flatten);
     assert!(finish_intents.intents.is_empty());
 
@@ -290,6 +327,35 @@ fn drive_probe(mut child: std::process::Child) {
 
     let status = child.wait().expect("wait probe");
     assert!(status.success(), "probe exited with {status}");
+}
+
+/// Reserved `analytics_greeks` block: omitted while analytics is inactive on the given
+/// plain event, an array of per-option rows (JSON numbers, named model and sources) when
+/// it is active.
+fn assert_analytics_greeks_shape(inactive_event: &serde_json::Value) {
+    assert!(
+        inactive_event["ctx"].get("analytics_greeks").is_none(),
+        "inactive-analytics ctx must omit analytics_greeks"
+    );
+    let analytics_event = serde_json::to_value(sample_analytics_event(9)).unwrap();
+    let row = &analytics_event["ctx"]["analytics_greeks"][0];
+    for key in [
+        "instrument",
+        "model",
+        "value",
+        "delta",
+        "gamma",
+        "vega",
+        "theta",
+        "rho",
+        "vol_source",
+        "rate_source",
+    ] {
+        assert!(row.get(key).is_some(), "analytics_greeks row missing {key}");
+    }
+    assert_eq!(row["model"], "black_scholes_merton");
+    assert!(row["value"].is_f64(), "value must be a JSON number");
+    assert_eq!(row["rate_source"], "manual:fomc-2024");
 }
 
 /// Shape assertions for engine-authored messages: init header, event ctx keys, and the v3
@@ -357,6 +423,8 @@ fn assert_engine_message_shapes() {
     }
     assert_eq!(short_event["ctx"]["borrowed_qty"], "10");
     assert_eq!(short_event["ctx"]["free_collateral"], "450");
+
+    assert_analytics_greeks_shape(&event);
 
     assert_eq!(
         serde_json::to_value(sample_ready()).unwrap(),

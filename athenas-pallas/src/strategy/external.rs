@@ -33,6 +33,10 @@ pub struct ExternalStrategy {
     supports_finish: bool,
     diagnostics: serde_json::Map<String, serde_json::Value>,
     protocol_error: Option<Error>,
+    /// `[analytics]` policy when enabled: activates the `analytics_greeks` ctx block.
+    analytics: Option<crate::analytics::AnalyticsConfig>,
+    /// Last event instant seen, used to evaluate analytics on the `finish` snapshot.
+    last_event_ts: Option<time::OffsetDateTime>,
 }
 
 impl ExternalStrategy {
@@ -87,7 +91,16 @@ impl ExternalStrategy {
             supports_finish: false,
             diagnostics: serde_json::Map::new(),
             protocol_error: None,
+            analytics: None,
+            last_event_ts: None,
         })
+    }
+
+    /// Activate the `analytics_greeks` ctx block: each event/finish snapshot carries
+    /// per-option value and greeks when the policy's sourced inputs resolve at that
+    /// instant (reporting/strategy inputs only — never an execution input).
+    pub fn enable_analytics(&mut self, config: crate::analytics::AnalyticsConfig) {
+        self.analytics = config.enabled.then_some(config);
     }
 
     /// Initialize a strategy with one instrument and no custom parameters.
@@ -222,16 +235,21 @@ impl ExternalStrategy {
     ) -> Result<Vec<OrderIntent>> {
         self.seq += 1;
         let seq = self.seq;
+        if let Some(ts) = event.timestamp() {
+            self.last_event_ts = Some(ts);
+        }
+        let mut snapshot = snapshot_from(
+            ctx.state,
+            &self.instrument,
+            self.fills_seen,
+            self.rejections_seen,
+        );
+        self.attach_analytics(ctx, &mut snapshot);
         let msg = EventMsg {
             msg: "event".into(),
             seq,
             event: event.clone(),
-            ctx: snapshot_from(
-                ctx.state,
-                &self.instrument,
-                self.fills_seen,
-                self.rejections_seen,
-            ),
+            ctx: snapshot,
         };
         let line = serde_json::to_string(&msg)
             .map_err(|e| Error::StrategyProtocol(format!("serialize event: {e}")))?;
@@ -244,19 +262,35 @@ impl ExternalStrategy {
         }
         self.seq += 1;
         let seq = self.seq;
+        let mut snapshot = snapshot_from(
+            ctx.state,
+            &self.instrument,
+            self.fills_seen,
+            self.rejections_seen,
+        );
+        self.attach_analytics(ctx, &mut snapshot);
         let msg = FinishMsg {
             msg: "finish".into(),
             seq,
-            ctx: snapshot_from(
-                ctx.state,
-                &self.instrument,
-                self.fills_seen,
-                self.rejections_seen,
-            ),
+            ctx: snapshot,
         };
         let line = serde_json::to_string(&msg)
             .map_err(|error| Error::StrategyProtocol(format!("serialize finish: {error}")))?;
         self.request_orders(ctx, seq, line)
+    }
+
+    /// Fill the reserved-then-activated `analytics_greeks` ctx block when the analytics
+    /// policy is enabled AND its sourced inputs resolve at the latest event instant; the
+    /// block is simply omitted otherwise (additive telemetry, never a defaulted number).
+    fn attach_analytics(
+        &self,
+        ctx: &StrategyContext,
+        snapshot: &mut crate::strategy::protocol::StrategySnapshot,
+    ) {
+        if let (Some(config), Some(ts)) = (&self.analytics, self.last_event_ts) {
+            snapshot.analytics_greeks =
+                crate::metrics::analytics_greeks_snapshot(ctx.state, config, ts);
+        }
     }
 
     fn request_orders(

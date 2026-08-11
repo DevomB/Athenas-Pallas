@@ -100,6 +100,11 @@ struct Args {
         help = "Enable equity short selling (reg_t_simple 0.50/0.30 defaults); borrow terms come from [short_selling] in --config TOML, and symbols without borrow terms fail closed"
     )]
     short_selling: bool,
+    #[arg(
+        long,
+        help = "Enable option analytics (reporting only); sourced rate/div_yield/vol come from [analytics] in --config TOML and missing sources fail closed"
+    )]
+    analytics: bool,
     #[arg(long)]
     output: Option<PathBuf>,
     #[arg(short, long)]
@@ -271,16 +276,24 @@ fn apply_cli_overrides(
     if let Some(day_expiry) = &args.day_expiry {
         cfg.day_expiry = athenas_pallas::backtest::config::parse_day_expiry(day_expiry)?;
     }
-    if args.short_selling {
-        cfg.short_selling.enabled = true;
-    }
-    if args.verbose {
-        cfg.verbose = true;
-    }
+    apply_cli_toggles(args, cfg);
     if let Some(output) = &args.output {
         cfg.output_path = Some(output.clone());
     }
     Ok(())
+}
+
+/// Boolean CLI switches that only ever turn a feature ON over the TOML config.
+fn apply_cli_toggles(args: &Args, cfg: &mut BacktestConfig) {
+    if args.short_selling {
+        cfg.short_selling.enabled = true;
+    }
+    if args.analytics {
+        cfg.analytics.enabled = true;
+    }
+    if args.verbose {
+        cfg.verbose = true;
+    }
 }
 
 fn configure_provider(

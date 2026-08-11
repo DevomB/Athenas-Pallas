@@ -17,8 +17,8 @@ use crate::events::{ClientOrderId, EquityPoint, OrderId, OrderType, Side, Strate
 use crate::events::{FillRecord, OrderIntent, RejectionRecord};
 use crate::instrument::{InstrumentId, RollLedger};
 use crate::metrics::{
-    per_strategy_pnl, summarize_with_fills_and_rf, PerformanceSummary, RollingMetrics,
-    StrategyPnlRow,
+    per_strategy_pnl, summarize_with_fills_and_rf, OptionAnalyticsFailure, OptionAnalyticsRow,
+    PerformanceSummary, RollingMetrics, StrategyPnlRow,
 };
 use crate::state::{BorrowEvent, CashFlowRecord, GlobalState};
 
@@ -229,6 +229,23 @@ pub struct OptionsReport {
     pub leg_groups: Vec<String>,
 }
 
+/// Option analytics for the run (present only when `[analytics]` is enabled and option rows
+/// are registered). REPORTING ONLY: these theoretical values never feed execution.
+///
+/// v1 evaluates ONCE at replay finish (the last accepted event instant) — the cheap
+/// contract; per-sample greeks along the equity curve are a later phase.
+#[derive(Clone, Debug, Serialize)]
+pub struct AnalyticsReport {
+    /// Instant the pass was evaluated at (the last accepted event timestamp).
+    #[serde(with = "time::serde::rfc3339")]
+    pub evaluated_ts: time::OffsetDateTime,
+    /// Valued option rows (registry order); each row names its model and input sources.
+    pub rows: Vec<OptionAnalyticsRow>,
+    /// Option rows that could not be valued, with the reason — never silent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<OptionAnalyticsFailure>,
+}
+
 /// Short-selling policy activity for the run (present only when the policy is enabled).
 #[derive(Clone, Debug, Serialize)]
 pub struct ShortSellingReport {
@@ -269,6 +286,7 @@ pub(crate) struct ReportDetails {
     pub cash_flows: Vec<CashFlowRecord>,
     pub short_selling: Option<ShortSellingReport>,
     pub options: Option<OptionsReport>,
+    pub analytics: Option<AnalyticsReport>,
 }
 
 /// JSON-serializable run output.
@@ -345,6 +363,10 @@ pub struct BacktestReport {
     /// Listed-option activity (omitted when no option rows are registered).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<OptionsReport>,
+    /// Option analytics evaluated at finish (omitted unless `[analytics]` is enabled and
+    /// option rows are registered; theoretical values are reporting-only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analytics: Option<AnalyticsReport>,
     /// Per-run reproducibility capsule (config + input/report hashes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reproducibility: Option<ReproducibilityCapsule>,
@@ -388,6 +410,7 @@ pub(crate) fn report_from_summary(
         cash_flows: details.cash_flows,
         short_selling: details.short_selling,
         options: details.options,
+        analytics: details.analytics,
         reproducibility: None,
     }
 }

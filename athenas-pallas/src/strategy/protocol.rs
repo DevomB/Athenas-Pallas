@@ -131,6 +131,13 @@ pub struct StrategySnapshot {
     /// Initial margin reserved by open borrows (`initial_pct x borrowed x mid`, summed).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub margin_required: Option<String>,
+
+    /// v3 reserved field, ACTIVE while `[analytics]` is enabled and its sourced inputs
+    /// resolve at the event instant (documented additive activation in
+    /// `trading/protocol.md`; no version bump). Per-option theoretical value and greeks
+    /// as JSON numbers (f64) — reporting/strategy inputs only, never an execution input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analytics_greeks: Option<Vec<crate::metrics::OptionAnalyticsRow>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -398,6 +405,8 @@ pub fn snapshot_from(
             .and_then(|fields| fields.free_collateral.clone()),
 
         margin_required: short.as_ref().map(|fields| fields.margin_required.clone()),
+
+        analytics_greeks: None,
     }
 }
 

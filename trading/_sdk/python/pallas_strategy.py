@@ -33,6 +33,12 @@ class Ctx:
     restricted_proceeds: Optional[str] = field(default=None)
     free_collateral: Optional[str] = field(default=None)
     margin_required: Optional[str] = field(default=None)
+    #: v3 option-analytics block; ``None`` unless the engine's ``[analytics]`` policy is
+    #: enabled and its sourced inputs resolve. A list of per-option dicts with keys
+    #: ``instrument``, ``model``, ``value``, ``delta``, ``gamma``, ``vega``, ``theta``,
+    #: ``rho`` (JSON numbers; theta per YEAR, rho per unit rate), ``vol_source``, and
+    #: ``rate_source``. Reporting/strategy input only — never an execution input.
+    analytics_greeks: Optional[list] = field(default=None)
 
 
 @dataclass(frozen=True)

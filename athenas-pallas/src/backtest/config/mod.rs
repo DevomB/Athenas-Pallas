@@ -275,6 +275,10 @@ pub struct BacktestConfig {
     /// Listed-option run policies (`[options]` in TOML): exercise-shortfall fallback and
     /// the explicit early-assignment schedule.
     pub options: crate::execution::OptionsPolicy,
+    /// Option analytics policy (`[analytics]` in TOML, `--analytics` on the CLI; disabled
+    /// by default). Reporting/strategy inputs only — never a fill, margin, or settlement
+    /// input.
+    pub analytics: crate::analytics::AnalyticsConfig,
 }
 
 impl std::fmt::Debug for BacktestConfig {
@@ -334,6 +338,7 @@ impl Default for BacktestConfig {
             day_expiry: DayExpiryMode::DayUtc,
             short_selling: crate::execution::ShortSellingPolicy::default(),
             options: crate::execution::OptionsPolicy::default(),
+            analytics: crate::analytics::AnalyticsConfig::default(),
         }
     }
 }

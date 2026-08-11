@@ -36,6 +36,49 @@ def on_init(msg: dict) -> None:
         raise RuntimeError("init.parameters missing")
 
 
+def check_short_selling_fields(ctx: Ctx) -> None:
+    """Activated v3 short-selling account fields must arrive together and parse as
+    decimal strings."""
+    if ctx.borrowed_qty is None:
+        return
+    for name in ("restricted_proceeds", "free_collateral", "margin_required"):
+        if getattr(ctx, name) is None:
+            raise RuntimeError(f"short ctx missing {name}")
+    if float(ctx.borrowed_qty) <= 0.0:
+        raise RuntimeError(f"expected positive borrowed_qty, got {ctx.borrowed_qty}")
+    float(ctx.restricted_proceeds)
+    float(ctx.free_collateral)
+    float(ctx.margin_required)
+
+
+def check_analytics_greeks(ctx: Ctx) -> None:
+    """Activated v3 analytics block: per-option rows with a named model, numeric
+    greeks, and the input source labels."""
+    if ctx.analytics_greeks is None:
+        return
+    if not ctx.analytics_greeks:
+        raise RuntimeError("analytics_greeks must be non-empty when present")
+    row = ctx.analytics_greeks[0]
+    for name in (
+        "instrument",
+        "model",
+        "value",
+        "delta",
+        "gamma",
+        "vega",
+        "theta",
+        "rho",
+        "vol_source",
+        "rate_source",
+    ):
+        if name not in row:
+            raise RuntimeError(f"analytics_greeks row missing {name}")
+    if not isinstance(row["value"], float):
+        raise RuntimeError(f"analytics value must be a number, got {row['value']!r}")
+    if not row["model"]:
+        raise RuntimeError("analytics model must be a named non-empty string")
+
+
 def on_event(ctx: Ctx, event: dict) -> dict:
     for field in (
         "position_qty",
@@ -69,17 +112,8 @@ def on_event(ctx: Ctx, event: dict) -> dict:
     bar = bar_from_event(event)
     if bar is None:
         raise RuntimeError("expected Market.Bar event")
-    if ctx.borrowed_qty is not None:
-        # Activated v3 short-selling account fields must arrive together and parse as
-        # decimal strings.
-        for name in ("restricted_proceeds", "free_collateral", "margin_required"):
-            if getattr(ctx, name) is None:
-                raise RuntimeError(f"short ctx missing {name}")
-        if float(ctx.borrowed_qty) <= 0.0:
-            raise RuntimeError(f"expected positive borrowed_qty, got {ctx.borrowed_qty}")
-        float(ctx.restricted_proceeds)
-        float(ctx.free_collateral)
-        float(ctx.margin_required)
+    check_short_selling_fields(ctx)
+    check_analytics_greeks(ctx)
     instrument = ctx.instrument or {
         "exchange": ctx.instruments[0]["exchange"],
         "symbol": ctx.instruments[0]["symbol"],

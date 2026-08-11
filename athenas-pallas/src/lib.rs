@@ -9,6 +9,7 @@
 
 #![warn(missing_docs)]
 
+pub mod analytics;
 pub mod backtest;
 pub mod book;
 pub mod data;

@@ -43,6 +43,7 @@ pub fn run_external_backtest_with_cancel(
     let balances = cfg.opening_balances();
 
     let mut ext = spawn_external_strategy(cfg, strategy_path)?;
+    ext.enable_analytics(cfg.analytics.clone());
     ext.handshake_with_context(
         cfg.instrument.clone(),
         &instruments,

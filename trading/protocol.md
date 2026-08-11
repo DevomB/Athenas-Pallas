@@ -107,8 +107,15 @@ while working; terminal updates use `Filled`/`Canceled`/`Rejected`), `time_in_fo
 `reduce_only`, `placed_at`, and — only after a cancel/replace — `replaces` with the
 predecessor's order id.
 
-RESERVED account-context fields, emitted when the corresponding feature is active (their later
-addition is additive, not a version break): `analytics_greeks`.
+ACTIVE when the engine's option analytics policy is enabled (`[analytics]` / `--analytics`)
+AND its sourced rate/div_yield/vol inputs resolve at the event instant (omitted otherwise;
+the activation is additive, not a version break): `analytics_greeks` — an array of
+per-option rows `{instrument, model, value, delta, gamma, vega, theta, rho, vol_source,
+rate_source}`. `model` is the named pricing model (`black_scholes_merton`, `black_76`, or
+`crr_binomial_{steps}`); the numeric fields are JSON numbers (f64; theta per YEAR, rho per
+unit rate); `vol_source`/`rate_source` are the provenance labels of the sourced inputs.
+These are theoretical reporting/strategy inputs only — engine fills, margin, and settlement
+always come from market prices, never from these values.
 
 ACTIVE when the engine's equity short-selling policy is enabled (`[short_selling]` /
 `--short-selling`; omitted otherwise): `borrowed_qty` (borrowed shares on the primary

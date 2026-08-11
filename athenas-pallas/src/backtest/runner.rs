@@ -17,7 +17,8 @@ use super::lifecycle::{
 use super::merge::merge_sources_iter;
 use super::report::{
     finalize_report, report_costs, report_data, report_final_positions, report_pending_orders,
-    BacktestParameters, BacktestReport, OptionsReport, ReportDetails, ShortSellingReport,
+    AnalyticsReport, BacktestParameters, BacktestReport, OptionsReport, ReportDetails,
+    ShortSellingReport,
 };
 use super::source_loader::{load_all_sources, load_source, resolve_format};
 use crate::engine::risk::{
@@ -118,7 +119,8 @@ impl BacktestRunner {
             }
         }
         run.finish_strategy(strategy)?;
-        Ok(run.finish(strategy.diagnostics()))
+        let analytics = run.analytics_report()?;
+        Ok(run.finish(strategy.diagnostics(), analytics))
     }
 }
 
@@ -191,6 +193,11 @@ impl<'a> ReplayRun<'a> {
         corp_actions.schedule(cfg.corp_actions.iter().cloned());
         validate_order_policies(cfg)?;
         validate_roll_policy(cfg, &state)?;
+        // Analytics fails closed before replay: a missing sourced input (e.g. no
+        // `analytics.rate`) is a named config error, never a defaulted number.
+        cfg.analytics
+            .validate()
+            .map_err(|error| crate::Error::Invalid(format!("analytics: {error}")))?;
         Ok(Self {
             cfg,
             session: cfg
@@ -623,9 +630,26 @@ impl<'a> ReplayRun<'a> {
         Ok(())
     }
 
+    /// Option analytics evaluated ONCE at replay finish (v1 contract: the last accepted
+    /// event instant; per-sample greeks are a later phase). `None` when disabled, when no
+    /// events were accepted, or when no option rows are registered. REPORTING ONLY —
+    /// theoretical values never feed execution, which has already completed by this point.
+    fn analytics_report(&self) -> crate::Result<Option<AnalyticsReport>> {
+        let (Some(ts), true) = (self.last_event_ts, self.cfg.analytics.enabled) else {
+            return Ok(None);
+        };
+        let analytics = crate::metrics::option_analytics(&self.state, &self.cfg.analytics, ts)?;
+        Ok(analytics.map(|analytics| AnalyticsReport {
+            evaluated_ts: ts,
+            rows: analytics.rows,
+            failures: analytics.failures,
+        }))
+    }
+
     fn finish(
         mut self,
         strategy_diagnostics: serde_json::Map<String, serde_json::Value>,
+        analytics: Option<AnalyticsReport>,
     ) -> BacktestReport {
         let fills = self.state.take_fill_log();
         let (total_fees, turnover) = report_costs(&fills, &self.state);
@@ -663,6 +687,7 @@ impl<'a> ReplayRun<'a> {
             cash_flows: self.state.cash_flows.records().to_vec(),
             short_selling,
             options,
+            analytics,
         };
         finalize_report(
             self.cfg,

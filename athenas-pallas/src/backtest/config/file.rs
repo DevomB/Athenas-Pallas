@@ -31,6 +31,97 @@ struct FileConfig {
     orders: Option<OrdersConfig>,
     short_selling: Option<ShortSellingConfig>,
     options: Option<OptionsConfig>,
+    analytics: Option<AnalyticsFileConfig>,
+}
+
+/// `[analytics]` table: option analytics policy plus its sourced inputs (reporting only).
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AnalyticsFileConfig {
+    enabled: Option<bool>,
+    /// Only `crr_binomial` is supported; any other value is an error.
+    american_model: Option<String>,
+    crr_steps: Option<u32>,
+    iv_tol: Option<f64>,
+    iv_max_iter: Option<u32>,
+    /// Only `linear_strike_nearest_expiry` is supported; any other value is an error.
+    surface_interpolation: Option<String>,
+    rate: Option<SourcedInputConfig>,
+    div_yield: Option<SourcedInputConfig>,
+    vol: Option<SourcedInputConfig>,
+}
+
+/// One sourced analytics input: an inline `{ value, source }` constant, or a `{ csv }`
+/// `ts,value` series (the engine reads the LAST row at-or-before each evaluation ts).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourcedInputConfig {
+    value: Option<DecimalValue>,
+    source: Option<String>,
+    csv: Option<String>,
+}
+
+impl SourcedInputConfig {
+    /// Fail closed on every partial form: a value without a source, a source without a
+    /// value, or a csv mixed with either.
+    fn parse(
+        self,
+        field: &str,
+        base_dir: Option<&Path>,
+    ) -> crate::Result<crate::analytics::InputSource> {
+        use crate::analytics::{AnalyticsConfig, InputSource};
+        let named = |error: crate::analytics::InputError| crate::Error::Invalid(error.to_string());
+        match (self.value, self.source, self.csv) {
+            (Some(value), Some(source), None) => {
+                InputSource::constant(field, value.finite_f64(field)?, &source).map_err(named)
+            }
+            (None, None, Some(csv)) => {
+                let path = AnalyticsConfig::resolve_csv_path(base_dir, &csv);
+                InputSource::from_csv_path(field, &path).map_err(named)
+            }
+            _ => Err(invalid(
+                field,
+                "must be either { value = ..., source = \"...\" } or { csv = \"path\" }",
+            )),
+        }
+    }
+}
+
+impl AnalyticsFileConfig {
+    fn apply(self, config: &mut BacktestConfig, base_dir: Option<&Path>) -> crate::Result<()> {
+        let analytics = &mut config.analytics;
+        if let Some(value) = self.enabled {
+            analytics.enabled = value;
+        }
+        if let Some(value) = self.american_model {
+            analytics.american_model = value;
+        }
+        if let Some(value) = self.crr_steps {
+            analytics.crr_steps = value;
+        }
+        if let Some(value) = self.iv_tol {
+            analytics.iv_tol = value;
+        }
+        if let Some(value) = self.iv_max_iter {
+            analytics.iv_max_iter = value;
+        }
+        if let Some(value) = self.surface_interpolation {
+            analytics.surface_interpolation = value;
+        }
+        if let Some(input) = self.rate {
+            analytics.rate = Some(input.parse("analytics.rate", base_dir)?);
+        }
+        if let Some(input) = self.div_yield {
+            analytics.div_yield = Some(input.parse("analytics.div_yield", base_dir)?);
+        }
+        if let Some(input) = self.vol {
+            analytics.vol = Some(input.parse("analytics.vol", base_dir)?);
+        }
+        config
+            .analytics
+            .validate()
+            .map_err(|error| crate::Error::Invalid(error.to_string()))
+    }
 }
 
 /// `[options]` table: listed-option run policies.
@@ -544,6 +635,22 @@ impl DecimalValue {
         Ok(value)
     }
 
+    /// Finite `f64` view for analytics inputs (string, integer, or float forms).
+    fn finite_f64(self, field: &str) -> crate::Result<f64> {
+        let value = match self {
+            Self::String(value) => value
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| invalid(field, &format!("invalid number `{value}`")))?,
+            Self::Integer(value) => value as f64,
+            Self::Float(value) => value,
+        };
+        if !value.is_finite() {
+            return Err(invalid(field, "must be finite"));
+        }
+        Ok(value)
+    }
+
     fn rate(self, field: &str) -> crate::Result<Decimal> {
         let value = self.parse(field)?;
         if value <= Decimal::ZERO || value > Decimal::ONE {
@@ -637,6 +744,9 @@ impl FileConfig {
         }
         if let Some(options) = self.options {
             options.apply(config)?;
+        }
+        if let Some(analytics) = self.analytics {
+            analytics.apply(config, base_dir)?;
         }
         Ok(())
     }
@@ -1167,6 +1277,75 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(bad_style.contains("european or american"), "{bad_style}");
+    }
+
+    #[test]
+    fn analytics_table_parses_sourced_inputs_and_fails_closed() {
+        let config = BacktestConfig::load_toml_text(
+            concat!(
+                "[analytics]\n",
+                "enabled = true\n",
+                "crr_steps = 500\n",
+                "rate = { value = \"0.05\", source = \"manual:fomc-2024\" }\n",
+                "div_yield = { value = 0.0, source = \"manual:none\" }\n",
+                "vol = { value = 0.2, source = \"manual:desk\" }\n",
+            ),
+            None,
+        )
+        .unwrap();
+        let analytics = &config.analytics;
+        assert!(analytics.enabled);
+        assert_eq!(analytics.crr_steps, 500);
+        assert_eq!(analytics.american_model, "crr_binomial");
+        assert_eq!(
+            analytics.surface_interpolation,
+            "linear_strike_nearest_expiry"
+        );
+        let rate = analytics
+            .rate
+            .as_ref()
+            .unwrap()
+            .resolve_at(time::OffsetDateTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(rate.value, 0.05);
+        assert_eq!(rate.source, "manual:fomc-2024");
+
+        // Defaults stay disabled with no inputs configured.
+        let defaults = BacktestConfig::load_toml_text("", None).unwrap();
+        assert!(!defaults.analytics.enabled);
+        assert!(defaults.analytics.rate.is_none());
+
+        // Enabled without a sourced rate fails closed at load with a named error.
+        let error = BacktestConfig::load_toml_text("[analytics]\nenabled = true\n", None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("analytics.rate"), "{error}");
+
+        // A value without a source label is dead provenance and fails closed.
+        let error =
+            BacktestConfig::load_toml_text("[analytics]\nrate = { value = \"0.05\" }\n", None)
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("analytics.rate"), "{error}");
+        assert!(error.contains("source"), "{error}");
+
+        // A missing CSV fails closed at load, not at first evaluation.
+        let error = BacktestConfig::load_toml_text(
+            "[analytics]\nrate = { csv = \"definitely/missing.csv\" }\n",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cannot read"), "{error}");
+
+        // Unsupported names are hard errors, never silently ignored.
+        let error = BacktestConfig::load_toml_text(
+            "[analytics]\nsurface_interpolation = \"cubic_spline\"\n",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("linear_strike_nearest_expiry"), "{error}");
     }
 
     #[test]

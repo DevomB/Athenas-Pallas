@@ -885,6 +885,7 @@ mod tests {
             cash_flows: Vec::new(),
             short_selling: None,
             options: None,
+            analytics: None,
             reproducibility: None,
         }
     }
