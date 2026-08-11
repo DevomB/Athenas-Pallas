@@ -51,6 +51,22 @@ pub struct BacktestParameters {
     /// Max bar participation fraction when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_bar_participation: Option<String>,
+    /// Market-order participation-remainder policy, recorded when a participation cap is
+    /// active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub participation_remainder: Option<String>,
+    /// Bars of additional intent latency, recorded when non-zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_bars: Option<u32>,
+    /// Intent release model, recorded alongside a non-zero latency.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_model: Option<String>,
+    /// OCO sibling-cancel trigger, recorded when non-default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oco_trigger: Option<String>,
+    /// Day-order expiry model, recorded when non-default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day_expiry: Option<String>,
 }
 
 impl BacktestParameters {
@@ -83,6 +99,17 @@ impl BacktestParameters {
             maker_fee_bps: cfg.maker_fee_bps.map(|value| value.to_string()),
             taker_fee_bps: cfg.taker_fee_bps.map(|value| value.to_string()),
             max_bar_participation: cfg.max_bar_participation.map(|value| value.to_string()),
+            // Active order-lifecycle policies are recorded only when non-default so default
+            // runs keep a byte-stable report shape.
+            participation_remainder: cfg
+                .max_bar_participation
+                .map(|_| "cancel_market_carry_resting".to_owned()),
+            latency_bars: (cfg.latency_bars > 0).then_some(cfg.latency_bars),
+            latency_model: (cfg.latency_bars > 0).then(|| "next_bar_open".to_owned()),
+            oco_trigger: (cfg.oco_trigger != crate::execution::OcoTrigger::FullFill)
+                .then(|| cfg.oco_trigger.name().to_owned()),
+            day_expiry: (cfg.day_expiry != super::config::DayExpiryMode::DayUtc)
+                .then(|| cfg.day_expiry.name().to_owned()),
         }
     }
 }

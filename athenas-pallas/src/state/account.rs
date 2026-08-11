@@ -34,6 +34,10 @@ impl GlobalState {
             client_order_id,
             oco_group,
             strategy_id,
+            time_in_force,
+            reduce_only,
+            replaces,
+            placed_at,
         } = event
         else {
             return;
@@ -51,6 +55,10 @@ impl GlobalState {
             client_order_id: client_order_id.clone(),
             oco_group: oco_group.clone(),
             strategy_id: strategy_id.clone(),
+            time_in_force: *time_in_force,
+            reduce_only: *reduce_only,
+            replaces: replaces.clone(),
+            placed_at: *placed_at,
         });
     }
 

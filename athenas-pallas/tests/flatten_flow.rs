@@ -48,6 +48,10 @@ fn flatten_closes_position_when_paused() {
         client_order_id: None,
         oco_group: None,
         strategy_id: None,
+        time_in_force: athenas_pallas::events::TimeInForce::Gtc,
+        reduce_only: false,
+        replaces: None,
+        placed_at: time::OffsetDateTime::UNIX_EPOCH,
     });
     state.paused = true;
 

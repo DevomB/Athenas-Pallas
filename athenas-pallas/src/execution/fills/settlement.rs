@@ -290,6 +290,8 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             source: crate::events::OrderIntentSource::User,
+            time_in_force: Default::default(),
+            reduce_only: false,
             strategy_id: None,
         };
         let evs = gw.place_market_sync(&st, &intent).unwrap();
@@ -335,6 +337,8 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             source: crate::events::OrderIntentSource::User,
+            time_in_force: Default::default(),
+            reduce_only: false,
             strategy_id: None,
         };
         let err = gw.place_market_sync(&state, &intent).unwrap_err();

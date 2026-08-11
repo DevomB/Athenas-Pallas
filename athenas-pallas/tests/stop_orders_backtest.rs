@@ -47,6 +47,8 @@ impl Strategy for FirstBarMarket {
             client_order_id: Some(athenas_pallas::events::ClientOrderId("entry-1".into())),
             oco_group: None,
             source: OrderIntentSource::User,
+            time_in_force: Default::default(),
+            reduce_only: false,
             strategy_id: None,
         });
     }
@@ -76,6 +78,8 @@ impl Strategy for StopTestStrategy {
                 client_order_id: None,
                 oco_group: None,
                 source: OrderIntentSource::User,
+                time_in_force: Default::default(),
+                reduce_only: false,
                 strategy_id: None,
             });
         }

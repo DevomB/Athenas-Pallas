@@ -106,12 +106,31 @@ pub struct ClientOrderId(pub String);
 pub enum OrderStatus {
     /// Accepted, resting or pending.
     Open,
+    /// Some quantity executed; the remainder is still working.
+    #[serde(rename = "partially_filled")]
+    PartiallyFilled,
     /// Fully filled.
     Filled,
     /// User/system canceled.
     Canceled,
     /// Rejected by venue or simulator.
     Rejected,
+}
+
+/// How long an order stays eligible to execute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TimeInForce {
+    /// Good till canceled: rests until filled or explicitly canceled (default).
+    #[default]
+    Gtc,
+    /// Good for the placement day: expires at UTC-date rollover (or session close when a
+    /// session filter defines the trading day).
+    Day,
+    /// Immediate-or-cancel: fill whatever crosses now, cancel the remainder; never rests.
+    Ioc,
+    /// Fill-or-kill: reject the whole order unless the full quantity fills immediately.
+    Fok,
 }
 
 /// Working order snapshot.
@@ -145,6 +164,24 @@ pub struct OpenOrder {
     /// Sub-strategy attribution (if any); copied from the originating [`crate::events::OrderIntent`].
     #[serde(default)]
     pub strategy_id: Option<StrategyId>,
+    /// How long the order stays eligible to execute.
+    #[serde(default)]
+    pub time_in_force: TimeInForce,
+    /// When true, fills may only shrink the absolute position (see
+    /// [`crate::engine::risk::ReduceOnlyCheck`]).
+    #[serde(default)]
+    pub reduce_only: bool,
+    /// Predecessor canceled by the cancel/replace that created this order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<OrderId>,
+    /// Replay time when the order was accepted (drives Day expiry).
+    #[serde(default = "placed_at_epoch", with = "super::rfc3339_compat")]
+    pub placed_at: OffsetDateTime,
+}
+
+/// Serde default for [`OpenOrder::placed_at`] (pre-existing snapshots never expire early).
+pub(super) fn placed_at_epoch() -> OffsetDateTime {
+    OffsetDateTime::UNIX_EPOCH
 }
 
 /// Point on equity curve for metrics.

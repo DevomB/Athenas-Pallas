@@ -260,6 +260,8 @@ fn intent_to_order(intent: IntentJson) -> crate::Result<OrderIntent> {
         client_order_id: intent.client_order_id.map(ClientOrderId),
         oco_group: intent.oco_group,
         source: crate::events::OrderIntentSource::User,
+        time_in_force: crate::events::TimeInForce::Gtc,
+        reduce_only: false,
         strategy_id: intent.strategy_id.map(StrategyId::new),
     })
 }

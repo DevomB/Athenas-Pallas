@@ -51,6 +51,37 @@ impl FeeSchedule {
     }
 }
 
+/// When one-cancels-other sibling cancellation fires.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OcoTrigger {
+    /// Cancel siblings only when a group member fills completely (default).
+    #[default]
+    FullFill,
+    /// Cancel siblings on the first (possibly partial) fill in the group.
+    FirstFill,
+}
+
+impl OcoTrigger {
+    /// Stable label recorded in report parameters.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::FullFill => "full_fill",
+            Self::FirstFill => "first_fill",
+        }
+    }
+
+    /// Parse a user-facing label.
+    pub fn parse(s: &str) -> std::result::Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full_fill" => Ok(Self::FullFill),
+            "first_fill" => Ok(Self::FirstFill),
+            other => Err(format!(
+                "unsupported oco_trigger `{other}`; use full_fill or first_fill"
+            )),
+        }
+    }
+}
+
 /// Built-in fill-volume policies.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ParticipationModel {

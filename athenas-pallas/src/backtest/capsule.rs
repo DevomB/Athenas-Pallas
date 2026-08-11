@@ -56,6 +56,16 @@ pub struct ResolvedRunConfig {
     pub taker_fee_bps: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_bar_participation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub participation_remainder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_bars: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oco_trigger: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day_expiry: Option<String>,
 }
 
 /// Extra instrument as resolved for the capsule.
@@ -143,6 +153,11 @@ impl ResolvedRunConfig {
             maker_fee_bps: parameters.maker_fee_bps.clone(),
             taker_fee_bps: parameters.taker_fee_bps.clone(),
             max_bar_participation: parameters.max_bar_participation.clone(),
+            participation_remainder: parameters.participation_remainder.clone(),
+            latency_bars: parameters.latency_bars,
+            latency_model: parameters.latency_model.clone(),
+            oco_trigger: parameters.oco_trigger.clone(),
+            day_expiry: parameters.day_expiry.clone(),
         }
     }
 }

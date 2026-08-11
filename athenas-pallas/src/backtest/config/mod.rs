@@ -86,6 +86,48 @@ pub fn parse_data_format(s: &str) -> Result<DataFormat, String> {
     DataFormat::parse(s)
 }
 
+/// What "day" means for [`crate::events::TimeInForce::Day`] order expiry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DayExpiryMode {
+    /// Expire at UTC-date rollover.
+    #[default]
+    DayUtc,
+    /// Expire at session-day rollover; requires a `session_filter` so accepted events define
+    /// the trading day.
+    DaySession,
+}
+
+impl DayExpiryMode {
+    /// Stable label recorded in report parameters.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::DayUtc => "day_utc",
+            Self::DaySession => "day_session",
+        }
+    }
+
+    /// Parse a user-facing label.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "day_utc" => Ok(Self::DayUtc),
+            "day_session" => Ok(Self::DaySession),
+            other => Err(format!(
+                "unsupported day_expiry `{other}`; use day_utc or day_session"
+            )),
+        }
+    }
+}
+
+/// Parse a user-facing OCO trigger label.
+pub fn parse_oco_trigger(s: &str) -> Result<crate::execution::OcoTrigger, String> {
+    crate::execution::OcoTrigger::parse(s)
+}
+
+/// Parse a user-facing day-expiry label.
+pub fn parse_day_expiry(s: &str) -> Result<DayExpiryMode, String> {
+    DayExpiryMode::parse(s)
+}
+
 /// Optional progress callback for CLI/integration consumers (`bar N` messages).
 pub type ProgressHook = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -152,6 +194,12 @@ pub struct BacktestConfig {
     pub max_bar_participation: Option<Decimal>,
     /// NAV reporting currency; required when registered instruments quote in more than one asset.
     pub reporting_currency: Option<Asset>,
+    /// Bars of additional intent latency beyond the next-bar-open contract (0 = next bar open).
+    pub latency_bars: u32,
+    /// When OCO sibling cancellation fires (full fill by default).
+    pub oco_trigger: crate::execution::OcoTrigger,
+    /// What "day" means for Day-order expiry.
+    pub day_expiry: DayExpiryMode,
 }
 
 impl std::fmt::Debug for BacktestConfig {
@@ -208,6 +256,9 @@ impl Default for BacktestConfig {
             taker_fee_bps: None,
             max_bar_participation: None,
             reporting_currency: None,
+            latency_bars: 0,
+            oco_trigger: crate::execution::OcoTrigger::FullFill,
+            day_expiry: DayExpiryMode::DayUtc,
         }
     }
 }

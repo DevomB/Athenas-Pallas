@@ -29,6 +29,8 @@ pub struct StrategyContext<'a> {
 pub enum StrategyControl {
     /// Cancel one engine order id.
     CancelOrder(OrderId),
+    /// Cancel one engine order and place `intent` as its successor (cancel/replace).
+    ReplaceOrder(OrderId, OrderIntent),
     /// Cancel the working order carrying this client id.
     CancelClientOrder(ClientOrderId),
     /// Cancel every working order.

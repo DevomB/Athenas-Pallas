@@ -33,6 +33,18 @@ pub trait SyncExecutionGateway: Send + Sync {
     }
     /// Cancel one order.
     fn cancel(&self, state: &GlobalState, order_id: OrderId) -> Result<AccountEvents>;
+    /// Cancel `order_id` and place `intent` as its successor (cancel/replace).
+    fn replace(
+        &self,
+        state: &GlobalState,
+        order_id: OrderId,
+        intent: &OrderIntent,
+    ) -> Result<AccountEvents> {
+        let _ = (state, order_id, intent);
+        Err(crate::events::Error::Invalid(
+            "cancel/replace not supported by this gateway".into(),
+        ))
+    }
     /// Cancel all working orders.
     fn cancel_all(&self, state: &GlobalState) -> Result<AccountEvents>;
     /// Passive fills after a market event.
@@ -98,6 +110,15 @@ impl SyncExecutionGateway for PaperExecution {
 
     fn cancel(&self, state: &GlobalState, order_id: OrderId) -> Result<AccountEvents> {
         self.inner.cancel_sync(state, order_id)
+    }
+
+    fn replace(
+        &self,
+        state: &GlobalState,
+        order_id: OrderId,
+        intent: &OrderIntent,
+    ) -> Result<AccountEvents> {
+        self.inner.replace_sync(state, order_id, intent)
     }
 
     fn cancel_all(&self, state: &GlobalState) -> Result<AccountEvents> {

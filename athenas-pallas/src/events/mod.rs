@@ -20,7 +20,7 @@ pub use market::{
 };
 pub use order::{
     ClientOrderId, EquityPoint, OpenOrder, OrderId, OrderStatus, OrderType, Side, StrategyId,
-    TradingState,
+    TimeInForce, TradingState,
 };
 pub use replay::ReplayEvent;
 

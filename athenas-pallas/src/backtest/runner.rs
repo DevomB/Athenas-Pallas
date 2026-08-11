@@ -1,14 +1,14 @@
 //! Synchronous backtest driver.
 
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use super::config::{
     instrument_meta_from_config, instrument_metas, validate_instruments,
-    validate_reporting_currency, BacktestConfig, DataFormat,
+    validate_reporting_currency, BacktestConfig, DataFormat, DayExpiryMode,
 };
 use super::corp_actions::CorpActionLedger;
 use super::lifecycle::apply_bar_lifecycle;
@@ -24,9 +24,11 @@ use crate::engine::{
     finalize_strategy_sync, poll_replay_market_instrument_sync,
     process_pending_intents_for_instrument_sync,
 };
-use crate::events::EquityPoint;
+use crate::events::{EquityPoint, OrderId, TimeInForce};
 use crate::events::{Event, MarketEvent, OrderIntent};
-use crate::execution::{FeeSchedule, PaperConfig, PaperExecution, ParticipationModel};
+use crate::execution::{
+    FeeSchedule, PaperConfig, PaperExecution, ParticipationModel, SyncExecutionGateway,
+};
 use crate::instrument::calendar::{is_session_open, SessionFilter};
 use crate::instrument::Asset;
 use crate::instrument::{
@@ -131,8 +133,13 @@ struct ReplayRun<'a> {
     equity: Vec<EquityPoint>,
     metrics: RollingMetrics,
     intents: Vec<OrderIntent>,
-    pending_bar_intents: Vec<OrderIntent>,
+    /// Deferred-execution latency queue: slot 0 releases at the next bar open, the back slot
+    /// collects intents emitted on the current bar (`latency_bars + 1` slots; a single slot
+    /// is the classic next-bar-open contract).
+    pending_bar_intents: VecDeque<Vec<OrderIntent>>,
     ready_intents: Vec<OrderIntent>,
+    /// Last UTC date swept for Day-order expiry.
+    day_expiry_swept: Option<time::Date>,
     primary_ix: usize,
     processed_events: u64,
     first_event_ts: Option<time::OffsetDateTime>,
@@ -172,17 +179,8 @@ impl<'a> ReplayRun<'a> {
         let capacity = series.as_ref().map_or(1, BarSeries::len);
         let mut corp_actions = CorpActionLedger::new();
         corp_actions.schedule(cfg.corp_actions.iter().cloned());
-        if let Some(policy) = &cfg.roll_policy {
-            policy.validate()?;
-            for leg in &policy.legs {
-                if state.registry.index_of(&leg.instrument).is_none() {
-                    return Err(crate::Error::Invalid(format!(
-                        "dated futures roll '{}': leg {} is not registered; add it via --instrument / [[instruments]]",
-                        policy.root, leg.instrument
-                    )));
-                }
-            }
-        }
+        validate_order_policies(cfg)?;
+        validate_roll_policy(cfg, &state)?;
         Ok(Self {
             cfg,
             session: cfg
@@ -206,8 +204,11 @@ impl<'a> ReplayRun<'a> {
             },
             metrics: RollingMetrics::new(),
             intents: Vec::with_capacity(4),
-            pending_bar_intents: Vec::with_capacity(4),
+            pending_bar_intents: (0..=cfg.latency_bars)
+                .map(|_| Vec::with_capacity(4))
+                .collect(),
             ready_intents: Vec::with_capacity(4),
+            day_expiry_swept: None,
             primary_ix,
             processed_events: 0,
             first_event_ts: None,
@@ -242,9 +243,11 @@ impl<'a> ReplayRun<'a> {
                 continue;
             }
             self.track_event(ts);
+            self.expire_day_orders(ts)?;
             self.state
                 .apply_bar_open(self.primary_ix, &bar, tick, self.cfg.half_spread_bps);
             self.open_bar_pending(&instrument);
+            self.advance_latency();
             self.state
                 .apply_bar(self.primary_ix, &bar, tick, self.cfg.half_spread_bps);
             self.state.refresh_daily_risk_anchor(ts);
@@ -257,7 +260,9 @@ impl<'a> ReplayRun<'a> {
                 &self.execution,
                 &event,
                 &mut self.intents,
-                &mut self.pending_bar_intents,
+                self.pending_bar_intents
+                    .back_mut()
+                    .expect("latency queue keeps latency_bars + 1 slots"),
             )?;
             self.settle_bar(ts)?;
         }
@@ -277,12 +282,14 @@ impl<'a> ReplayRun<'a> {
                 continue;
             }
             self.track_event(ts);
+            self.expire_day_orders(ts)?;
             if let Event::Market(MarketEvent::Bar {
                 instrument, open, ..
             }) = &event
             {
                 self.state.apply_bar_event_open(instrument, ts, *open);
                 self.open_bar_pending(instrument);
+                self.advance_latency();
                 if let Event::Market(market) = &event {
                     self.state.apply_market(market);
                 }
@@ -295,7 +302,9 @@ impl<'a> ReplayRun<'a> {
                     &self.execution,
                     &event,
                     &mut self.intents,
-                    &mut self.pending_bar_intents,
+                    self.pending_bar_intents
+                        .back_mut()
+                        .expect("latency queue keeps latency_bars + 1 slots"),
                 )?;
                 self.settle_bar(ts)?;
                 continue;
@@ -321,16 +330,74 @@ impl<'a> ReplayRun<'a> {
         Ok(())
     }
 
-    /// Release prior-bar orders for `instrument` against its just-opened bar.
+    /// Release due prior-bar orders for `instrument` (latency slot 0) against its just-opened
+    /// bar.
     fn open_bar_pending(&mut self, instrument: &InstrumentId) {
         process_pending_intents_for_instrument_sync(
             &mut self.state,
             &self.risk,
             &self.execution,
             instrument,
-            &mut self.pending_bar_intents,
+            self.pending_bar_intents
+                .front_mut()
+                .expect("latency queue keeps latency_bars + 1 slots"),
             &mut self.ready_intents,
         );
+    }
+
+    /// Rotate the latency queue at bar open: the released front slot cycles to the back while
+    /// any unreleased intents (other instruments) stay eligible at the new front. A single
+    /// slot (latency 0) never rotates, preserving the classic next-bar-open contract.
+    fn advance_latency(&mut self) {
+        if self.pending_bar_intents.len() <= 1 {
+            return;
+        }
+        let mut leftovers = self
+            .pending_bar_intents
+            .pop_front()
+            .expect("latency queue is non-empty");
+        let front = self
+            .pending_bar_intents
+            .front_mut()
+            .expect("latency queue keeps latency_bars + 1 slots");
+        // Oldest first: unreleased leftovers precede the newly promoted slot.
+        leftovers.append(front);
+        std::mem::swap(&mut leftovers, front);
+        self.pending_bar_intents.push_back(leftovers);
+    }
+
+    /// Cancel Day orders placed on an earlier trading day before the new day's events can
+    /// fill them.
+    ///
+    /// `day_utc` compares UTC dates directly. `day_session` requires a session filter, so
+    /// only in-session events reach this sweep and the first bar of the next session day is
+    /// the expiry point; both modes therefore compare accepted-event UTC dates.
+    fn expire_day_orders(&mut self, ts: time::OffsetDateTime) -> crate::Result<()> {
+        let today = ts.date();
+        if self.day_expiry_swept == Some(today) {
+            return Ok(());
+        }
+        self.day_expiry_swept = Some(today);
+        if self.state.open_orders.is_empty() {
+            return Ok(());
+        }
+        let mut expired: Vec<OrderId> = self
+            .state
+            .open_orders
+            .values()
+            .filter(|order| {
+                order.time_in_force == TimeInForce::Day && order.placed_at.date() < today
+            })
+            .map(|order| order.id.clone())
+            .collect();
+        expired.sort_by_key(|order_id| order_id.0);
+        for order_id in expired {
+            let events = self.execution.cancel(&self.state, order_id)?;
+            for event in events {
+                self.state.apply_account(&event);
+            }
+        }
+        Ok(())
     }
 
     /// Post-bar settlement shared by both replay loops: corporate actions, dated-futures
@@ -383,7 +450,9 @@ impl<'a> ReplayRun<'a> {
             &mut self.intents,
         )?;
         if cancel_deferred {
-            self.pending_bar_intents.clear();
+            for slot in &mut self.pending_bar_intents {
+                slot.clear();
+            }
         }
         if changed {
             if let Some(ts) = self.last_event_ts {
@@ -444,6 +513,8 @@ impl<'a> ReplayRun<'a> {
     ) -> BacktestReport {
         let fills = self.state.take_fill_log();
         let (total_fees, turnover) = report_costs(&fills, &self.state);
+        let deferred: Vec<OrderIntent> =
+            self.pending_bar_intents.iter().flatten().cloned().collect();
         let details = ReportDetails {
             parameters: BacktestParameters::from_config(self.cfg),
             data: report_data(
@@ -459,7 +530,7 @@ impl<'a> ReplayRun<'a> {
             risk_rejection_count: self.state.risk_rejection_count,
             execution_rejection_count: self.state.execution_rejection_count,
             rejections: self.state.rejection_log.clone(),
-            pending_orders: report_pending_orders(&self.state, &self.pending_bar_intents),
+            pending_orders: report_pending_orders(&self.state, &deferred),
             final_positions: report_final_positions(&self.state),
             first_fill_event: self.first_fill_event,
             first_fill_ts: self.first_fill_ts,
@@ -477,6 +548,33 @@ impl<'a> ReplayRun<'a> {
             self.started,
         )
     }
+}
+
+/// Reject order-lifecycle policies whose prerequisites are missing.
+fn validate_order_policies(cfg: &BacktestConfig) -> crate::Result<()> {
+    if cfg.day_expiry == DayExpiryMode::DaySession && cfg.session_filter.is_none() {
+        return Err(crate::Error::Invalid(
+            "day_expiry = day_session requires a session_filter".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject roll policies naming legs that are not registered for this run.
+fn validate_roll_policy(cfg: &BacktestConfig, state: &GlobalState) -> crate::Result<()> {
+    let Some(policy) = &cfg.roll_policy else {
+        return Ok(());
+    };
+    policy.validate()?;
+    for leg in &policy.legs {
+        if state.registry.index_of(&leg.instrument).is_none() {
+            return Err(crate::Error::Invalid(format!(
+                "dated futures roll '{}': leg {} is not registered; add it via --instrument / [[instruments]]",
+                policy.root, leg.instrument
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn paper_config_from_backtest(cfg: &BacktestConfig) -> crate::Result<PaperConfig> {
@@ -502,6 +600,7 @@ fn paper_config_from_backtest(cfg: &BacktestConfig) -> crate::Result<PaperConfig
         market_slippage_bps: cfg.slippage_bps,
         fee_schedule: Some(fee_schedule),
         participation,
+        oco_trigger: cfg.oco_trigger,
         ..PaperConfig::default()
     })
 }

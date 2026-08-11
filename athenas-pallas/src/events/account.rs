@@ -1,6 +1,6 @@
 //! Private account-side events and execution records.
 
-use super::order::{ClientOrderId, OrderId, OrderStatus, OrderType, Side, StrategyId};
+use super::order::{ClientOrderId, OrderId, OrderStatus, OrderType, Side, StrategyId, TimeInForce};
 use super::rfc3339_compat;
 use crate::instrument::{Asset, InstrumentId};
 use rust_decimal::Decimal;
@@ -54,6 +54,21 @@ pub enum AccountEvent {
         /// Sub-strategy attribution (if any).
         #[serde(default)]
         strategy_id: Option<StrategyId>,
+        /// How long the order stays eligible to execute.
+        #[serde(default)]
+        time_in_force: TimeInForce,
+        /// When true, fills may only shrink the absolute position.
+        #[serde(default)]
+        reduce_only: bool,
+        /// Predecessor canceled by the cancel/replace that created this order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<OrderId>,
+        /// Replay time when the order was accepted (drives Day expiry).
+        #[serde(
+            default = "super::order::placed_at_epoch",
+            with = "super::rfc3339_compat"
+        )]
+        placed_at: OffsetDateTime,
     },
     /// Fill notice (optional detail; state can also infer from OrderUpdate).
     Fill {

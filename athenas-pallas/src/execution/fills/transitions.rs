@@ -20,6 +20,7 @@ impl FillEngine {
         price: Option<Decimal>,
         stop_price: Option<Decimal>,
         ot: OrderType,
+        placed_at: time::OffsetDateTime,
     ) -> OpenOrder {
         OpenOrder {
             id,
@@ -34,7 +35,18 @@ impl FillEngine {
             client_order_id: intent.client_order_id.clone(),
             oco_group: intent.oco_group.clone(),
             strategy_id: intent.strategy_id.clone(),
+            time_in_force: intent.time_in_force,
+            reduce_only: intent.reduce_only,
+            replaces: None,
+            placed_at,
         }
+    }
+
+    /// Placement timestamp for new working orders (replay time of the last applied event).
+    pub(super) fn placement_ts(state: &GlobalState) -> time::OffsetDateTime {
+        state
+            .last_event_ts
+            .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
     }
 
     pub(super) fn emit_order_update(o: &OpenOrder) -> AccountEvent {
@@ -51,6 +63,10 @@ impl FillEngine {
             client_order_id: o.client_order_id.clone(),
             oco_group: o.oco_group.clone(),
             strategy_id: o.strategy_id.clone(),
+            time_in_force: o.time_in_force,
+            reduce_only: o.reduce_only,
+            replaces: o.replaces.clone(),
+            placed_at: o.placed_at,
         }
     }
 
@@ -80,9 +96,17 @@ impl FillEngine {
         let fee = self.fee_schedule.fee(Self::notional(meta, px, qty), role);
         let settlement = FillSettlement::of(state, meta, &order.instrument, order.side, px, qty);
         Self::check_balance_for_fill(state, meta, order.side, &settlement, qty, fee)?;
+        // Participation may cap the executed quantity below the working remainder: the order
+        // update then carries the true remainder as `PartiallyFilled`, so resting orders keep
+        // working and immediate paths can cancel the remainder explicitly.
+        let remaining = order.remaining_qty - qty;
         let mut filled = order.clone();
-        filled.remaining_qty = Decimal::ZERO;
-        filled.status = OrderStatus::Filled;
+        filled.remaining_qty = remaining;
+        filled.status = if remaining.is_zero() {
+            OrderStatus::Filled
+        } else {
+            OrderStatus::PartiallyFilled
+        };
         let mut evs: AccountEvents = smallvec![Self::emit_order_update(&filled)];
         evs.push(AccountEvent::Fill {
             order_id: filled.id.clone(),
@@ -99,9 +123,41 @@ impl FillEngine {
             fee_schedule: Some(self.fee_schedule.name().to_owned()),
             participation_model: Some(self.cfg.participation.name().to_owned()),
         });
-        self.push_oco_cancellations(state, &filled, &mut evs);
+        if self.oco_cancellation_due(filled.status) {
+            self.push_oco_cancellations(state, &filled, &mut evs);
+        }
         Self::push_balance_updates_after_fill(state, meta, &settlement, fee, &mut evs);
         Ok(evs)
+    }
+
+    /// Whether this fill's status triggers OCO sibling cancellation under the configured
+    /// [`crate::execution::OcoTrigger`] policy.
+    pub(super) fn oco_cancellation_due(&self, status: OrderStatus) -> bool {
+        match self.cfg.oco_trigger {
+            crate::execution::OcoTrigger::FullFill => status == OrderStatus::Filled,
+            crate::execution::OcoTrigger::FirstFill => true,
+        }
+    }
+
+    /// Append an explicit cancel for any remainder left by an immediate execution, so the
+    /// order never rests (market participation remainder, immediate-or-cancel).
+    ///
+    /// The cancel update carries the true unfilled remainder (`remaining_qty > 0`), unlike a
+    /// user cancel which zeroes it.
+    pub(super) fn cancel_immediate_remainder(evs: &mut AccountEvents) {
+        // Placement results always lead with the placed order's own update.
+        let Some(AccountEvent::OrderUpdate {
+            status: OrderStatus::PartiallyFilled,
+            ..
+        }) = evs.first()
+        else {
+            return;
+        };
+        let mut cancel = evs[0].clone();
+        if let AccountEvent::OrderUpdate { status, .. } = &mut cancel {
+            *status = OrderStatus::Canceled;
+        }
+        evs.push(cancel);
     }
 
     fn push_oco_cancellations(
@@ -176,6 +232,8 @@ mod tests {
                 client_order_id: Some(crate::events::ClientOrderId(client_id.into())),
                 oco_group: Some("bracket-1".into()),
                 source: crate::events::OrderIntentSource::User,
+                time_in_force: Default::default(),
+                reduce_only: false,
                 strategy_id: None,
             };
             for event in gateway.place_limit_sync(&state, &intent).unwrap() {
@@ -232,6 +290,8 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             source: crate::events::OrderIntentSource::User,
+            time_in_force: Default::default(),
+            reduce_only: false,
             strategy_id: None,
         };
         let fill = gw

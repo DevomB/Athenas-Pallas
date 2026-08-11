@@ -5,7 +5,7 @@ mod models;
 mod sync_paper;
 
 pub use fills::{FillEngine, PaperConfig};
-pub use models::{FeeSchedule, LiquidityRole, ParticipationModel};
+pub use models::{FeeSchedule, LiquidityRole, OcoTrigger, ParticipationModel};
 pub use sync_paper::{PaperExecution, SyncExecutionGateway};
 
 use crate::events::Side;

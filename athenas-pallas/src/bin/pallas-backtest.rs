@@ -87,6 +87,15 @@ struct Args {
         help = "NAV reporting currency; required when instruments quote in more than one asset"
     )]
     reporting_currency: Option<String>,
+    #[arg(
+        long,
+        help = "Bars of additional intent latency beyond next-bar-open (default 0)"
+    )]
+    latency_bars: Option<u32>,
+    #[arg(long, help = "OCO sibling-cancel trigger: full_fill or first_fill")]
+    oco_trigger: Option<String>,
+    #[arg(long, help = "Day-order expiry model: day_utc or day_session")]
+    day_expiry: Option<String>,
     #[arg(long)]
     output: Option<PathBuf>,
     #[arg(short, long)]
@@ -149,7 +158,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli_balances = parse_balances(&args.initial_balance)?;
     let requested_data_format = parse_data_format(&args.data_format)?;
     let mut cfg = build_config(&args, &cli_balances, requested_data_format)?;
-    apply_cli_overrides(&args, cli_balances, &mut cfg);
+    apply_cli_overrides(&args, cli_balances, &mut cfg)?;
     if configure_provider(&args, requested_data_format, &mut cfg)? {
         return Ok(());
     }
@@ -201,7 +210,7 @@ fn apply_cli_overrides(
     args: &Args,
     balances: HashMap<athenas_pallas::types::Asset, Decimal>,
     cfg: &mut BacktestConfig,
-) {
+) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(data) = &args.data {
         cfg.data_path = data.clone();
     }
@@ -223,12 +232,22 @@ fn apply_cli_overrides(
     }
     cfg.strategy_parameters
         .extend(args.strategy_parameter.iter().cloned());
+    if let Some(latency_bars) = args.latency_bars {
+        cfg.latency_bars = latency_bars;
+    }
+    if let Some(oco_trigger) = &args.oco_trigger {
+        cfg.oco_trigger = athenas_pallas::backtest::config::parse_oco_trigger(oco_trigger)?;
+    }
+    if let Some(day_expiry) = &args.day_expiry {
+        cfg.day_expiry = athenas_pallas::backtest::config::parse_day_expiry(day_expiry)?;
+    }
     if args.verbose {
         cfg.verbose = true;
     }
     if let Some(output) = &args.output {
         cfg.output_path = Some(output.clone());
     }
+    Ok(())
 }
 
 fn configure_provider(
@@ -459,7 +478,7 @@ mod tests {
         let balances = HashMap::new();
         let format = parse_data_format(&args.data_format).unwrap();
         let mut config = build_config(&args, &balances, format).unwrap();
-        apply_cli_overrides(&args, balances, &mut config);
+        apply_cli_overrides(&args, balances, &mut config).unwrap();
         config
     }
 

@@ -125,6 +125,9 @@ impl OrderStore {
 
     /// Merge a venue-style order update into the book (same rules as
     /// [`crate::state::GlobalState::apply_account`]).
+    ///
+    /// Only terminal statuses evict: `Open` and `PartiallyFilled` orders keep resting (a
+    /// partial fill re-inserts the order with its reduced remainder).
     pub fn apply_order_update(&mut self, o: OpenOrder) {
         if matches!(
             o.status,
@@ -134,6 +137,13 @@ impl OrderStore {
         } else {
             self.insert_order(o);
         }
+    }
+
+    /// Cancel `id` and insert `new_order` as its successor, recording `replaces` lineage.
+    pub fn replace(&mut self, id: &OrderId, mut new_order: OpenOrder) {
+        self.remove_order(id);
+        new_order.replaces = Some(id.clone());
+        self.insert_order(new_order);
     }
 
     fn insert_order(&mut self, o: OpenOrder) {
@@ -257,6 +267,10 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             strategy_id: None,
+            time_in_force: crate::events::TimeInForce::Gtc,
+            reduce_only: false,
+            replaces: None,
+            placed_at: time::OffsetDateTime::UNIX_EPOCH,
         }
     }
 
@@ -425,6 +439,41 @@ mod tests {
             Some(price + Decimal::ONE),
         );
         assert!(miss.is_empty());
+    }
+
+    #[test]
+    fn replace_cancels_predecessor_and_records_lineage() {
+        let a = InstrumentId::new("test", "BTCUSDT");
+        let mut store = OrderStore::new();
+        store.apply_order_update(order(
+            1,
+            &a,
+            OrderStatus::Open,
+            OrderType::Limit,
+            Side::Buy,
+            Some(Decimal::from(100)),
+            None,
+        ));
+        let successor = order(
+            2,
+            &a,
+            OrderStatus::Open,
+            OrderType::Limit,
+            Side::Buy,
+            Some(Decimal::from(101)),
+            None,
+        );
+
+        store.replace(&OrderId::from_venue_u64(1), successor);
+
+        assert!(store.get(&OrderId::from_venue_u64(1)).is_none());
+        let replaced = store.get(&OrderId::from_venue_u64(2)).unwrap();
+        assert_eq!(replaced.replaces, Some(OrderId::from_venue_u64(1)));
+        assert_eq!(store.instrument_order_count(&a), 1);
+        assert_eq!(
+            pollable_ids(&store, &a, None, Some(Decimal::from(101)), None, None),
+            vec![OrderId::from_venue_u64(2)]
+        );
     }
 
     #[test]

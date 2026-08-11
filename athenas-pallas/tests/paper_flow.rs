@@ -34,6 +34,8 @@ impl Strategy for OneShot {
                 client_order_id: None,
                 oco_group: None,
                 source: OrderIntentSource::User,
+                time_in_force: Default::default(),
+                reduce_only: false,
                 strategy_id: None,
             });
         }

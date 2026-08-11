@@ -6,7 +6,8 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use super::{
-    parse_asset_class, parse_data_format, parse_option_kind, BacktestConfig, ExtraInstrument,
+    parse_asset_class, parse_data_format, parse_day_expiry, parse_oco_trigger, parse_option_kind,
+    BacktestConfig, ExtraInstrument,
 };
 use crate::backtest::corp_actions::{CorpAction, CorpActionKind};
 use crate::instrument::{Asset, InstrumentId};
@@ -23,6 +24,31 @@ struct FileConfig {
     slippage_bps: Option<DecimalValue>,
     corp_actions: Option<Vec<CorpActionConfig>>,
     roll_policy: Option<crate::instrument::DatedFuturesRollPolicy>,
+    orders: Option<OrdersConfig>,
+}
+
+/// `[orders]` table: order-lifecycle policies.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct OrdersConfig {
+    latency_bars: Option<u32>,
+    oco_trigger: Option<String>,
+    day_expiry: Option<String>,
+}
+
+impl OrdersConfig {
+    fn apply(self, config: &mut BacktestConfig) -> crate::Result<()> {
+        if let Some(value) = self.latency_bars {
+            config.latency_bars = value;
+        }
+        if let Some(value) = self.oco_trigger {
+            config.oco_trigger = parse_oco_trigger(&value).map_err(crate::Error::Invalid)?;
+        }
+        if let Some(value) = self.day_expiry {
+            config.day_expiry = parse_day_expiry(&value).map_err(crate::Error::Invalid)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -235,6 +261,9 @@ impl FileConfig {
         if let Some(policy) = self.roll_policy {
             policy.validate()?;
             config.roll_policy = Some(policy);
+        }
+        if let Some(orders) = self.orders {
+            orders.apply(config)?;
         }
         Ok(())
     }
@@ -587,6 +616,23 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(error.contains("reporting_currency"), "{error}");
+    }
+
+    #[test]
+    fn orders_table_parses_lifecycle_policies() {
+        let config = BacktestConfig::load_toml_text(
+            "[orders]\nlatency_bars = 2\noco_trigger = \"first_fill\"\nday_expiry = \"day_session\"\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.latency_bars, 2);
+        assert_eq!(config.oco_trigger, crate::execution::OcoTrigger::FirstFill);
+        assert_eq!(config.day_expiry, super::super::DayExpiryMode::DaySession);
+
+        let error = BacktestConfig::load_toml_text("[orders]\noco_trigger = \"any\"\n", None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("oco_trigger"), "{error}");
     }
 
     #[test]

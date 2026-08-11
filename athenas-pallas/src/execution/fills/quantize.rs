@@ -116,24 +116,39 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             source: crate::events::OrderIntentSource::User,
+            time_in_force: Default::default(),
+            reduce_only: false,
             strategy_id: None,
         };
-        let fill = gw
-            .place_market_sync(&state, &intent)
-            .unwrap()
-            .into_iter()
+        let events = gw.place_market_sync(&state, &intent).unwrap();
+        let fill = events
+            .iter()
             .find_map(|event| match event {
                 AccountEvent::Fill {
                     qty,
                     fee_schedule,
                     participation_model,
                     ..
-                } => Some((qty, fee_schedule, participation_model)),
+                } => Some((*qty, fee_schedule.clone(), participation_model.clone())),
                 _ => None,
             })
             .unwrap();
         assert_eq!(fill.0, Decimal::from(10u64));
         assert_eq!(fill.1.as_deref(), Some("flat_bps"));
         assert_eq!(fill.2.as_deref(), Some("max_bar_participation"));
+        // `cancel_market_carry_resting`: the capped market order's remainder cancels with an
+        // explicit update carrying the true unfilled quantity.
+        let cancel = events
+            .iter()
+            .find_map(|event| match event {
+                AccountEvent::OrderUpdate {
+                    status: crate::events::OrderStatus::Canceled,
+                    remaining_qty,
+                    ..
+                } => Some(*remaining_qty),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(cancel, Decimal::from(40u64));
     }
 }

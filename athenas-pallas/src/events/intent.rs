@@ -1,6 +1,6 @@
 //! Strategy order requests before risk/execution.
 
-use super::order::{ClientOrderId, OrderType, Side, StrategyId};
+use super::order::{ClientOrderId, OrderType, Side, StrategyId, TimeInForce};
 use crate::instrument::InstrumentId;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -42,4 +42,11 @@ pub struct OrderIntent {
     /// Optional sub-strategy label for attributed position tracking (see [`crate::state::GlobalState::strategy_position_qty`] and [`crate::metrics::strategy_position_report`]).
     #[serde(default)]
     pub strategy_id: Option<StrategyId>,
+    /// How long the resulting order stays eligible to execute.
+    #[serde(default)]
+    pub time_in_force: TimeInForce,
+    /// When true, the fill may only shrink the absolute position (see
+    /// [`crate::engine::risk::ReduceOnlyCheck`]).
+    #[serde(default)]
+    pub reduce_only: bool,
 }

@@ -123,6 +123,8 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             source: crate::events::OrderIntentSource::User,
+            time_in_force: Default::default(),
+            reduce_only: false,
             strategy_id: None,
         };
         let evs = gw.place_limit_sync(&state, &intent).unwrap();
@@ -143,6 +145,8 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             source: crate::events::OrderIntentSource::User,
+            time_in_force: Default::default(),
+            reduce_only: false,
             strategy_id: None,
         };
         let evs = gw.place_limit_sync(&state, &intent).unwrap();
@@ -170,6 +174,8 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             source: crate::events::OrderIntentSource::User,
+            time_in_force: Default::default(),
+            reduce_only: false,
             strategy_id: None,
         };
         let low_fill = low
@@ -222,6 +228,8 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             source: crate::events::OrderIntentSource::User,
+            time_in_force: Default::default(),
+            reduce_only: false,
             strategy_id: None,
         };
 
@@ -277,6 +285,8 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             source: crate::events::OrderIntentSource::User,
+            time_in_force: Default::default(),
+            reduce_only: false,
             strategy_id: None,
         };
 
@@ -349,6 +359,8 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             source: crate::events::OrderIntentSource::User,
+            time_in_force: Default::default(),
+            reduce_only: false,
             strategy_id: None,
         };
         let fill = gateway

@@ -41,6 +41,8 @@ impl BuyAndHold {
             client_order_id: None,
             oco_group: None,
             source: crate::events::OrderIntentSource::User,
+            time_in_force: crate::events::TimeInForce::Gtc,
+            reduce_only: false,
             strategy_id: None,
         });
     }

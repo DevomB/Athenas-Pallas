@@ -87,6 +87,45 @@ impl RiskCheck for MaxDailyLossQuote {
     }
 }
 
+/// Reject reduce-only intents whose fill could increase the absolute position.
+///
+/// The closable quantity is the current opposite-side exposure minus the remainders of
+/// working same-side reduce-only orders, which already claim part of that exposure; an
+/// intent asking for more than what is left would grow (or flip) the position.
+#[derive(Clone, Debug, Default)]
+pub struct ReduceOnlyCheck;
+
+impl RiskCheck for ReduceOnlyCheck {
+    fn check(&self, state: &GlobalState, intent: &OrderIntent) -> Result<()> {
+        if !intent.reduce_only {
+            return Ok(());
+        }
+        let current = state.position_qty(&intent.instrument);
+        let working_same_side: Decimal = state
+            .open_orders
+            .values()
+            .filter(|order| {
+                order.instrument == intent.instrument
+                    && order.reduce_only
+                    && order.side == intent.side
+            })
+            .map(|order| order.remaining_qty)
+            .sum();
+        let closable = match intent.side {
+            crate::events::Side::Buy => -current - working_same_side,
+            crate::events::Side::Sell => current - working_same_side,
+        }
+        .max(Decimal::ZERO);
+        if intent.qty > closable {
+            return Err(crate::events::Error::RiskRejected(format!(
+                "reduce-only {} {} exceeds closable {closable} (position {current}, working reduce-only {working_same_side})",
+                intent.qty, intent.instrument
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Block short sales for equity instruments.
 #[derive(Clone, Debug, Default)]
 pub struct RejectShort;
@@ -122,7 +161,11 @@ pub struct RiskEngine {
 
 impl Default for RiskEngine {
     fn default() -> Self {
-        Self::new(vec![Box::new(PauseCheck), Box::new(RejectShort)])
+        Self::new(vec![
+            Box::new(PauseCheck),
+            Box::new(RejectShort),
+            Box::new(ReduceOnlyCheck),
+        ])
     }
 }
 
@@ -197,6 +240,8 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             source: OrderIntentSource::User,
+            time_in_force: Default::default(),
+            reduce_only: false,
             strategy_id: None,
         };
         assert!(rule.check(&st, &intent).is_err());
@@ -225,11 +270,107 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             source: OrderIntentSource::User,
+            time_in_force: Default::default(),
+            reduce_only: false,
             strategy_id: None,
         };
         assert!(pause.check(&st, &intent).is_err());
         intent.source = OrderIntentSource::Flatten;
         assert!(pause.check(&st, &intent).is_ok());
+    }
+
+    #[test]
+    fn reduce_only_cannot_increase_exposure() {
+        let i = InstrumentId::new("test", "BTCUSDT");
+        let mut inst = HashMap::new();
+        inst.insert(
+            i.clone(),
+            crate::state::InstrumentMeta::spot(Asset("BTC".into()), Asset("USDT".into())),
+        );
+        let bal = HashMap::from([(Asset("USDT".into()), Decimal::from(10_000u64))]);
+        let mut st = GlobalState::new(InstrumentRegistry::from_instruments(inst), bal);
+        let ix = st.registry.index_of(&i).unwrap().0;
+        st.positions[ix] = Decimal::from(10u64);
+
+        let check = ReduceOnlyCheck;
+        let mut intent = OrderIntent {
+            instrument: i.clone(),
+            side: Side::Sell,
+            order_type: OrderType::Market,
+            price: None,
+            stop_price: None,
+            qty: Decimal::from(10u64),
+            client_order_id: None,
+            oco_group: None,
+            source: OrderIntentSource::User,
+            strategy_id: None,
+            time_in_force: crate::events::TimeInForce::Gtc,
+            reduce_only: true,
+        };
+        // Closing the whole long is allowed; one more unit would flip the position.
+        assert!(check.check(&st, &intent).is_ok());
+        intent.qty = Decimal::from(11u64);
+        assert!(check.check(&st, &intent).is_err());
+        // Reduce-only buys against a long can only increase exposure.
+        intent.side = Side::Buy;
+        intent.qty = Decimal::ONE;
+        assert!(check.check(&st, &intent).is_err());
+        // Non-reduce-only intents pass through untouched.
+        intent.reduce_only = false;
+        assert!(check.check(&st, &intent).is_ok());
+    }
+
+    #[test]
+    fn reduce_only_counts_working_same_side_orders() {
+        let i = InstrumentId::new("test", "BTCUSDT");
+        let mut inst = HashMap::new();
+        inst.insert(
+            i.clone(),
+            crate::state::InstrumentMeta::spot(Asset("BTC".into()), Asset("USDT".into())),
+        );
+        let bal = HashMap::from([(Asset("USDT".into()), Decimal::from(10_000u64))]);
+        let mut st = GlobalState::new(InstrumentRegistry::from_instruments(inst), bal);
+        let ix = st.registry.index_of(&i).unwrap().0;
+        st.positions[ix] = Decimal::from(10u64);
+        // A working reduce-only sell for 6 already claims part of the closable long.
+        st.open_orders.apply_order_update(crate::events::OpenOrder {
+            id: crate::events::OrderId::from_venue_u64(7),
+            instrument: i.clone(),
+            side: Side::Sell,
+            order_type: OrderType::Limit,
+            price: Some(Decimal::from(120u64)),
+            stop_price: None,
+            remaining_qty: Decimal::from(6u64),
+            original_qty: Decimal::from(6u64),
+            status: crate::events::OrderStatus::Open,
+            client_order_id: None,
+            oco_group: None,
+            strategy_id: None,
+            time_in_force: crate::events::TimeInForce::Gtc,
+            reduce_only: true,
+            replaces: None,
+            placed_at: time::OffsetDateTime::UNIX_EPOCH,
+        });
+
+        let check = ReduceOnlyCheck;
+        let mut intent = OrderIntent {
+            instrument: i,
+            side: Side::Sell,
+            order_type: OrderType::Market,
+            price: None,
+            stop_price: None,
+            qty: Decimal::from(4u64),
+            client_order_id: None,
+            oco_group: None,
+            source: OrderIntentSource::User,
+            strategy_id: None,
+            time_in_force: crate::events::TimeInForce::Gtc,
+            reduce_only: true,
+        };
+        // 10 long - 6 working reduce-only = 4 closable.
+        assert!(check.check(&st, &intent).is_ok());
+        intent.qty = Decimal::from(5u64);
+        assert!(check.check(&st, &intent).is_err());
     }
 
     #[test]
@@ -263,6 +404,8 @@ mod tests {
             client_order_id: None,
             oco_group: None,
             source: OrderIntentSource::User,
+            time_in_force: Default::default(),
+            reduce_only: false,
             strategy_id: None,
         };
         assert!(rule.check(&st, &intent).is_err());

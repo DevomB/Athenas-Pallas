@@ -45,6 +45,9 @@ pub(super) fn process_controls_sync(
     for control in controls.drain(..) {
         match control {
             StrategyControl::CancelOrder(order_id) => cancel_order_sync(state, exec, order_id)?,
+            StrategyControl::ReplaceOrder(order_id, intent) => {
+                replace_order_sync(state, risk, exec, order_id, &intent)
+            }
             StrategyControl::CancelClientOrder(client_id) => {
                 cancel_client_orders(state, exec, &client_id)?
             }
@@ -140,6 +143,8 @@ fn close_position_with_flatten_source_sync(
         client_order_id: None,
         oco_group: None,
         source: OrderIntentSource::Flatten,
+        time_in_force: crate::events::TimeInForce::Gtc,
+        reduce_only: false,
         strategy_id: None,
     };
     if let Err(error) = risk.validate(&snapshot, &intent) {
@@ -185,6 +190,29 @@ fn cancel_order_sync(
     let events = exec.cancel(state, order_id)?;
     apply_account_events(state, events);
     Ok(())
+}
+
+/// Cancel `order_id` and place `intent` as its successor, mirroring the intent path's
+/// risk-then-execute flow: failures become recorded rejections instead of aborting replay.
+fn replace_order_sync(
+    state: &mut GlobalState,
+    risk: &RiskEngine,
+    exec: &impl SyncExecutionGateway,
+    order_id: OrderId,
+    intent: &OrderIntent,
+) {
+    if let Err(error) = risk.validate(state, intent) {
+        warn!(target: "athenas_pallas::engine", "replace risk: {error}");
+        record_rejection(state, RejectionKind::Risk, intent, error.to_string());
+        return;
+    }
+    match exec.replace(state, order_id, intent) {
+        Ok(events) => apply_account_events(state, events),
+        Err(error) => {
+            error!(target: "athenas_pallas::engine", "replace execution: {error}");
+            record_rejection(state, RejectionKind::Execution, intent, error.to_string());
+        }
+    }
 }
 
 fn cancel_all_sync(state: &mut GlobalState, exec: &impl SyncExecutionGateway) -> Result<()> {
