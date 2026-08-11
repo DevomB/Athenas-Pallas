@@ -57,3 +57,7 @@ harness = false
 [[bench]]
 name = "analytics"
 harness = false
+
+[[bench]]
+name = "dsa_hotpaths"
+harness = false
