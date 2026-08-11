@@ -55,7 +55,13 @@ part of a stable protocol.
 ## Products awaiting a concrete source contract
 
 - Databento spot FX remains gated on capability inspection finding a real historical product.
-- Perpetuals require historical funding, mark, and index data.
+- Perpetuals: a historical funding-rate input now exists (per-instrument
+  `funding_source = "csv:<path>"`, `ts,rate` rows at a rate per 8h interval, consumed at the
+  00/08/16 UTC boundaries; `economics = "strict"` refuses the constant default). What remains:
+  funding settles against the replay mid — venue mark/index price series distinct from the traded
+  price are not modeled — and maintenance tiers cover only the configured notional
+  `margin_tiers`, not venue tier schedules keyed on position side, leverage bracket, or
+  cross/isolated mode.
 - Crypto spot requires a venue-specific historical adapter.
 - Bonds require coupon, accrual, call, and settlement conventions.
 - OTC products require product-specific curves and quote contracts.

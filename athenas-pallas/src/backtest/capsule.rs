@@ -74,6 +74,9 @@ pub struct ResolvedRunConfig {
     pub short_selling_maintenance_pct: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub short_selling_general_collateral_rate_bps: Option<String>,
+    /// Economics mode, recorded when non-default (`strict`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub economics: Option<String>,
 }
 
 /// Extra instrument as resolved for the capsule.
@@ -172,6 +175,7 @@ impl ResolvedRunConfig {
             short_selling_general_collateral_rate_bps: parameters
                 .short_selling_general_collateral_rate_bps
                 .clone(),
+            economics: parameters.economics.clone(),
         }
     }
 }

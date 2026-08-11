@@ -35,6 +35,7 @@ fn forex_extra(symbol: &str, data_path: Option<PathBuf>) -> ExtraInstrument {
         expiry: None,
         margin_initial_rate: None,
         option: Default::default(),
+        economics: Default::default(),
         data_path,
         data_format: Some(DataFormat::Ohlcv),
     }

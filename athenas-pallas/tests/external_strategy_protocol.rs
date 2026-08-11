@@ -161,6 +161,7 @@ fn equity_extra_aapl() -> ExtraInstrument {
         expiry: None,
         margin_initial_rate: None,
         option: Default::default(),
+        economics: Default::default(),
         data_path: None,
         data_format: None,
     }

@@ -85,6 +85,9 @@ pub struct GlobalState {
     pub execution_rejection_count: u64,
     /// Half-spread for synthetic L1 from bar close (basis points).
     pub synthetic_half_spread_bps: Decimal,
+    /// Named economic models observed during the run (`key -> model`), collected at the
+    /// point of use and reported under `parameters.economic_models` when non-empty.
+    pub economic_models: std::collections::BTreeMap<String, String>,
 }
 
 impl GlobalState {
@@ -120,6 +123,30 @@ impl GlobalState {
             risk_rejection_count: 0,
             execution_rejection_count: 0,
             synthetic_half_spread_bps: Decimal::from(5u64),
+            economic_models: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Record that `model` produced values for `key` during this run.
+    ///
+    /// A key already holding a different model keeps both, comma-joined in sorted order,
+    /// so a mixed run (e.g. one perp on historical funding, another on the constant
+    /// default) never hides a model that was actually used.
+    pub fn record_economic_model(&mut self, key: &str, model: &str) {
+        match self.economic_models.get_mut(key) {
+            None => {
+                self.economic_models
+                    .insert(key.to_owned(), model.to_owned());
+            }
+            Some(existing) => {
+                if existing.split(',').any(|entry| entry == model) {
+                    return;
+                }
+                let mut entries: Vec<&str> = existing.split(',').collect();
+                entries.push(model);
+                entries.sort_unstable();
+                *existing = entries.join(",");
+            }
         }
     }
 

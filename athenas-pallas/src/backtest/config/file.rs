@@ -6,9 +6,10 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use super::{
-    parse_asset_class, parse_data_format, parse_day_expiry, parse_oco_trigger,
-    parse_option_exercise_style, parse_option_kind, parse_option_settlement, BacktestConfig,
-    ExtraInstrument, OptionEconomics,
+    parse_asset_class, parse_data_format, parse_day_expiry, parse_economics_mode,
+    parse_oco_trigger, parse_option_exercise_style, parse_option_kind, parse_option_settlement,
+    BacktestConfig, ExtraInstrument, FxFinancingSources, InstrumentEconomics, OptionEconomics,
+    VariationMarginModel,
 };
 use crate::backtest::corp_actions::{CorpAction, CorpActionKind};
 use crate::execution::{
@@ -32,6 +33,83 @@ struct FileConfig {
     short_selling: Option<ShortSellingConfig>,
     options: Option<OptionsConfig>,
     analytics: Option<AnalyticsFileConfig>,
+    /// Top-level `economics = "permissive" | "strict"`.
+    economics: Option<String>,
+    futures: Option<FuturesFileConfig>,
+    fx: Option<FxFileConfig>,
+}
+
+/// `[futures]` table: run-level dated-futures policies.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FuturesFileConfig {
+    /// Only `daily_mark_settlement` is supported; any other value is an error.
+    variation_margin: Option<String>,
+}
+
+/// `[fx]` table: run-level FX policies.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FxFileConfig {
+    financing: Option<FxFinancingFileConfig>,
+}
+
+/// `[fx.financing]`: both sources are required together (rates are ANNUAL bps, act/360).
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FxFinancingFileConfig {
+    long_rate_source: Option<String>,
+    short_rate_source: Option<String>,
+}
+
+impl FxFinancingFileConfig {
+    fn parse(self, base_dir: Option<&Path>) -> crate::Result<FxFinancingSources> {
+        let (Some(long), Some(short)) = (self.long_rate_source, self.short_rate_source) else {
+            return Err(invalid(
+                "fx.financing",
+                "requires long_rate_source and short_rate_source together \
+                 (a lone rate is dead configuration)",
+            ));
+        };
+        Ok(FxFinancingSources {
+            long_rate_source: resolve_csv_source_label(
+                "fx.financing.long_rate_source",
+                &long,
+                base_dir,
+            )?,
+            short_rate_source: resolve_csv_source_label(
+                "fx.financing.short_rate_source",
+                &short,
+                base_dir,
+            )?,
+        })
+    }
+}
+
+/// One `margin_tiers` row: `{ notional_ceiling, maintenance_rate }`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarginTierConfig {
+    notional_ceiling: DecimalValue,
+    maintenance_rate: DecimalValue,
+}
+
+/// Validate a `csv:<path>` source label and resolve its path against `base_dir`.
+fn resolve_csv_source_label(
+    field: &str,
+    value: &str,
+    base_dir: Option<&Path>,
+) -> crate::Result<String> {
+    let Some(path) = value.trim().strip_prefix("csv:") else {
+        return Err(invalid(
+            field,
+            &format!("must be `csv:<path>`, got `{value}`"),
+        ));
+    };
+    if path.is_empty() {
+        return Err(invalid(field, "must name a csv path after `csv:`"));
+    }
+    Ok(format!("csv:{}", resolve_path(base_dir, path).display()))
 }
 
 /// `[analytics]` table: option analytics policy plus its sourced inputs (reporting only).
@@ -377,6 +455,69 @@ struct InstrumentConfig {
     option_effective_ts: Option<String>,
     base_asset: Option<String>,
     quote_asset: Option<String>,
+    funding_source: Option<String>,
+    margin_maintenance_rate: Option<DecimalValue>,
+    margin_tiers: Option<Vec<MarginTierConfig>>,
+    liquidation_fee_bps: Option<DecimalValue>,
+    /// Dated-futures settlement kind; only `cash` is supported (`physical` is a named
+    /// config error).
+    settlement: Option<String>,
+}
+
+/// Flat per-instrument derivative-economics fields shared by `[instrument]` and
+/// `[[instruments]]` rows (per-instrument, matching how every other instrument economic is
+/// configured; there is deliberately no global `[perp]` scope).
+#[derive(Default)]
+struct InstrumentEconomicsConfig {
+    funding_source: Option<String>,
+    margin_maintenance_rate: Option<DecimalValue>,
+    margin_tiers: Option<Vec<MarginTierConfig>>,
+    liquidation_fee_bps: Option<DecimalValue>,
+    settlement: Option<String>,
+}
+
+impl InstrumentEconomicsConfig {
+    /// Parse into typed [`InstrumentEconomics`]; `scope` names the TOML table in errors.
+    fn parse(self, scope: &str, base_dir: Option<&Path>) -> crate::Result<InstrumentEconomics> {
+        Ok(InstrumentEconomics {
+            funding_source: self
+                .funding_source
+                .map(|value| {
+                    resolve_csv_source_label(&format!("{scope}.funding_source"), &value, base_dir)
+                })
+                .transpose()?,
+            margin_maintenance_rate: self
+                .margin_maintenance_rate
+                .map(|value| value.rate(&format!("{scope}.margin_maintenance_rate")))
+                .transpose()?,
+            margin_tiers: self
+                .margin_tiers
+                .unwrap_or_default()
+                .into_iter()
+                .map(|tier| {
+                    Ok(crate::instrument::MarginTier {
+                        notional_ceiling: tier
+                            .notional_ceiling
+                            .positive(&format!("{scope}.margin_tiers.notional_ceiling"))?,
+                        maintenance_rate: tier
+                            .maintenance_rate
+                            .rate(&format!("{scope}.margin_tiers.maintenance_rate"))?,
+                    })
+                })
+                .collect::<crate::Result<_>>()?,
+            liquidation_fee_bps: self
+                .liquidation_fee_bps
+                .map(|value| value.nonnegative(&format!("{scope}.liquidation_fee_bps")))
+                .transpose()?,
+            futures_settlement: self
+                .settlement
+                .map(|value| {
+                    crate::instrument::FuturesSettlement::parse(&value)
+                        .map_err(|error| invalid(&format!("{scope}.settlement"), &error))
+                })
+                .transpose()?,
+        })
+    }
 }
 
 /// Flat option fields shared by `[instrument]` and `[[instruments]]` rows (collected out of
@@ -594,6 +735,11 @@ struct ExtraInstrumentConfig {
     expiry_ts: Option<String>,
     expiry_time_utc: Option<String>,
     option_effective_ts: Option<String>,
+    funding_source: Option<String>,
+    margin_maintenance_rate: Option<DecimalValue>,
+    margin_tiers: Option<Vec<MarginTierConfig>>,
+    liquidation_fee_bps: Option<DecimalValue>,
+    settlement: Option<String>,
     data: Option<String>,
     data_format: Option<String>,
 }
@@ -703,7 +849,7 @@ impl FileConfig {
                 .and_then(|run| run.slippage_bps.take()),
         )?;
         if let Some(instrument) = self.instrument {
-            instrument.apply(config)?;
+            instrument.apply(config, base_dir)?;
         }
         if let Some(run) = self.backtest {
             run.apply(config, base_dir)?;
@@ -748,12 +894,26 @@ impl FileConfig {
         if let Some(analytics) = self.analytics {
             analytics.apply(config, base_dir)?;
         }
+        if let Some(value) = self.economics {
+            config.economics = parse_economics_mode(&value).map_err(crate::Error::Invalid)?;
+        }
+        if let Some(futures) = self.futures {
+            if let Some(value) = futures.variation_margin {
+                config.futures_variation_margin =
+                    Some(VariationMarginModel::parse(&value).map_err(crate::Error::Invalid)?);
+            }
+        }
+        if let Some(fx) = self.fx {
+            if let Some(financing) = fx.financing {
+                config.fx_financing = Some(financing.parse(base_dir)?);
+            }
+        }
         Ok(())
     }
 }
 
 impl InstrumentConfig {
-    fn apply(self, config: &mut BacktestConfig) -> crate::Result<()> {
+    fn apply(self, config: &mut BacktestConfig, base_dir: Option<&Path>) -> crate::Result<()> {
         match (self.exchange, self.symbol) {
             (Some(exchange), Some(symbol)) => {
                 config.instrument = InstrumentId::new(exchange, symbol);
@@ -796,6 +956,31 @@ impl InstrumentConfig {
         }
         .parse("instrument", config.expiry.as_deref())?;
         config.option.merge_from(option);
+        let economics = InstrumentEconomicsConfig {
+            funding_source: self.funding_source,
+            margin_maintenance_rate: self.margin_maintenance_rate,
+            margin_tiers: self.margin_tiers,
+            liquidation_fee_bps: self.liquidation_fee_bps,
+            settlement: self.settlement,
+        }
+        .parse("instrument", base_dir)?;
+        // Field-wise merge, mirroring how scalar TOML settings compose across files.
+        let target = &mut config.instrument_economics;
+        if economics.funding_source.is_some() {
+            target.funding_source = economics.funding_source;
+        }
+        if economics.margin_maintenance_rate.is_some() {
+            target.margin_maintenance_rate = economics.margin_maintenance_rate;
+        }
+        if !economics.margin_tiers.is_empty() {
+            target.margin_tiers = economics.margin_tiers;
+        }
+        if economics.liquidation_fee_bps.is_some() {
+            target.liquidation_fee_bps = economics.liquidation_fee_bps;
+        }
+        if economics.futures_settlement.is_some() {
+            target.futures_settlement = economics.futures_settlement;
+        }
         if self.base_asset.is_some() {
             config.base_asset = self.base_asset;
         }
@@ -950,6 +1135,14 @@ impl ExtraInstrumentConfig {
             option_effective_ts: self.option_effective_ts,
         }
         .parse("instruments", self.expiry.as_deref())?;
+        let economics = InstrumentEconomicsConfig {
+            funding_source: self.funding_source,
+            margin_maintenance_rate: self.margin_maintenance_rate,
+            margin_tiers: self.margin_tiers,
+            liquidation_fee_bps: self.liquidation_fee_bps,
+            settlement: self.settlement,
+        }
+        .parse("instruments", base_dir)?;
         Ok(ExtraInstrument {
             instrument: InstrumentId::new(self.exchange, self.symbol),
             asset_class: parse_asset_class(&self.asset_class).map_err(crate::Error::Invalid)?,
@@ -965,6 +1158,7 @@ impl ExtraInstrumentConfig {
                 .map(|value| value.rate("instruments.margin_initial_rate"))
                 .transpose()?,
             option,
+            economics,
             data_path: self.data.map(|path| resolve_path(base_dir, &path)),
             data_format: self
                 .data_format

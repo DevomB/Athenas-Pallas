@@ -11,8 +11,9 @@ use super::config::{
     validate_reporting_currency, BacktestConfig, DataFormat, DayExpiryMode,
 };
 use super::corp_actions::{CorpActionKind, CorpActionLedger};
+use super::economics::EconomicsRuntime;
 use super::lifecycle::{
-    apply_bar_lifecycle, apply_short_lifecycle, SHORT_LIQUIDATION_SIMULATION_MODEL,
+    apply_bar_lifecycle_with_economics, apply_short_lifecycle, SHORT_LIQUIDATION_SIMULATION_MODEL,
 };
 use super::merge::merge_sources_iter;
 use super::report::{
@@ -159,6 +160,8 @@ struct ReplayRun<'a> {
     rolls_applied_through: usize,
     /// `Some` only for multi-quote registries: reporting currency plus the bound FX table.
     reporting_fx: Option<(Asset, FxTable)>,
+    /// Loaded economics sources plus the daily settlement clocks.
+    economics: EconomicsRuntime,
 }
 
 impl<'a> ReplayRun<'a> {
@@ -198,6 +201,7 @@ impl<'a> ReplayRun<'a> {
         cfg.analytics
             .validate()
             .map_err(|error| crate::Error::Invalid(format!("analytics: {error}")))?;
+        let economics = load_economics(cfg, &mut state)?;
         Ok(Self {
             cfg,
             session: cfg
@@ -238,6 +242,7 @@ impl<'a> ReplayRun<'a> {
             roll_ledger: RollLedger::default(),
             rolls_applied_through: 0,
             reporting_fx,
+            economics,
         })
     }
 
@@ -342,6 +347,10 @@ impl<'a> ReplayRun<'a> {
                 &mut self.intents,
             )?;
             self.apply_due_rolls(ts)?;
+            // Non-bar streams (e.g. FX L1 replay) never reach `settle_bar`, so the
+            // daily economics step (variation margin, FX financing) runs here; the
+            // per-day clocks make it idempotent across both paths.
+            self.economics.apply_daily(&mut self.state, ts)?;
             self.record_equity(ts)?;
         }
         Ok(())
@@ -422,7 +431,12 @@ impl<'a> ReplayRun<'a> {
     fn settle_bar(&mut self, ts: time::OffsetDateTime) -> crate::Result<()> {
         self.corp_actions.apply_due(&mut self.state, ts);
         self.apply_due_rolls(ts)?;
-        apply_bar_lifecycle(&mut self.state, ts, &self.cfg.options);
+        apply_bar_lifecycle_with_economics(
+            &mut self.state,
+            ts,
+            &self.cfg.options,
+            &mut self.economics,
+        )?;
         if self.cfg.short_selling.enabled {
             apply_short_lifecycle(&mut self.state, ts, &self.cfg.short_selling);
             self.apply_short_recalls(ts);
@@ -662,8 +676,10 @@ impl<'a> ReplayRun<'a> {
         let options = options_report(self.cfg, &self.state, &fills);
         let deferred: Vec<OrderIntent> =
             self.pending_bar_intents.iter().flatten().cloned().collect();
+        let mut parameters = BacktestParameters::from_config(self.cfg);
+        parameters.economic_models = self.state.economic_models.clone();
         let details = ReportDetails {
-            parameters: BacktestParameters::from_config(self.cfg),
+            parameters,
             data: report_data(
                 self.cfg,
                 self.format,
@@ -803,6 +819,18 @@ fn options_report(
         events: state.options.events.clone(),
         leg_groups,
     })
+}
+
+/// Load every configured economics source before replay (fail closed in both modes) and
+/// record the run-shape economic models up front (variation margin, fx financing, derived
+/// defaults); per-use models are recorded at their point of use.
+fn load_economics(
+    cfg: &BacktestConfig,
+    state: &mut GlobalState,
+) -> crate::Result<EconomicsRuntime> {
+    let economics = EconomicsRuntime::from_config(cfg, &state.registry)?;
+    economics.record_run_models(cfg, state);
+    Ok(economics)
 }
 
 /// Reject order-lifecycle policies whose prerequisites are missing.

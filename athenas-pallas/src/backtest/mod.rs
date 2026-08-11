@@ -4,6 +4,7 @@ pub mod capsule;
 pub mod config;
 pub mod corp_actions;
 pub mod cpp_build;
+pub mod economics;
 pub mod lifecycle;
 pub mod merge;
 pub mod pbar;
@@ -27,11 +28,13 @@ pub use capsule::{
     ResolvedRunConfig,
 };
 pub use config::{
-    parse_asset_class, parse_base_quote, parse_data_format, parse_instrument, BacktestConfig,
-    DataFormat, ExtraInstrument,
+    parse_asset_class, parse_base_quote, parse_data_format, parse_economics_mode, parse_instrument,
+    BacktestConfig, DataFormat, EconomicsMode, ExtraInstrument, FxFinancingSources,
+    InstrumentEconomics, VariationMarginModel,
 };
 pub use corp_actions::{CorpAction, CorpActionKind, CorpActionLedger, CorpActionSettlement};
 pub use cpp_build::build_cpp_strategy;
+pub use economics::EconomicsRuntime;
 pub use merge::{merge_sources_iter, MergedSources};
 pub use pbar::{is_pbar_path, read_pbar, write_pbar};
 pub use replay::read_events_jsonl;

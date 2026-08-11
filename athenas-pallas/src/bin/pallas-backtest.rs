@@ -105,6 +105,11 @@ struct Args {
         help = "Enable option analytics (reporting only); sourced rate/div_yield/vol come from [analytics] in --config TOML and missing sources fail closed"
     )]
     analytics: bool,
+    #[arg(
+        long,
+        help = "Economics mode: permissive (default; derived defaults allowed and named in the report) or strict (any derived economic default is a config error)"
+    )]
+    economics: Option<String>,
     #[arg(long)]
     output: Option<PathBuf>,
     #[arg(short, long)]
@@ -275,6 +280,9 @@ fn apply_cli_overrides(
     }
     if let Some(day_expiry) = &args.day_expiry {
         cfg.day_expiry = athenas_pallas::backtest::config::parse_day_expiry(day_expiry)?;
+    }
+    if let Some(economics) = &args.economics {
+        cfg.economics = athenas_pallas::backtest::parse_economics_mode(economics)?;
     }
     apply_cli_toggles(args, cfg);
     if let Some(output) = &args.output {

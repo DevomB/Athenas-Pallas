@@ -55,6 +55,7 @@ fn config_with(option: OptionEconomics) -> BacktestConfig {
         expiry: None,
         margin_initial_rate: None,
         option: OptionEconomics::default(),
+        economics: Default::default(),
         data_path: Some(PathBuf::from("spy.csv")),
         data_format: Some(DataFormat::Ohlcv),
     });

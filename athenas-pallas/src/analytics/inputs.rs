@@ -98,39 +98,20 @@ impl InputSource {
         })
     }
 
-    /// Load a `ts,value` CSV series (an optional `ts,value` header row is skipped). A
-    /// missing or unparseable file is an immediate error.
+    /// Load a `ts,value` CSV series through the shared domain reader
+    /// ([`crate::series::values::read_ts_value_csv`]; an optional `ts,value` header row is
+    /// skipped). A missing or unparseable file is an immediate error.
     pub fn from_csv_path(field: &str, path: &Path) -> Result<Self, InputError> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| invalid(field, &format!("cannot read {}: {error}", path.display())))?;
-        let mut rows = Vec::new();
-        for (index, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || (index == 0 && line.eq_ignore_ascii_case("ts,value")) {
-                continue;
-            }
-            let (ts_text, value_text) = line.split_once(',').ok_or_else(|| {
-                invalid(
-                    field,
-                    &format!("row {} must be `ts,value`: `{line}`", index + 1),
-                )
-            })?;
-            let ts = parse_ts(field, ts_text)?;
-            let value: f64 = value_text.trim().parse().map_err(|_| {
-                invalid(
-                    field,
-                    &format!("row {} has invalid value `{value_text}`", index + 1),
-                )
-            })?;
+        let rows = crate::series::values::read_ts_value_csv(path, |value_text| {
+            let value: f64 = value_text
+                .parse()
+                .map_err(|_| format!("has invalid value `{value_text}`"))?;
             if !value.is_finite() {
-                return Err(invalid(field, &format!("row {} must be finite", index + 1)));
+                return Err("must be finite".to_owned());
             }
-            rows.push((ts, value));
-        }
-        if rows.is_empty() {
-            return Err(invalid(field, &format!("{} holds no rows", path.display())));
-        }
-        rows.sort_by_key(|(ts, _)| *ts);
+            Ok(value)
+        })
+        .map_err(|error| invalid(field, &error.to_string()))?;
         Ok(Self::Series {
             source: format!("csv:{}", path.display()),
             rows,
@@ -145,12 +126,9 @@ impl InputSource {
                 value: *value,
                 source: source.clone(),
             }),
-            Self::Series { source, rows } => rows
-                .iter()
-                .take_while(|(row_ts, _)| *row_ts <= ts)
-                .last()
-                .map(|(_, value)| SourcedF64 {
-                    value: *value,
+            Self::Series { source, rows } => crate::series::values::last_at_or_before(rows, ts)
+                .map(|value| SourcedF64 {
+                    value,
                     source: source.clone(),
                 })
                 .ok_or_else(|| InputError::NoObservation {
@@ -159,24 +137,6 @@ impl InputSource {
                 }),
         }
     }
-}
-
-/// RFC 3339 instant, or a bare `YYYY-MM-DD` date read as midnight UTC.
-fn parse_ts(field: &str, text: &str) -> Result<OffsetDateTime, InputError> {
-    let text = text.trim();
-    if let Ok(ts) = OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339) {
-        return Ok(ts);
-    }
-    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
-        .map_err(|error| invalid(field, &error.to_string()))?;
-    time::Date::parse(text, &format)
-        .map(|date| date.midnight().assume_utc())
-        .map_err(|_| {
-            invalid(
-                field,
-                &format!("timestamp `{text}` must be RFC 3339 or YYYY-MM-DD"),
-            )
-        })
 }
 
 fn invalid(field: &str, message: &str) -> InputError {

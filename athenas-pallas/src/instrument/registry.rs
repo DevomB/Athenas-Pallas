@@ -119,6 +119,48 @@ impl OptionSettlement {
     }
 }
 
+/// How a dated future settles when its expiry instant is reached during replay.
+///
+/// Only cash settlement is supported; naming `physical` in config is a hard error (fail
+/// closed, never a silent downgrade to cash).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuturesSettlement {
+    /// The position cash-settles at the final mark in the quote currency.
+    Cash,
+}
+
+impl FuturesSettlement {
+    /// Canonical lowercase name (wire format for reports).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Cash => "cash",
+        }
+    }
+
+    /// Parse an explicit user-facing settlement label; `physical` is named unsupported.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cash" => Ok(Self::Cash),
+            "physical" => Err(
+                "futures settlement `physical` is unsupported: the engine has no delivery \
+                 mechanics; only cash settlement is supported"
+                    .to_owned(),
+            ),
+            other => Err(format!(
+                "unsupported futures settlement `{other}`; only cash is supported"
+            )),
+        }
+    }
+}
+
+/// Model name recorded when a dated future's expiry instant was configured explicitly
+/// (`expiry_ts`, or `expiry` plus `expiry_time_utc`).
+pub const FUTURE_EXPIRY_EXPLICIT_MODEL: &str = "expiry_ts_explicit";
+
+/// Model name recorded when a date-only `expiry` was defaulted to 00:00:00 UTC
+/// (permissive mode only; strict mode rejects the derivation).
+pub const FUTURE_EXPIRY_MIDNIGHT_MODEL: &str = "expiry_midnight_utc";
+
 /// Typed economics required for one listed option.
 ///
 /// Every field is explicit: nothing here is ever inferred from a symbol, and the
@@ -207,6 +249,23 @@ pub struct InstrumentMeta {
     pub option_effective_ts: Option<time::OffsetDateTime>,
     /// Where the option metadata came from (e.g. `toml`).
     pub option_provenance: Option<String>,
+    /// Historical perp funding-rate source (`csv:<path>`, `ts,rate` rows, rate per 8h
+    /// interval). `None` = the named constant default under permissive economics.
+    pub funding_source: Option<String>,
+    /// Explicit flat maintenance margin as a fraction of notional (derivatives).
+    pub margin_maintenance_rate: Option<rust_decimal::Decimal>,
+    /// Tiered maintenance margin (ascending ceilings; overrides the flat rate).
+    pub margin_tiers: Option<Vec<crate::instrument::pricing::MarginTier>>,
+    /// Penalty fee in bps of liquidated notional charged on forced liquidation.
+    pub liquidation_fee_bps: Option<rust_decimal::Decimal>,
+    /// Exact expiry instant for a dated future (drives cash settlement and the
+    /// placement gate).
+    pub future_expiry_ts: Option<time::OffsetDateTime>,
+    /// How [`Self::future_expiry_ts`] was resolved: [`FUTURE_EXPIRY_EXPLICIT_MODEL`] or
+    /// the derived [`FUTURE_EXPIRY_MIDNIGHT_MODEL`].
+    pub future_expiry_model: Option<&'static str>,
+    /// Explicit dated-futures settlement kind (`None` = permissive cash default).
+    pub future_settlement: Option<FuturesSettlement>,
 }
 
 impl InstrumentMeta {
@@ -236,6 +295,13 @@ impl InstrumentMeta {
             option_expiry_ts: None,
             option_effective_ts: None,
             option_provenance: None,
+            funding_source: None,
+            margin_maintenance_rate: None,
+            margin_tiers: None,
+            liquidation_fee_bps: None,
+            future_expiry_ts: None,
+            future_expiry_model: None,
+            future_settlement: None,
         }
     }
 

@@ -56,6 +56,40 @@ slow_window = 20
 # data = "data/SPY_C500_1d.csv"
 # data_format = "ohlcv"
 
+# Economics mode: permissive (default) keeps derived defaults but names every one under
+# the report's parameters.economic_models; strict hard-errors before replay on any run
+# that would consume a derived economic default (constant perp funding, derived
+# maintenance, missing margin_initial_rate, unnamed futures expiry settlement).
+# economics = "strict"
+
+# Per-instrument derivative economics (flat fields on [instrument] / [[instruments]],
+# like every other instrument economic — there is no global [perp] scope):
+# [instrument]
+# asset_class = "perp"
+# margin_initial_rate = "0.1"
+# funding_source = "csv:data/funding/btcusdt.csv"  # ts,rate rows; rate PER 8H interval,
+#                                                  # consumed last-at-or-before each
+#                                                  # 00/08/16 UTC funding boundary
+# margin_maintenance_rate = "0.004"                # flat, OR tiers (not both):
+# margin_tiers = [
+#   { notional_ceiling = "1000000", maintenance_rate = "0.004" },
+#   { notional_ceiling = "5000000", maintenance_rate = "0.01" },
+# ]                                                # ascending ceilings; above the top
+#                                                  # ceiling the top rate applies
+# liquidation_fee_bps = "50"                       # penalty on forced liquidation
+# settlement = "cash"                              # dated futures only; physical is a
+#                                                  # named unsupported error
+
+# Opt-in daily futures variation margin (absent = mark at close, no daily settlement):
+# [futures]
+# variation_margin = "daily_mark_settlement"
+
+# Opt-in FX financing (both sources required together; ANNUAL bps, act/360 per elapsed
+# UTC day; longs pay the long rate, shorts receive the short rate):
+# [fx.financing]
+# long_rate_source = "csv:data/rates/usd_long.csv"
+# short_rate_source = "csv:data/rates/usd_short.csv"
+
 # Listed-option run policies:
 # [options]
 # exercise_shortfall = "cash_settle_intrinsic"           # named physical-delivery fallback

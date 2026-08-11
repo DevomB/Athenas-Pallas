@@ -11,9 +11,113 @@ use std::sync::Arc;
 
 use super::corp_actions::CorpAction;
 use crate::instrument::{
-    Asset, AssetClass, InstrumentId, InstrumentMeta, OptionExerciseStyle, OptionKind,
-    OptionSettlement,
+    Asset, AssetClass, FuturesSettlement, InstrumentId, InstrumentMeta, MarginTier,
+    OptionExerciseStyle, OptionKind, OptionSettlement, FUTURE_EXPIRY_EXPLICIT_MODEL,
+    FUTURE_EXPIRY_MIDNIGHT_MODEL,
 };
+
+/// Economics mode: how the run treats derived/hardcoded economic defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EconomicsMode {
+    /// Derived defaults are allowed; every one is recorded by name under the report's
+    /// `parameters.economic_models`.
+    #[default]
+    Permissive,
+    /// Any run that would consume a derived/hardcoded economic default is a hard config
+    /// error before replay.
+    Strict,
+}
+
+impl EconomicsMode {
+    /// Stable label recorded in report parameters.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Permissive => "permissive",
+            Self::Strict => "strict",
+        }
+    }
+
+    /// Parse a user-facing label.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "permissive" => Ok(Self::Permissive),
+            "strict" => Ok(Self::Strict),
+            other => Err(format!(
+                "unsupported economics `{other}`; use permissive or strict"
+            )),
+        }
+    }
+}
+
+/// Parse a user-facing economics-mode label.
+pub fn parse_economics_mode(s: &str) -> Result<EconomicsMode, String> {
+    EconomicsMode::parse(s)
+}
+
+/// Explicit per-instrument derivative economics shared by the primary instrument and
+/// extras. Everything defaults to unset; strict economics fails closed on the specific
+/// derived defaults each unset field would otherwise trigger.
+#[derive(Clone, Debug, Default)]
+pub struct InstrumentEconomics {
+    /// Historical perp funding-rate source (`csv:<path>`; `ts,rate` rows, rate per 8h).
+    pub funding_source: Option<String>,
+    /// Explicit flat maintenance margin as a fraction of notional.
+    pub margin_maintenance_rate: Option<Decimal>,
+    /// Tiered maintenance margin, ascending ceilings (overrides the flat rate).
+    pub margin_tiers: Vec<MarginTier>,
+    /// Penalty fee in bps of liquidated notional on forced liquidation.
+    pub liquidation_fee_bps: Option<Decimal>,
+    /// Explicit dated-futures settlement kind (only `cash` exists).
+    pub futures_settlement: Option<FuturesSettlement>,
+}
+
+impl InstrumentEconomics {
+    /// True when nothing is configured (the permissive-default row shape).
+    pub fn is_unset(&self) -> bool {
+        self.funding_source.is_none()
+            && self.margin_maintenance_rate.is_none()
+            && self.margin_tiers.is_empty()
+            && self.liquidation_fee_bps.is_none()
+            && self.futures_settlement.is_none()
+    }
+}
+
+/// `[futures]` run policy: opt-in daily variation-margin settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VariationMarginModel {
+    /// At each UTC-day rollover, realize the mark move since the last settlement to quote
+    /// cash and reset the average entry price to the settle mark.
+    DailyMarkSettlement,
+}
+
+impl VariationMarginModel {
+    /// Stable model name recorded on cash flows and in `economic_models`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::DailyMarkSettlement => "daily_mark_settlement",
+        }
+    }
+
+    /// Parse a user-facing label; unknown names are hard errors.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "daily_mark_settlement" => Ok(Self::DailyMarkSettlement),
+            other => Err(format!(
+                "unsupported futures.variation_margin `{other}`; only daily_mark_settlement is supported"
+            )),
+        }
+    }
+}
+
+/// `[fx.financing]` sources: both sides are required together — a lone rate is dead
+/// configuration masking an intent mismatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FxFinancingSources {
+    /// Financing rate for long FX positions (`csv:<path>`; ANNUAL bps, `ts,rate` rows).
+    pub long_rate_source: String,
+    /// Financing rate for short FX positions (`csv:<path>`; ANNUAL bps, `ts,rate` rows).
+    pub short_rate_source: String,
+}
 
 /// Explicit option economics shared by the primary instrument and extras.
 ///
@@ -98,6 +202,8 @@ pub struct ExtraInstrument {
     pub margin_initial_rate: Option<Decimal>,
     /// Explicit option economics.
     pub option: OptionEconomics,
+    /// Explicit derivative economics (funding source, maintenance, liquidation fee, ...).
+    pub economics: InstrumentEconomics,
     /// Historical CSV for this symbol (multi-instrument replay).
     pub data_path: Option<PathBuf>,
     /// CSV layout for `data_path`.
@@ -279,6 +385,16 @@ pub struct BacktestConfig {
     /// by default). Reporting/strategy inputs only — never a fill, margin, or settlement
     /// input.
     pub analytics: crate::analytics::AnalyticsConfig,
+    /// Economics mode (`economics = "strict"` in TOML, `--economics` on the CLI).
+    /// Permissive keeps derived defaults but names every one in the report; strict
+    /// hard-errors before replay on any run that would consume one.
+    pub economics: EconomicsMode,
+    /// Explicit derivative economics for the primary instrument.
+    pub instrument_economics: InstrumentEconomics,
+    /// `[futures] variation_margin` (absent = mark-at-close, no daily settlement).
+    pub futures_variation_margin: Option<VariationMarginModel>,
+    /// `[fx.financing]` daily FX financing sources (absent = no financing).
+    pub fx_financing: Option<FxFinancingSources>,
 }
 
 impl std::fmt::Debug for BacktestConfig {
@@ -339,6 +455,10 @@ impl Default for BacktestConfig {
             short_selling: crate::execution::ShortSellingPolicy::default(),
             options: crate::execution::OptionsPolicy::default(),
             analytics: crate::analytics::AnalyticsConfig::default(),
+            economics: EconomicsMode::Permissive,
+            instrument_economics: InstrumentEconomics::default(),
+            futures_variation_margin: None,
+            fx_financing: None,
         }
     }
 }
@@ -407,6 +527,7 @@ pub fn instrument_meta_from_config(cfg: &BacktestConfig) -> InstrumentMeta {
         expiry: cfg.expiry.clone(),
         margin_initial_rate: cfg.margin_initial_rate,
         option: cfg.option.clone(),
+        economics: cfg.instrument_economics.clone(),
     })
 }
 
@@ -435,6 +556,7 @@ pub fn instrument_meta_from_extra(extra: &ExtraInstrument) -> InstrumentMeta {
         expiry: extra.expiry.clone(),
         margin_initial_rate: extra.margin_initial_rate,
         option: extra.option.clone(),
+        economics: extra.economics.clone(),
     })
 }
 
@@ -448,6 +570,46 @@ struct MetaFields {
     expiry: Option<String>,
     margin_initial_rate: Option<Decimal>,
     option: OptionEconomics,
+    economics: InstrumentEconomics,
+}
+
+/// Copy explicit per-instrument derivative economics onto metadata (validated per asset
+/// class by [`validate_instruments`]).
+fn apply_instrument_economics(meta: &mut InstrumentMeta, economics: &InstrumentEconomics) {
+    meta.funding_source = economics.funding_source.clone();
+    meta.margin_maintenance_rate = economics.margin_maintenance_rate;
+    meta.margin_tiers =
+        (!economics.margin_tiers.is_empty()).then(|| economics.margin_tiers.clone());
+    meta.liquidation_fee_bps = economics.liquidation_fee_bps;
+    meta.future_settlement = economics.futures_settlement;
+}
+
+/// Resolve a dated future's expiry instant, mirroring the option machinery: an explicit
+/// `expiry_ts` (or `expiry` + `expiry_time_utc`, already combined by TOML parsing) is
+/// authoritative; a date-only `YYYY-MM-DD` expiry derives midnight UTC (named
+/// [`FUTURE_EXPIRY_MIDNIGHT_MODEL`]; strict economics rejects the derivation). Contract
+/// months (`2025-03`) resolve nothing — the row keeps trading, as before this field
+/// existed.
+fn resolve_future_expiry(
+    explicit_ts: Option<time::OffsetDateTime>,
+    expiry: Option<&str>,
+) -> (Option<time::OffsetDateTime>, Option<&'static str>) {
+    if let Some(ts) = explicit_ts {
+        return (Some(ts), Some(FUTURE_EXPIRY_EXPLICIT_MODEL));
+    }
+    let Some(text) = expiry else {
+        return (None, None);
+    };
+    let Ok(format) = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]") else {
+        return (None, None);
+    };
+    match time::Date::parse(text.trim(), &format) {
+        Ok(date) => (
+            Some(date.midnight().assume_utc()),
+            Some(FUTURE_EXPIRY_MIDNIGHT_MODEL),
+        ),
+        Err(_) => (None, None),
+    }
 }
 
 fn build_instrument_meta(fields: MetaFields) -> InstrumentMeta {
@@ -471,17 +633,25 @@ fn future_meta(fields: MetaFields) -> InstrumentMeta {
         fields.expiry,
     );
     meta.margin_initial_rate = fields.margin_initial_rate;
+    apply_instrument_economics(&mut meta, &fields.economics);
+    let (expiry_ts, expiry_model) =
+        resolve_future_expiry(fields.option.expiry_ts, meta.expiry.as_deref());
+    meta.future_expiry_ts = expiry_ts;
+    meta.future_expiry_model = expiry_model;
     meta
 }
 
-/// Perpetual swap: margin defaults to 10% initial when unset.
+/// Perpetual swap: margin defaults to 10% initial when unset (a derived default; strict
+/// economics requires the explicit rate, permissive names it in `economic_models`).
 fn perpetual_meta(fields: MetaFields) -> InstrumentMeta {
-    InstrumentMeta::perpetual(
+    let mut meta = InstrumentMeta::perpetual(
         fields.base,
         fields.quote,
         fields.contract_multiplier,
         fields.margin_initial_rate.or(Some(Decimal::new(1, 1))),
-    )
+    );
+    apply_instrument_economics(&mut meta, &fields.economics);
+    meta
 }
 
 /// Provenance recorded on option metadata built from config (TOML or programmatic
@@ -576,6 +746,7 @@ pub fn validate_instruments(
     instruments: &HashMap<InstrumentId, InstrumentMeta>,
 ) -> crate::Result<()> {
     validate_distinct_cash_bases(instruments)?;
+    validate_economics(config, instruments)?;
     let mut sources = std::collections::HashSet::from([config.instrument.clone()]);
     sources.extend(
         config
@@ -616,6 +787,180 @@ pub fn validate_instruments(
         }
     }
     validate_assignment_schedule(config, instruments)
+}
+
+/// Per-instrument derivative economics: reject dead configuration on rows whose asset
+/// class cannot consume it (both modes), and under `economics = "strict"` reject every
+/// derived economic default a run would otherwise consume.
+fn validate_economics(
+    config: &BacktestConfig,
+    instruments: &HashMap<InstrumentId, InstrumentMeta>,
+) -> crate::Result<()> {
+    let mut rows: Vec<(&InstrumentId, &InstrumentEconomics, bool)> = vec![(
+        &config.instrument,
+        &config.instrument_economics,
+        config.margin_initial_rate.is_some(),
+    )];
+    rows.extend(config.extra_instruments.iter().map(|extra| {
+        (
+            &extra.instrument,
+            &extra.economics,
+            extra.margin_initial_rate.is_some(),
+        )
+    }));
+    for (instrument, economics, margin_initial_explicit) in rows {
+        let Some(meta) = instruments.get(instrument) else {
+            continue;
+        };
+        validate_economics_shape(instrument, meta.asset_class, economics)?;
+        if config.economics == EconomicsMode::Strict {
+            validate_strict_economics(instrument, meta, economics, margin_initial_explicit)?;
+        }
+    }
+    Ok(())
+}
+
+/// Class-shape and tier validity checks that apply in both economics modes: economics
+/// fields on rows that cannot consume them are dead configuration and fail closed.
+fn validate_economics_shape(
+    instrument: &InstrumentId,
+    asset_class: AssetClass,
+    economics: &InstrumentEconomics,
+) -> crate::Result<()> {
+    let invalid = |message: String| Err(crate::Error::Invalid(message));
+    let derivative = matches!(asset_class, AssetClass::Future | AssetClass::Perpetual);
+    if economics.funding_source.is_some() && asset_class != AssetClass::Perpetual {
+        return invalid(format!(
+            "{instrument}: funding_source requires asset_class perp (funding is a perpetual mechanism)"
+        ));
+    }
+    if !derivative
+        && (economics.margin_maintenance_rate.is_some()
+            || !economics.margin_tiers.is_empty()
+            || economics.liquidation_fee_bps.is_some())
+    {
+        return invalid(format!(
+            "{instrument}: margin_maintenance_rate/margin_tiers/liquidation_fee_bps require a \
+             margin-regime asset_class (future or perp)"
+        ));
+    }
+    if economics.futures_settlement.is_some() && asset_class != AssetClass::Future {
+        return invalid(format!(
+            "{instrument}: settlement requires asset_class future (dated futures cash settlement)"
+        ));
+    }
+    if economics.margin_maintenance_rate.is_some() && !economics.margin_tiers.is_empty() {
+        return invalid(format!(
+            "{instrument}: set either margin_maintenance_rate or margin_tiers, not both \
+             (tiers would silently override the flat rate)"
+        ));
+    }
+    if let Some(rate) = economics.margin_maintenance_rate {
+        if rate <= Decimal::ZERO || rate > Decimal::ONE {
+            return invalid(format!(
+                "{instrument}: margin_maintenance_rate must be greater than zero and at most one"
+            ));
+        }
+    }
+    if let Some(bps) = economics.liquidation_fee_bps {
+        if bps < Decimal::ZERO {
+            return invalid(format!(
+                "{instrument}: liquidation_fee_bps must be nonnegative"
+            ));
+        }
+    }
+    validate_margin_tiers(instrument, &economics.margin_tiers)
+}
+
+/// Tiers must be strictly ascending by ceiling with positive ceilings and (0, 1] rates.
+/// A notional above the top ceiling is legal at USE (the top rate applies), so no upper
+/// bound is enforced here.
+fn validate_margin_tiers(instrument: &InstrumentId, tiers: &[MarginTier]) -> crate::Result<()> {
+    let invalid = |message: String| Err(crate::Error::Invalid(message));
+    let mut previous_ceiling: Option<Decimal> = None;
+    for tier in tiers {
+        if tier.notional_ceiling <= Decimal::ZERO {
+            return invalid(format!(
+                "{instrument}: margin_tiers notional_ceiling must be positive"
+            ));
+        }
+        if tier.maintenance_rate <= Decimal::ZERO || tier.maintenance_rate > Decimal::ONE {
+            return invalid(format!(
+                "{instrument}: margin_tiers maintenance_rate must be greater than zero and at most one"
+            ));
+        }
+        if previous_ceiling.is_some_and(|ceiling| tier.notional_ceiling <= ceiling) {
+            return invalid(format!(
+                "{instrument}: margin_tiers must be strictly ascending by notional_ceiling"
+            ));
+        }
+        previous_ceiling = Some(tier.notional_ceiling);
+    }
+    Ok(())
+}
+
+/// `economics = "strict"`: hard-error on every derived economic default this row would
+/// consume during replay.
+fn validate_strict_economics(
+    instrument: &InstrumentId,
+    meta: &InstrumentMeta,
+    economics: &InstrumentEconomics,
+    margin_initial_explicit: bool,
+) -> crate::Result<()> {
+    let invalid = |message: String| Err(crate::Error::Invalid(message));
+    let derivative = matches!(meta.asset_class, AssetClass::Future | AssetClass::Perpetual);
+    if !derivative {
+        return Ok(());
+    }
+    if meta.asset_class == AssetClass::Perpetual && economics.funding_source.is_none() {
+        return invalid(format!(
+            "economics = strict: perpetual {instrument} requires funding_source = \
+             \"csv:<path>\" (the constant_1bp_8h funding default is disabled)"
+        ));
+    }
+    let initial_explicit = match meta.asset_class {
+        // Perpetual metadata injects a derived 10% initial when config leaves it unset,
+        // so explicitness comes from the config row, not the meta.
+        AssetClass::Perpetual => margin_initial_explicit,
+        _ => meta.margin_initial_rate.is_some(),
+    };
+    if !initial_explicit {
+        return invalid(format!(
+            "economics = strict: {instrument} requires an explicit margin_initial_rate \
+             (the no_margin_rate_legacy fill branch and the perp 10% default are disabled)"
+        ));
+    }
+    if economics.margin_maintenance_rate.is_none() && economics.margin_tiers.is_empty() {
+        return invalid(format!(
+            "economics = strict: {instrument} requires margin_maintenance_rate or \
+             margin_tiers (the derived maintenance_half_initial model is disabled)"
+        ));
+    }
+    if meta.asset_class == AssetClass::Future {
+        match meta.future_expiry_model {
+            Some(FUTURE_EXPIRY_EXPLICIT_MODEL) => {}
+            Some(_) => {
+                return invalid(format!(
+                    "economics = strict: dated future {instrument} requires the explicit expiry \
+                     instant: set expiry_ts = \"RFC3339\" or expiry = \"YYYY-MM-DD\" plus \
+                     expiry_time_utc = \"HH:MM:SS\" (the expiry_midnight_utc default is disabled)"
+                ))
+            }
+            None => {
+                return invalid(format!(
+                    "economics = strict: dated future {instrument} requires an explicit expiry \
+                     instant (expiry_ts, or expiry = \"YYYY-MM-DD\" plus expiry_time_utc)"
+                ))
+            }
+        }
+        if economics.futures_settlement.is_none() {
+            return invalid(format!(
+                "economics = strict: dated future {instrument} requires settlement = \"cash\" \
+                 (expiry settlement must be named, not defaulted)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `[[options.assignments]]` rows must target registered American options: European
@@ -860,6 +1205,7 @@ mod tests {
             expiry: None,
             margin_initial_rate: None,
             option: OptionEconomics::default(),
+            economics: InstrumentEconomics::default(),
             data_path: Some(PathBuf::from("spy.csv")),
             data_format: Some(DataFormat::Ohlcv),
         });

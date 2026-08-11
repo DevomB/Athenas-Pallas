@@ -145,10 +145,10 @@ impl FillEngine {
             .ok_or_else(|| Error::Invalid("unknown instrument".into()))
     }
 
-    /// Reject placement on an expired option row: one cheap compare per placement
-    /// (`option_expiry_ts` is `None` for every non-option row).
+    /// Reject placement on an expired option or dated-futures row: one cheap compare per
+    /// placement (`option_expiry_ts`/`future_expiry_ts` are `None` for every other row).
     fn reject_if_expired(state: &GlobalState, meta: &InstrumentMeta) -> Result<()> {
-        if let Some(expiry_ts) = meta.option_expiry_ts {
+        if let Some(expiry_ts) = meta.option_expiry_ts.or(meta.future_expiry_ts) {
             if Self::placement_ts(state) >= expiry_ts {
                 return Err(Error::ExecutionRejected(format!(
                     "instrument expired {expiry_ts}"

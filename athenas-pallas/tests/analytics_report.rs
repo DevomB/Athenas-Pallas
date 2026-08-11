@@ -79,6 +79,7 @@ fn option_run_config() -> BacktestConfig {
             expiry: None,
             margin_initial_rate: None,
             option: OptionEconomics::default(),
+            economics: Default::default(),
             data_path: Some(underlying_csv),
             data_format: Some(DataFormat::Ohlcv),
         }],

@@ -79,6 +79,13 @@ pub struct BacktestParameters {
     /// General-collateral borrow rate (bps), recorded when the fallback is configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub short_selling_general_collateral_rate_bps: Option<String>,
+    /// Economics mode, recorded when non-default (`strict`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub economics: Option<String>,
+    /// Named economic models observed during the run (`key -> model`), e.g.
+    /// `perp_funding -> constant_1bp_8h`. Emitted only when non-empty.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub economic_models: std::collections::BTreeMap<String, String>,
 }
 
 impl BacktestParameters {
@@ -144,6 +151,10 @@ impl BacktestParameters {
                         .map(|terms| terms.annual_rate_bps.to_string())
                 })
                 .flatten(),
+            economics: (cfg.economics != super::config::EconomicsMode::Permissive)
+                .then(|| cfg.economics.name().to_owned()),
+            // Filled by the runner from the models observed during the run.
+            economic_models: std::collections::BTreeMap::new(),
         }
     }
 }

@@ -3,11 +3,14 @@
 use rust_decimal::Decimal;
 use time::{Month, OffsetDateTime};
 
+use super::economics::{
+    DecimalSeries, EconomicsRuntime, FUTURES_EXPIRY_CASH_SIMULATION_MODEL,
+    FUTURES_EXPIRY_MARK_MODEL, LIQUIDATION_FEE_MODEL, PERP_FUNDING_CONSTANT_MODEL,
+    PERP_FUNDING_HISTORICAL_MODEL,
+};
 use crate::events::{AccountEvent, OrderId, Side};
 use crate::execution::{OptionsPolicy, ShortSellingPolicy};
-use crate::instrument::pricing::{
-    apply_perp_funding, bond_coupon_cash, maintenance_margin_required,
-};
+use crate::instrument::pricing::{apply_perp_funding, bond_coupon_cash, maintenance_margin};
 use crate::instrument::{AssetClass, InstrumentId, InstrumentMeta};
 use crate::state::options::{
     apply_scheduled_assignments, liquidate_short_option_maintenance, settle_option_at_expiry,
@@ -40,8 +43,28 @@ fn is_funding_time(ts: OffsetDateTime) -> bool {
 }
 
 /// Apply funding, coupons, scheduled option assignments, and expiry settlement after a bar
-/// at `ts`.
+/// at `ts`, with no run-level economics configured (constant funding default, no daily
+/// settlement). Kept as the stable entry point for callers without an
+/// [`EconomicsRuntime`]; the runner uses [`apply_bar_lifecycle_with_economics`].
 pub fn apply_bar_lifecycle(state: &mut GlobalState, ts: OffsetDateTime, options: &OptionsPolicy) {
+    apply_bar_lifecycle_with_economics(
+        state,
+        ts,
+        options,
+        &mut EconomicsRuntime::disabled(state.registry.len()),
+    )
+    .expect("lifecycle without configured economics sources has no error paths");
+}
+
+/// [`apply_bar_lifecycle`] plus run-level economics: historical funding series, dated
+/// futures expiry settlement, then the daily variation-margin / FX-financing step. Errors
+/// only when a configured source cannot serve (both economics modes fail the run).
+pub fn apply_bar_lifecycle_with_economics(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    options: &OptionsPolicy,
+    economics: &mut EconomicsRuntime,
+) -> crate::Result<()> {
     apply_scheduled_assignments(state, ts, &options.assignments);
     let instruments: Vec<_> = state
         .registry
@@ -57,11 +80,12 @@ pub fn apply_bar_lifecycle(state: &mut GlobalState, ts: OffsetDateTime, options:
             liquidate_position(state, ts, ix, &meta, mid);
             continue;
         }
-        apply_scheduled_cash_flow(state, ts, ix, &meta, mid, position);
+        apply_scheduled_cash_flow(state, ts, ix, &meta, mid, position, economics)?;
     }
     if let Some(model) = &options.short_margin {
         liquidate_short_option_maintenance(state, ts, model);
     }
+    economics.apply_daily(state, ts)
 }
 
 /// Equity short-selling sweeps after a bar at `ts`: daily borrow-fee accrual, then
@@ -243,7 +267,7 @@ fn force_cover_short(state: &mut GlobalState, ts: OffsetDateTime, ix: usize) {
 }
 
 fn should_liquidate(
-    state: &GlobalState,
+    state: &mut GlobalState,
     ix: usize,
     meta: &InstrumentMeta,
     mid: Decimal,
@@ -257,9 +281,13 @@ fn should_liquidate(
     {
         return false;
     }
+    let maintenance = maintenance_margin(meta, mid, position);
+    // Name the maintenance model at its point of use (tiers, explicit rate, or the
+    // derived half-initial fallback).
+    state.record_economic_model("maintenance_margin", maintenance.model);
     state
         .mark_to_market_equity_ix(ix)
-        .is_some_and(|equity| equity < maintenance_margin_required(meta, mid, position))
+        .is_some_and(|equity| equity < maintenance.required)
 }
 
 fn apply_scheduled_cash_flow(
@@ -269,10 +297,19 @@ fn apply_scheduled_cash_flow(
     meta: &InstrumentMeta,
     mid: Decimal,
     position: Decimal,
-) {
+    economics: &EconomicsRuntime,
+) -> crate::Result<()> {
     match meta.asset_class {
         AssetClass::Perpetual if !position.is_zero() && is_funding_time(ts) => {
-            settle_funding(state, ts, ix, meta, mid, position);
+            settle_funding(
+                state,
+                ts,
+                ix,
+                meta,
+                mid,
+                position,
+                economics.funding_series(ix),
+            )?;
         }
         AssetClass::Bond if is_coupon_date(ts, meta.coupon_payments_per_year.unwrap_or(2)) => {
             settle_coupon(state, ts, ix, meta);
@@ -288,8 +325,60 @@ fn apply_scheduled_cash_flow(
         {
             settle_option_at_expiry(state, ts, ix);
         }
+        // Dated futures cash-settle at the first event at-or-after the resolved expiry
+        // instant; the placement gate rejects new orders from the same instant.
+        AssetClass::Future
+            if !position.is_zero()
+                && meta
+                    .future_expiry_ts
+                    .is_some_and(|expiry_ts| ts >= expiry_ts) =>
+        {
+            settle_future_at_expiry(state, ts, ix, meta, mid);
+        }
         _ => {}
     }
+    Ok(())
+}
+
+/// Cash-settle an expired dated future at the final mark: realize
+/// `(mark - average_entry) x position x multiplier` to quote cash
+/// ([`CashFlowKind::FuturesSettlement`], model [`FUTURES_EXPIRY_MARK_MODEL`]) and close
+/// the position through the fill path (blotter row
+/// [`FUTURES_EXPIRY_CASH_SIMULATION_MODEL`]), mirroring the liquidation bookkeeping so
+/// equity is conserved at the settlement instant.
+fn settle_future_at_expiry(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    ix: usize,
+    meta: &InstrumentMeta,
+    mid: Decimal,
+) {
+    let position = state.positions[ix];
+    let entry = state.average_entry_price[ix].unwrap_or(mid);
+    let multiplier = meta.contract_multiplier.unwrap_or(Decimal::ONE);
+    let realized = (mid - entry) * position * multiplier;
+    if !realized.is_zero() {
+        state.apply_cash_flow(CashFlowRecord {
+            ts,
+            kind: CashFlowKind::FuturesSettlement,
+            instrument: Some(row_id(state, ix)),
+            asset: meta.quote.clone(),
+            amount: realized,
+            model: FUTURES_EXPIRY_MARK_MODEL,
+        });
+    }
+    state.close_settled_quantity(
+        ts,
+        ix,
+        meta,
+        SettledClose {
+            qty_signed: position,
+            price: mid,
+            multiplier,
+            simulation_model: FUTURES_EXPIRY_CASH_SIMULATION_MODEL,
+        },
+    );
+    state.average_entry_price[ix] = None;
 }
 
 /// Instrument id for a registry row (rows come from the registry, so the id must exist).
@@ -301,6 +390,10 @@ fn row_id(state: &GlobalState, ix: usize) -> InstrumentId {
         .expect("lifecycle rows come from the registry")
 }
 
+/// Settle one funding boundary. With a configured series the boundary consumes the LAST
+/// rate at-or-before its instant (`historical_funding_csv`; no rate yet = run error in
+/// both economics modes); otherwise the named constant default applies. The rate is per
+/// 8h interval; longs pay a positive rate, shorts receive it.
 fn settle_funding(
     state: &mut GlobalState,
     ts: OffsetDateTime,
@@ -308,10 +401,16 @@ fn settle_funding(
     meta: &InstrumentMeta,
     mid: Decimal,
     position: Decimal,
-) {
+    series: Option<&DecimalSeries>,
+) -> crate::Result<()> {
     let multiplier = meta.contract_multiplier.unwrap_or(Decimal::ONE);
     let notional = mid * position.abs() * multiplier;
-    let funding = apply_perp_funding(position, notional, default_perp_funding_rate_8h());
+    let (rate, model) = match series {
+        Some(series) => (series.required_at(ts)?, PERP_FUNDING_HISTORICAL_MODEL),
+        None => (default_perp_funding_rate_8h(), PERP_FUNDING_CONSTANT_MODEL),
+    };
+    state.record_economic_model("perp_funding", model);
+    let funding = apply_perp_funding(position, notional, rate);
     if !funding.is_zero() {
         state.apply_cash_flow(CashFlowRecord {
             ts,
@@ -319,9 +418,10 @@ fn settle_funding(
             instrument: Some(row_id(state, ix)),
             asset: meta.quote.clone(),
             amount: funding,
-            model: "constant_1bp_8h",
+            model,
         });
     }
+    Ok(())
 }
 
 fn settle_coupon(state: &mut GlobalState, ts: OffsetDateTime, ix: usize, meta: &InstrumentMeta) {
@@ -347,7 +447,9 @@ fn settle_coupon(state: &mut GlobalState, ts: OffsetDateTime, ix: usize, meta: &
 
 /// Close a leveraged derivative position at `mid`, realizing its mark-to-market exposure into the
 /// quote balance and closing exactly this row's base/position quantities. Mirrors the bookkeeping
-/// used for option exercise so equity is conserved at the instant of liquidation.
+/// used for option exercise so equity is conserved at the instant of liquidation. A configured
+/// `liquidation_fee_bps` additionally debits the penalty (bps of liquidated notional) once per
+/// forced liquidation via [`CashFlowKind::LiquidationFee`].
 fn liquidate_position(
     state: &mut GlobalState,
     ts: OffsetDateTime,
@@ -364,11 +466,24 @@ fn liquidate_position(
         state.apply_cash_flow(CashFlowRecord {
             ts,
             kind: CashFlowKind::Liquidation,
-            instrument: Some(instrument),
+            instrument: Some(instrument.clone()),
             asset: meta.quote.clone(),
             amount: realized,
             model: "mid_price_liquidation",
         });
+    }
+    if let Some(fee_bps) = meta.liquidation_fee_bps {
+        let fee = mid * position.abs() * mult * fee_bps / Decimal::from(10_000u64);
+        if !fee.is_zero() {
+            state.apply_cash_flow(CashFlowRecord {
+                ts,
+                kind: CashFlowKind::LiquidationFee,
+                instrument: Some(instrument),
+                asset: meta.quote.clone(),
+                amount: -fee,
+                model: LIQUIDATION_FEE_MODEL,
+            });
+        }
     }
     state.close_settled_quantity(
         ts,

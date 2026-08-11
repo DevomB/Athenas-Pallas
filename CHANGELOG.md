@@ -4,6 +4,43 @@
 
 ### Added
 
+- Strict economics mode plus derivative economics hardening: historical perp funding,
+  maintenance tiers, liquidation fees, dated-futures expiry settlement, opt-in daily
+  variation margin, and opt-in FX financing. Top-level `economics = "permissive" | "strict"`
+  (TOML + `--economics`; permissive default): strict HARD-ERRORS at validation on every
+  derived economic default a run would consume — perps without an explicit `funding_source`,
+  derivative rows without an explicit `margin_initial_rate` (the legacy no-margin fill
+  branch) or riding the derived maintenance = 0.5 x initial fallback, and dated futures
+  without an explicit expiry instant + named `settlement = "cash"` (`physical` is a named
+  unsupported error). Permissive keeps current behavior but COLLECTS every derived model
+  used into a new skip-if-empty report section `parameters.economic_models`
+  (`perp_funding -> constant_1bp_8h`, `maintenance_margin -> maintenance_half_initial`,
+  `margin_check -> no_margin_rate_legacy`, `futures_expiry_time -> expiry_midnight_utc`,
+  `variation_margin -> mark_at_close_no_daily_settle`, `fx_financing -> none`, ...).
+  Historical perp funding: per-instrument `funding_source = "csv:<path>"` (`ts,rate` rows,
+  rate PER 8H INTERVAL) — each 00/08/16 UTC boundary consumes the LAST rate at-or-before its
+  instant (model `historical_funding_csv`); a configured source that cannot serve fails the
+  run in both modes. Maintenance margin gains named precedence via
+  `instrument::maintenance_margin`: `margin_tiers` (`{ notional_ceiling, maintenance_rate }`
+  rows, smallest-ceiling-first, first ceiling >= |notional| applies, above the top ceiling
+  the top rate applies) over an explicit flat `margin_maintenance_rate` over the derived
+  half-initial fallback; `liquidation_fee_bps` charges a
+  `CashFlowKind::LiquidationFee` penalty once per forced liquidation. Dated futures with a
+  resolved expiry instant (`expiry_ts`, `expiry` + `expiry_time_utc`, or permissive
+  date-only midnight UTC) cash-settle at the first event at-or-after expiry THROUGH THE FILL
+  PATH (blotter `futures_expiry_cash`, cash flow `FuturesSettlement` /
+  `futures_expiry_cash_mark`) and reject new orders from that instant ("instrument expired
+  ..."); scheduled rolls before expiry are unaffected. `[futures] variation_margin =
+  "daily_mark_settlement"` realizes the mark move since the previous settle to quote cash at
+  each UTC-day rollover and resets the average entry to the settle mark (equity conserved at
+  the settlement instant, asserted by test). `[fx.financing]` takes `long_rate_source` +
+  `short_rate_source` together (ANNUAL bps CSVs, `act360_daily`: rate/10_000/360 x
+  |position x mid| per elapsed UTC day via `CashFlowKind::FinancingFx`; absent = none). The
+  shared `ts,value` CSV reader moved to `series/values.rs` (domain layer) and
+  `analytics/inputs.rs` now consumes it — one parser, no duplication. New
+  `tests/derivatives_hardening.rs` covers all of the above with hand-computed cash flows;
+  default runs are byte-identical (golden-gated).
+
 - Option analytics: BSM/Black-76/CRR pricing, implied volatility, put-call parity, and a
   quote-driven vol surface — execution-independent by construction. New engine-layer
   `athenas-pallas/src/analytics/` module (f64 throughout; Decimal settlement untouched;

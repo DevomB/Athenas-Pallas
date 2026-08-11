@@ -25,6 +25,74 @@ pub fn maintenance_margin_fraction() -> Decimal {
     Decimal::new(5, 1) // 0.5
 }
 
+/// Model name for the derived maintenance = 0.5 x initial fallback.
+pub const MAINTENANCE_HALF_INITIAL_MODEL: &str = "maintenance_half_initial";
+
+/// Model name for an explicit flat `margin_maintenance_rate`.
+pub const MAINTENANCE_RATE_MODEL: &str = "margin_maintenance_rate";
+
+/// Model name for tiered maintenance via `margin_tiers`.
+pub const MAINTENANCE_TIERS_MODEL: &str = "margin_tiers";
+
+/// One maintenance-margin tier: positions whose absolute notional is at or below
+/// `notional_ceiling` require `maintenance_rate` x notional.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarginTier {
+    /// Inclusive upper notional bound this tier applies to (quote units).
+    pub notional_ceiling: Decimal,
+    /// Maintenance margin as a fraction of notional.
+    pub maintenance_rate: Decimal,
+}
+
+/// Maintenance requirement plus the named model that produced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaintenanceMargin {
+    /// Quote-unit maintenance requirement.
+    pub required: Decimal,
+    /// Named model: [`MAINTENANCE_TIERS_MODEL`], [`MAINTENANCE_RATE_MODEL`], or
+    /// [`MAINTENANCE_HALF_INITIAL_MODEL`].
+    pub model: &'static str,
+}
+
+/// Maintenance margin with its named model.
+///
+/// Precedence: `margin_tiers` (linear scan smallest-ceiling-first, first tier whose ceiling
+/// covers `|notional|`; a notional above the top ceiling uses the top tier's rate), else an
+/// explicit `margin_maintenance_rate` x notional, else the derived
+/// [`maintenance_margin_fraction`] of the initial requirement.
+pub fn maintenance_margin(
+    meta: &InstrumentMeta,
+    price: Decimal,
+    qty: Decimal,
+) -> MaintenanceMargin {
+    let notional = position_notional(meta, price, qty);
+    if let Some(tiers) = meta
+        .margin_tiers
+        .as_deref()
+        .filter(|tiers| !tiers.is_empty())
+    {
+        let rate = tiers
+            .iter()
+            .find(|tier| tier.notional_ceiling >= notional)
+            .unwrap_or_else(|| tiers.last().expect("tiers checked non-empty"))
+            .maintenance_rate;
+        return MaintenanceMargin {
+            required: notional * rate,
+            model: MAINTENANCE_TIERS_MODEL,
+        };
+    }
+    if let Some(rate) = meta.margin_maintenance_rate {
+        return MaintenanceMargin {
+            required: notional * rate,
+            model: MAINTENANCE_RATE_MODEL,
+        };
+    }
+    MaintenanceMargin {
+        required: margin_required(meta, price, qty) * maintenance_margin_fraction(),
+        model: MAINTENANCE_HALF_INITIAL_MODEL,
+    }
+}
+
 /// Notional exposure of `qty` at `price` (contract-multiplier aware for derivatives).
 fn position_notional(meta: &InstrumentMeta, price: Decimal, qty: Decimal) -> Decimal {
     match meta.asset_class {
@@ -42,12 +110,11 @@ pub fn margin_required(meta: &InstrumentMeta, price: Decimal, qty: Decimal) -> D
     position_notional(meta, price, qty) * rate
 }
 
-/// Maintenance margin required to keep `qty` open at `price`.
-///
-/// Returns [`maintenance_margin_fraction`] of the initial requirement. A position whose
-/// mark-to-market equity falls below this is eligible for liquidation during replay.
+/// Maintenance margin required to keep `qty` open at `price` (see [`maintenance_margin`]
+/// for the model precedence). A position whose mark-to-market equity falls below this is
+/// eligible for liquidation during replay.
 pub fn maintenance_margin_required(meta: &InstrumentMeta, price: Decimal, qty: Decimal) -> Decimal {
-    margin_required(meta, price, qty) * maintenance_margin_fraction()
+    maintenance_margin(meta, price, qty).required
 }
 
 /// Cash coupon payment per period for a bond.

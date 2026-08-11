@@ -32,6 +32,7 @@ fn merged_extra_instrument_updates_registry() {
             expiry: None,
             margin_initial_rate: None,
             option: Default::default(),
+            economics: Default::default(),
             data_path: Some(base.join("BTCUSDT_1d.pbar")),
             data_format: Some(DataFormat::Auto),
         }],

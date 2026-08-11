@@ -82,14 +82,18 @@ impl GlobalState {
         };
         let delta = if *side == Side::Buy { *qty } else { -*qty };
         let current = self.positions[ix];
-        let asset_class = self
-            .registry
-            .meta(InstrumentIndex(ix))
-            .map(|meta| meta.asset_class);
+        let meta = self.registry.meta(InstrumentIndex(ix));
+        let asset_class = meta.map(|meta| meta.asset_class);
         if matches!(
             asset_class,
             Some(crate::instrument::AssetClass::Future | crate::instrument::AssetClass::Perpetual)
         ) {
+            // A margin-regime fill without a configured initial rate settles through the
+            // legacy no-margin branch of the fill engine's margin check; name it in the
+            // run's economic-model record (strict economics rejects the row up front).
+            if meta.is_some_and(|meta| meta.margin_initial_rate.is_none()) {
+                self.record_economic_model("margin_check", "no_margin_rate_legacy");
+            }
             self.average_entry_price[ix] =
                 next_average_entry(current, self.average_entry_price[ix], delta, *price);
         }

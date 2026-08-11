@@ -422,8 +422,10 @@ impl FillEngine {
         fee: Decimal,
     ) -> Result<()> {
         match margin_due {
-            // Ponytail: definitions without a rate keep legacy no-margin behavior; import
-            // point-in-time contract metadata before relying on leverage constraints.
+            // Definitions without a rate keep the permissive legacy no-margin behavior
+            // (recorded as `margin_check -> no_margin_rate_legacy` in the run's economic
+            // models); `economics = "strict"` rejects such rows at config validation, so
+            // leverage constraints are enforceable by opting into strict mode.
             None => (quote_free + realized_pnl >= fee)
                 .then_some(())
                 .ok_or_else(|| {
