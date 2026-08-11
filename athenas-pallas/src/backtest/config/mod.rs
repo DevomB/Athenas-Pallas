@@ -1190,7 +1190,7 @@ fn validate_distinct_cash_bases(
 ///
 /// Registries whose instruments quote in more than one asset must name a
 /// [`BacktestConfig::reporting_currency`], and every quote↔reporting pair must be bindable from a
-/// registered forex row in the returned [`FxTable`]. Single-quote registries pass through
+/// registered forex row in the returned [`crate::state::FxTable`]. Single-quote registries pass through
 /// unchanged (the table is still returned for callers that want it). The runner applies this to
 /// runs that sample portfolio-level NAV (multi-instrument replays); single-instrument runs mark
 /// only the primary row and never fold across quotes.

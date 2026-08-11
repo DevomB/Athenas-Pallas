@@ -70,7 +70,7 @@ pub struct ShortRowState {
 ///
 /// Inactive by default; the backtest runner activates it (recording the named margin
 /// model) when the short-selling policy is enabled. All mutation goes through
-/// [`Self::apply_fill_delta`] (the single fill choke point) and the lifecycle sweeps.
+/// `Self::apply_fill_delta` (the single fill choke point) and the lifecycle sweeps.
 #[derive(Clone, Debug, Default)]
 pub struct ShortLedger {
     active: bool,

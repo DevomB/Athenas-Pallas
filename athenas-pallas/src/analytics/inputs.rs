@@ -99,7 +99,7 @@ impl InputSource {
     }
 
     /// Load a `ts,value` CSV series through the shared domain reader
-    /// ([`crate::series::values::read_ts_value_csv`]; an optional `ts,value` header row is
+    /// (`crate::series::values::read_ts_value_csv`; an optional `ts,value` header row is
     /// skipped). A missing or unparseable file is an immediate error.
     pub fn from_csv_path(field: &str, path: &Path) -> Result<Self, InputError> {
         let rows = crate::series::values::read_ts_value_csv(path, |value_text| {

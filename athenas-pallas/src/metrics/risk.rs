@@ -12,7 +12,7 @@
 //! no FX row). Margin numbers REUSE the engine's named models — futures/perp initial and
 //! maintenance via [`crate::instrument::pricing`], equity shorts via the active
 //! `reg_t_simple` ledger fractions, and short options via
-//! [`crate::state::options::compute_option_collateral`] — never a re-derivation.
+//! `crate::state::options::compute_option_collateral` — never a re-derivation.
 
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
@@ -440,7 +440,7 @@ pub fn greeks_exposure(
 
 /// Recognized covered/secured/vertical structures from the P3 collateral classification.
 ///
-/// Reuses [`compute_option_collateral`] — the same greedy registry-order pass the sell
+/// Reuses `compute_option_collateral` — the same greedy registry-order pass the sell
 /// gate and maintenance sweep run — so the reported structures are exactly the ones whose
 /// margin relief the engine granted.
 pub fn defined_risk_structures(

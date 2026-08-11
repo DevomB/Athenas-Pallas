@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### Breaking
+
+- Strategy wire protocol v3 (`PROTOCOL_VERSION = 3`): `ready` must echo `protocol_version`;
+  the engine refuses v2 clients with an error naming both versions
+  ("strategy speaks protocol 2; engine requires 3 — update trading/_sdk"). Order intents accept
+  optional `time_in_force` (`gtc`/`day`/`ioc`/`fok`) and `reduce_only`; new `kind: "cancel"` and
+  `kind: "replace"` intents map to the engine's cancel and atomic cancel/replace paths (replace
+  successors inherit unoverridden fields and carry `replaces` lineage). Snapshots expose
+  per-order `remaining_qty`, `status` (incl. `partially_filled`), `time_in_force`,
+  `reduce_only`, and `placed_at`. RESERVED for the options phase and rejected until then:
+  `exercise` intents and `leg_group` (both since ACTIVATED additively by the options entries
+  below); reserved account fields are documented in `trading/protocol.md` with an
+  additive-evolution policy so later activation is not a break.
+  Python/C++ SDKs (version echo, tif/reduce-only parameters, cancel/replace helpers,
+  partial-fill status helpers) and both conformance probes updated; wire lock `wire_v3.json`
+  added while `wire_v2.json` stays frozen for the refusal test. SMA golden metrics unchanged.
+- Config precedence: `--config` TOML now composes with the CLI — every explicitly-passed flag
+  overrides the TOML value instead of most flags being silently discarded (`--fee-bps`,
+  `--slippage-bps`, `--half-spread-bps`, `--asset-class`, `--instrument`, `--data-format`,
+  `--python` join the previously composed flags; their `Args` fields are now `Option` so
+  explicit use is detectable, and the no-TOML defaults are unchanged). Setting
+  `fee_bps`/`slippage_bps` at both the TOML document root and `[backtest]` with different
+  values is now a hard config error naming both locations (`[backtest]` is the canonical
+  scope); equal values are accepted, and root-only/`[backtest]`-only forms keep working.
+
 ### Added
 
 - Walk-forward purge, provenance seeds, and benchmark-relative metrics
@@ -248,30 +273,6 @@
   `borrowed_qty` / `restricted_proceeds` / `free_collateral` / `margin_required` snapshot
   fields while the policy is on (additive, no version bump; Python SDK `Ctx` extended and
   conformance probes updated). Disabled runs are byte-identical to the previous engine.
-
-### Breaking
-
-- Strategy wire protocol v3 (`PROTOCOL_VERSION = 3`): `ready` must echo `protocol_version`;
-  the engine refuses v2 clients with an error naming both versions
-  ("strategy speaks protocol 2; engine requires 3 — update trading/_sdk"). Order intents accept
-  optional `time_in_force` (`gtc`/`day`/`ioc`/`fok`) and `reduce_only`; new `kind: "cancel"` and
-  `kind: "replace"` intents map to the engine's cancel and atomic cancel/replace paths (replace
-  successors inherit unoverridden fields and carry `replaces` lineage). Snapshots expose
-  per-order `remaining_qty`, `status` (incl. `partially_filled`), `time_in_force`,
-  `reduce_only`, and `placed_at`. RESERVED for the options phase and rejected until then:
-  `exercise` intents and `leg_group`; reserved account fields are documented in
-  `trading/protocol.md` with an additive-evolution policy so later activation is not a break.
-  Python/C++ SDKs (version echo, tif/reduce-only parameters, cancel/replace helpers,
-  partial-fill status helpers) and both conformance probes updated; wire lock `wire_v3.json`
-  added while `wire_v2.json` stays frozen for the refusal test. SMA golden metrics unchanged.
-- Config precedence: `--config` TOML now composes with the CLI — every explicitly-passed flag
-  overrides the TOML value instead of most flags being silently discarded (`--fee-bps`,
-  `--slippage-bps`, `--half-spread-bps`, `--asset-class`, `--instrument`, `--data-format`,
-  `--python` join the previously composed flags; their `Args` fields are now `Option` so
-  explicit use is detectable, and the no-TOML defaults are unchanged). Setting
-  `fee_bps`/`slippage_bps` at both the TOML document root and `[backtest]` with different
-  values is now a hard config error naming both locations (`[backtest]` is the canonical
-  scope); equal values are accepted, and root-only/`[backtest]`-only forms keep working.
 
 ### Removed
 

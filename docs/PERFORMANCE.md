@@ -12,7 +12,7 @@ This document explains how the backtest hot path is optimized and how to reprodu
 
 ## `repr(C) Bar` Layout
 
-Each OHLCV bar is stored as i64 ticks in `athenas-pallas/src/bar.rs`.
+Each OHLCV bar is stored as i64 ticks in `athenas-pallas/src/series/bar.rs`.
 
 | Field | Type | Role |
 |-------|------|------|

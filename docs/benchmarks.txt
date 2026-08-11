@@ -37,6 +37,19 @@ baseline commit 9753722:
   equity_curve/10k false: ~15.8 ms
   session_overhead_100k:  ~170 ms
 
+2026-08-11 (Windows 11 laptop, contended; same host as 2026-08-10 row) at the
+cleanup-and-expansion final sweep (post shorts/options/analytics/economics/
+risk/research phases; all opt-in features off on the hot path):
+  noop_100k_bars:         ~125 ms median  (~1.25 us/bar)
+  noop_100k_amortized:    ~132 ms median  (~1.32 us/bar)
+  snapshot_clone:         ~2.45 us
+  buy_and_hold_100k:      ~140 ms median
+  equity_curve/10k true:  ~15.8 ms
+  equity_curve/10k false: ~13.5 ms
+  session_overhead_100k:  ~169 ms
+  analytics bench (cargo bench --bench analytics): iv_solve_1000 ~4.9 ms,
+  surface_build_1000_quotes ~5.4 ms (reported, not gated)
+
 command: cargo bench -p athenas-pallas --bench backtest_hotpath -- --noplot
 
 Notes:

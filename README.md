@@ -8,8 +8,21 @@
 Event-driven algorithmic **backtesting** in Rust. Replay CSV or pbar history, run in-process or external C++/Python strategies, and export performance reports.
 
 - Sync CSV replay hot path (roughly 0.4–1.4 us/bar amortized for a noop strategy depending on host — see [benchmarks](docs/benchmarks.txt))
-- Python and C++ strategies over newline JSON ([protocol](trading/protocol.md))
+- Python and C++ strategies over newline JSON protocol v3 ([protocol](trading/protocol.md)):
+  partial fills, GTC/Day/IOC/FOK, cancel/replace, reduce-only, multi-leg groups, exercise intents
 - Local CSV, pbar, FX L1, and futures bar workflows
+- Equity short selling: `reg_t_simple` margin, borrow ledger with recalls/forced buy-ins,
+  maintenance liquidation ([short_selling] table in [examples/backtest.toml](examples/backtest.toml))
+- Executable listed options: fail-closed contract metadata, cash/physical exercise and
+  assignment, American via exercise intents + scheduled assignments, covered/secured
+  structures and named multi-leg policies ([options] table; [data/README.md](data/README.md))
+- Option analytics (reporting only): BSM/Black-76/CRR, IV, parity, vol surface with sourced
+  inputs and finish-time greeks ([analytics] table in [examples/backtest.toml](examples/backtest.toml))
+- Strict economics mode: `economics = "strict"` hard-errors on any derived economic default;
+  historical funding CSVs, margin tiers, expiry settlement, variation margin, FX financing
+  ([examples/backtest.toml](examples/backtest.toml))
+- Risk and research reporting: exposure/stress/liquidation records behind `[risk]`, CAGR /
+  vol / Calmar / VaR / ES plus cost and side attribution behind `[research]` (both default off)
 
 Current installed surface:
 
@@ -19,6 +32,15 @@ Current installed surface:
 - Market data ingestion: local CSV/pbar/JSONL files by default, plus optional Databento OHLCV,
   trades, MBP-1, MBP-10, status, imbalance, and statistics caches behind `--features databento`.
   There is no installed Alpha Vantage, Binance-live, or generic fetch package in this checkout.
+
+## Config surface
+
+`pallas-backtest` is configured by CLI flags or a TOML file (explicit CLI flags override TOML).
+The TOML tables are `[backtest]`, `[orders]`, `[short_selling]`, `[options]` (plus
+`[[options.assignments]]`), `[analytics]`, the top-level `economics` mode knob, `[futures]`,
+`[fx.financing]`, `[risk]` (plus `[[risk.stress]]`), `[research]`, `[[instruments]]`,
+`[[corp_actions]]`, and `[roll_policy]`. The annotated reference for every table is
+[`examples/backtest.toml`](examples/backtest.toml).
 
 ## Install
 

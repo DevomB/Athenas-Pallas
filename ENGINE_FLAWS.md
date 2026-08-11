@@ -17,18 +17,21 @@ engine policy and materializes dated legs through that ledger.
 the same close/open ledger as the two-contract fixture, and never presents a vendor-implied roll as
 an ordinary price series.
 
-### DB-6: Listed options beyond European cash settlement
+### DB-6: Databento/OPRA option acquisition
 
-Local replay supports typed call/put metadata, linked underlying data, signed multi-leg positions,
-and deterministic European cash settlement. Databento option definitions are rejected because
-their normalized definition record does not establish exercise style.
+Local replay now supports the full explicit option contract: fail-closed metadata (settlement,
+deliverable, premium currency, auto-exercise threshold, exact `expiry_ts`), cash AND physical
+exercise/assignment, American style via explicit exercise intents plus the scheduled
+`[[options.assignments]]` early-assignment table, short-option margin, covered/secured
+structures, multi-leg policies, and reporting-only Greeks/IV through `[analytics]`.
 
-American exercise, physical assignment, corporate-action-adjusted deliverables, OPRA chain
-acquisition, Greeks, and implied-volatility analytics remain unsupported.
+What remains is the ACQUISITION side: Databento option definitions are still rejected because
+their normalized definition record does not establish exercise style, so OPRA chain acquisition
+is unsupported and every option contract must be configured explicitly in TOML.
+Corporate-action-adjusted deliverables are also not modeled.
 
-**Done when:** exercise style and settlement terms come from a verified source, American and
-physical-assignment cash flows have deterministic fixtures, and OPRA replay passes the complete
-option suite.
+**Done when:** exercise style and settlement terms come from a verified vendor source and OPRA
+replay passes the complete option suite without hand-written contract TOML.
 
 ### DB-8: Queue position and market impact
 
@@ -39,6 +42,30 @@ as a trustworthy book.
 
 **Done when:** a complete ordered MBO stream plus a validated queue model produce fills with an
 auditable queue-rank claim, or the limitation is permanently documented as out of scope.
+
+## Config surface
+
+### TOML `[[corp_actions]]` rows do not parse
+
+`CorpActionConfig` combines `#[serde(deny_unknown_fields)]` with a `#[serde(flatten)]`
+internally-tagged kind — a combination serde does not support — so every TOML row fails with
+"unknown field `type`". No test covers the TOML form (integration tests build `CorpAction`
+values in Rust, which works). Corporate actions are therefore Rust-API-only today.
+
+**Done when:** a TOML round-trip test parses all four kinds (`cash_dividend`, `split`,
+`special_cash`, `stock_dividend`) and the flatten/deny conflict is resolved without losing
+unknown-field rejection.
+
+### `pallas-sweep` overrides conflict with `[backtest]`-scoped fields
+
+Sweep rows overlay their overrides at the TOML document root. Since the config-precedence
+hardening made a root-vs-`[backtest]` disagreement on `fee_bps`/`slippage_bps` a hard error,
+a sweep that overrides either field against a base config that sets it under `[backtest]`
+(as `examples/backtest.toml` does) fails with the conflict error instead of sweeping. The
+sweep unit tests use a base config without `[backtest]` fee fields and so miss it.
+
+**Done when:** sweep overrides target the canonical `[backtest]` scope (or replace the root
+copy) and a test sweeps `fee_bps` over a base config that sets `[backtest].fee_bps`.
 
 ## Research workflow
 

@@ -51,6 +51,11 @@ Use the canonical OHLCV columns above.
 
 Set `asset_class = "equity"`. Optional `session_filter = "equity_rth"` filters to US regular hours if you import intraday bars.
 
+Equity short selling is off by default and configured per run, not per CSV: the `[short_selling]`
+table (margin model `reg_t_simple`, per-symbol `[[short_selling.borrow]]` rates/availability/recalls)
+is documented in [`examples/backtest.toml`](../examples/backtest.toml). Missing borrow economics
+fail closed.
+
 ### Forex (`DataFormat::Fx`)
 
 L1 quote snapshots (not OHLCV). Used for spread-aware FX replay.
@@ -62,6 +67,9 @@ L1 quote snapshots (not OHLCV). Used for spread-aware FX replay.
 | `ask`       | decimal | Ask                |
 
 Set `asset_class = "forex"`. Optional `session_filter = "forex_245"` for Sunday–Friday FX hours.
+
+Opt-in FX financing (`[fx.financing]`: paired long/short ANNUAL-bps rate CSVs, act/360 per
+elapsed UTC day) is documented in [`examples/backtest.toml`](../examples/backtest.toml).
 
 **Free FX data (manual export):** Dukascopy Historical Data Export, TrueFX (historical tick/quote CSV), or broker exports.
 
@@ -89,6 +97,23 @@ Required TOML instrument fields:
 - `margin_initial_rate` when margin enforcement is required (e.g. `0.10`)
 - optional `lot_size`, `expiry`
 
+Per-instrument derivative economics (flat fields beside the above; all shown with syntax in
+[`examples/backtest.toml`](../examples/backtest.toml)):
+
+- `funding_source = "csv:<path>"` — historical perp funding (`ts,rate` rows, rate per 8h
+  interval, consumed last-at-or-before each 00/08/16 UTC boundary). Perps without it use the
+  constant default in permissive mode; `economics = "strict"` refuses the default.
+- `margin_maintenance_rate` (flat) OR `margin_tiers` (`{ notional_ceiling, maintenance_rate }`
+  rows, ascending ceilings) — maintenance margin; omitting both derives half the initial rate
+  (named in the report, refused in strict mode).
+- `liquidation_fee_bps` — penalty cash flow charged once per forced liquidation.
+- Dated futures expiry settlement: a resolved expiry instant (`expiry_ts`, or `expiry` +
+  `expiry_time_utc`) cash-settles the position at the first event at-or-after expiry and
+  rejects later orders; `settlement = "cash"` is the only supported mode (`physical` is a
+  named unsupported error). Strict mode requires the explicit instant and settlement name.
+- Run-level `[futures] variation_margin = "daily_mark_settlement"` — opt-in daily variation
+  margin: realizes the mark move to cash at each UTC-day rollover and resets average entry.
+
 Set `asset_class = "future"`, `data_format = "ohlcv"`.
 
 Futures and perpetual positions are signed: `Sell` can open a short and `Buy` covers it. The
@@ -100,15 +125,34 @@ run is treated as leverage-realistic.
 
 ### Listed options (`AssetClass::Option`)
 
-Option replay requires price history for the option and its linked underlying. In TOML, set
-`option_kind = "call"` or `"put"`, a positive `option_strike`, `option_underlying =
-"exchange:symbol"`, `contract_multiplier`, and `expiry`; the underlying must also be registered
-under `[[instruments]]`. Missing or self-referential metadata is rejected before replay.
+Option replay requires price history for the option and its linked underlying (registered under
+`[[instruments]]`). Contract economics are complete and fail closed — nothing is inferred from a
+symbol, and a missing field rejects the run before replay. Per option row:
 
-Expiry is deterministic European cash settlement against the linked underlying mark. Long and
-short payouts are signed, so covered calls and vertical spreads can be represented by separate
-registered option legs. The engine does not infer the right or strike from a symbol and does not
-claim early exercise, physical assignment, Greeks, IV, or OPRA acquisition support.
+| TOML field | Value | Role |
+|------------|-------|------|
+| `option_kind` | `"call"` / `"put"` | Contract right |
+| `option_strike` | positive decimal | Strike |
+| `option_underlying` | `"exchange:symbol"` | Linked underlying (must be registered, not self) |
+| `option_exercise_style` | `"european"` / `"american"` | American enables early exercise/assignment |
+| `option_settlement` | `"cash"` / `"physical"` | No default |
+| `option_deliverable_qty` | positive decimal | Required iff physical: underlying units per contract |
+| `option_premium_currency` | e.g. `"USD"` | Must equal the option row's quote asset |
+| `option_auto_exercise_threshold` | positive decimal | Intrinsic per unit below which expiry is worthless |
+| `expiry_ts` | RFC3339 | Exact expiry instant (or `expiry` date + `expiry_time_utc`) |
+| `contract_multiplier` | e.g. `100` | Premium/settlement multiplier |
+
+At `expiry_ts`, longs auto-exercise iff intrinsic meets the threshold (shorts are assigned by the
+mirrored decision), else the position expires worthless. Cash settlement pays intrinsic through
+the cash-flow ledger; physical settlement moves `deliverable_qty x contracts` of the underlying
+at the strike through the normal fill path, with the named `cash_settle_intrinsic` fallback when
+the delivery leg cannot be funded or sourced. American longs can exercise early via the protocol
+`exercise` intent; early assignment of American shorts happens only via the explicit
+`[[options.assignments]]` schedule (no behavioral model — no schedule means no early assignment).
+Short options, covered calls, cash-secured puts, verticals, and multi-leg `leg_group` policies
+are configured under `[options]` (see [`examples/backtest.toml`](../examples/backtest.toml)).
+Theoretical pricing/greeks/IV live in the reporting-only `[analytics]` module; OPRA/Databento
+option acquisition remains unsupported.
 
 ## Backtest config hints
 

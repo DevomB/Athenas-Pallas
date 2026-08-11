@@ -101,3 +101,72 @@ slow_window = 20
 # instrument = "test:SPY_C500"
 # date = "2024-06-10"
 # qty = "1"
+
+# Order-lifecycle policies (deterministic; defaults shown):
+# [orders]
+# latency_bars = 0                # intents rest N completed bars before becoming eligible
+# oco_trigger = "full_fill"       # or "first_fill": when OCO siblings are canceled
+# day_expiry = "day_utc"          # or "day_session": when tif = "day" orders expire
+
+# Equity short selling (off by default; missing borrow economics fail closed):
+# [short_selling]
+# enabled = true
+# margin_model = "reg_t_simple"       # only supported model (simplified, not regulation-exact)
+# initial_pct = "0.5"
+# maintenance_pct = "0.3"
+# general_collateral_rate_bps = "50"  # fallback borrow rate; omit = unlisted symbols rejected
+# [[short_selling.borrow]]
+# instrument = "test:EXAMPLE"
+# available_qty = "10000"             # omit for unlimited borrow at this rate
+# annual_rate_bps = "75"              # act/360 daily accrual at close
+# recalls = [{ date = "2024-03-15", qty = "500" }]  # lender recall -> forced buy-in
+
+# Option analytics (reporting only — theoretical values never feed fills/margin/settlement;
+# every input is sourced: inline { value, source } or { csv } ts,value series read
+# last-at-or-before each evaluation instant; missing sources fail closed):
+# [analytics]
+# enabled = true
+# american_model = "crr_binomial"                    # only supported model
+# crr_steps = 200                                    # 1..=2000
+# surface_interpolation = "linear_strike_nearest_expiry"  # only supported policy
+# rate = { value = "0.05", source = "assumed_flat" } # or { csv = "data/rates/sofr.csv" }
+# div_yield = { value = "0.0", source = "none" }
+# vol = { csv = "data/vol/spy_atm.csv" }
+
+# Portfolio risk reporting and gates (report defaults false for shape stability):
+# [risk]
+# report = true                   # streaming exposure/margin/collateral report section
+# max_gross_exposure = "100000"   # reject intents breaching projected gross exposure
+#                                 # (reporting-currency units, working orders included)
+# [[risk.stress]]                 # deterministic finish-time revaluation scenarios
+# name = "down_10_vol_up"
+# spot_shift_pct = "-0.10"
+# vol_shift_abs = 0.05            # optional; applies only when [analytics] is enabled
+
+# Research metrics (default false for shape stability): CAGR / annualized vol / Calmar /
+# historical VaR+ES, cost attribution, and long/short PnL attribution report sections.
+# [research]
+# metrics = true
+
+# Corporate actions (typed rows; applied on the ex-date during replay).
+# KNOWN GAP: the TOML form below currently fails to parse ("unknown field `type`",
+# a serde deny_unknown_fields+flatten conflict — see ENGINE_FLAWS.md); configure
+# corp actions through the Rust `BacktestConfig::corp_actions` API until it is fixed.
+# [[corp_actions]]
+# id = "div-2024-03"
+# instrument = "test:EXAMPLE"
+# ex_date = "2024-03-08"
+# type = "cash_dividend"          # or "split" (numerator/denominator),
+# amount_per_share = "0.24"       #    "special_cash", "stock_dividend" (shares_per_share)
+
+# Dated-futures roll policy (explicit legs + transition instants; the engine never
+# infers rolls from vendor continuous symbols):
+# [roll_policy]
+# root = "ES"
+# legs = [
+#   { instrument = { exchange = "cme", symbol = "ESM4" }, contract_multiplier = "50" },
+#   { instrument = { exchange = "cme", symbol = "ESU4" }, contract_multiplier = "50" },
+# ]
+# transitions = [
+#   { roll_at = "2024-06-13T13:30:00Z", from = { exchange = "cme", symbol = "ESM4" }, to = { exchange = "cme", symbol = "ESU4" } },
+# ]
