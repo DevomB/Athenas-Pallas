@@ -731,6 +731,9 @@ struct RunConfig {
     reporting_currency: Option<String>,
 }
 
+/// `[[corp_actions]]` row. The per-`type` payload fields are declared flat because serde
+/// does not support `deny_unknown_fields` together with `flatten`; [`CorpActionConfig::parse`]
+/// enforces that exactly the fields belonging to the declared `type` are present.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CorpActionConfig {
@@ -739,26 +742,13 @@ struct CorpActionConfig {
     instrument: String,
     /// `YYYY-MM-DD`
     ex_date: String,
-    #[serde(flatten)]
-    kind: CorpActionKindConfig,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum CorpActionKindConfig {
-    CashDividend {
-        amount_per_share: DecimalValue,
-    },
-    Split {
-        numerator: DecimalValue,
-        denominator: DecimalValue,
-    },
-    SpecialCash {
-        amount_per_share: DecimalValue,
-    },
-    StockDividend {
-        shares_per_share: DecimalValue,
-    },
+    /// `cash_dividend`, `split`, `special_cash`, or `stock_dividend`.
+    #[serde(rename = "type")]
+    kind: String,
+    amount_per_share: Option<DecimalValue>,
+    numerator: Option<DecimalValue>,
+    denominator: Option<DecimalValue>,
+    shares_per_share: Option<DecimalValue>,
 }
 
 #[derive(Deserialize)]
@@ -800,7 +790,7 @@ struct ExtraInstrumentConfig {
     data_format: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 enum DecimalValue {
     String(String),
@@ -1148,34 +1138,82 @@ impl CorpActionConfig {
         let instrument =
             super::parse_instrument(&self.instrument).map_err(crate::Error::Invalid)?;
         let ex_date = parse_ex_date(&self.ex_date)?;
-        let kind = match self.kind {
-            CorpActionKindConfig::CashDividend { amount_per_share } => {
-                CorpActionKind::CashDividend {
-                    amount_per_share: amount_per_share.positive("corp_actions.amount_per_share")?,
-                }
-            }
-            CorpActionKindConfig::Split {
-                numerator,
-                denominator,
-            } => CorpActionKind::Split {
-                numerator: numerator.positive("corp_actions.numerator")?,
-                denominator: denominator.positive("corp_actions.denominator")?,
+        let kind = match self.kind.as_str() {
+            "cash_dividend" => CorpActionKind::CashDividend {
+                amount_per_share: self
+                    .require_field(&self.amount_per_share, "amount_per_share")?
+                    .positive("corp_actions.amount_per_share")?,
             },
-            CorpActionKindConfig::SpecialCash { amount_per_share } => CorpActionKind::SpecialCash {
-                amount_per_share: amount_per_share.positive("corp_actions.amount_per_share")?,
+            "split" => CorpActionKind::Split {
+                numerator: self
+                    .require_field(&self.numerator, "numerator")?
+                    .positive("corp_actions.numerator")?,
+                denominator: self
+                    .require_field(&self.denominator, "denominator")?
+                    .positive("corp_actions.denominator")?,
             },
-            CorpActionKindConfig::StockDividend { shares_per_share } => {
-                CorpActionKind::StockDividend {
-                    shares_per_share: shares_per_share.positive("corp_actions.shares_per_share")?,
-                }
+            "special_cash" => CorpActionKind::SpecialCash {
+                amount_per_share: self
+                    .require_field(&self.amount_per_share, "amount_per_share")?
+                    .positive("corp_actions.amount_per_share")?,
+            },
+            "stock_dividend" => CorpActionKind::StockDividend {
+                shares_per_share: self
+                    .require_field(&self.shares_per_share, "shares_per_share")?
+                    .positive("corp_actions.shares_per_share")?,
+            },
+            other => {
+                return Err(crate::Error::Invalid(format!(
+                    "corp_actions.type `{other}` is not supported; use cash_dividend, split, \
+                     special_cash, or stock_dividend"
+                )))
             }
         };
+        self.reject_foreign_fields()?;
         Ok(CorpAction {
             id: self.id,
             instrument,
             ex_date,
             kind,
         })
+    }
+
+    fn require_field(
+        &self,
+        value: &Option<DecimalValue>,
+        name: &str,
+    ) -> crate::Result<DecimalValue> {
+        value.clone().ok_or_else(|| {
+            crate::Error::Invalid(format!(
+                "corp_actions.{name} is required for type `{}`",
+                self.kind
+            ))
+        })
+    }
+
+    /// Reject payload fields that do not belong to the declared `type` (the strictness
+    /// `deny_unknown_fields` cannot provide across the flat payload columns).
+    fn reject_foreign_fields(&self) -> crate::Result<()> {
+        let allowed: &[&str] = match self.kind.as_str() {
+            "cash_dividend" | "special_cash" => &["amount_per_share"],
+            "split" => &["numerator", "denominator"],
+            "stock_dividend" => &["shares_per_share"],
+            _ => &[],
+        };
+        for (name, present) in [
+            ("amount_per_share", self.amount_per_share.is_some()),
+            ("numerator", self.numerator.is_some()),
+            ("denominator", self.denominator.is_some()),
+            ("shares_per_share", self.shares_per_share.is_some()),
+        ] {
+            if present && !allowed.contains(&name) {
+                return Err(crate::Error::Invalid(format!(
+                    "corp_actions.{name} does not apply to type `{}`",
+                    self.kind
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1372,6 +1410,80 @@ mod tests {
     fn rejects_invalid_decimal() {
         let value = DecimalValue::String("ten".into());
         assert!(value.parse("fee_bps").is_err());
+    }
+
+    #[test]
+    fn corp_action_rows_parse_for_every_type() {
+        let config = BacktestConfig::load_toml_text(
+            r#"
+            [[corp_actions]]
+            id = "div-1"
+            instrument = "test:EXAMPLE"
+            ex_date = "2024-03-15"
+            type = "cash_dividend"
+            amount_per_share = "0.25"
+
+            [[corp_actions]]
+            id = "split-1"
+            instrument = "test:EXAMPLE"
+            ex_date = "2024-06-01"
+            type = "split"
+            numerator = "2"
+            denominator = "1"
+
+            [[corp_actions]]
+            id = "special-1"
+            instrument = "test:EXAMPLE"
+            ex_date = "2024-07-01"
+            type = "special_cash"
+            amount_per_share = "1.50"
+
+            [[corp_actions]]
+            id = "stockdiv-1"
+            instrument = "test:EXAMPLE"
+            ex_date = "2024-08-01"
+            type = "stock_dividend"
+            shares_per_share = "0.1"
+            "#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.corp_actions.len(), 4);
+        assert!(matches!(
+            config.corp_actions[1].kind,
+            CorpActionKind::Split { .. }
+        ));
+    }
+
+    #[test]
+    fn corp_action_rejects_missing_payload_and_foreign_fields() {
+        let missing = BacktestConfig::load_toml_text(
+            "[[corp_actions]]\nid = \"x\"\ninstrument = \"test:EXAMPLE\"\n\
+             ex_date = \"2024-03-15\"\ntype = \"split\"\nnumerator = \"2\"\n",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(missing.contains("denominator"), "{missing}");
+
+        let foreign = BacktestConfig::load_toml_text(
+            "[[corp_actions]]\nid = \"x\"\ninstrument = \"test:EXAMPLE\"\n\
+             ex_date = \"2024-03-15\"\ntype = \"split\"\nnumerator = \"2\"\n\
+             denominator = \"1\"\namount_per_share = \"0.25\"\n",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(foreign.contains("amount_per_share"), "{foreign}");
+
+        let unknown_type = BacktestConfig::load_toml_text(
+            "[[corp_actions]]\nid = \"x\"\ninstrument = \"test:EXAMPLE\"\n\
+             ex_date = \"2024-03-15\"\ntype = \"merger\"\n",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(unknown_type.contains("merger"), "{unknown_type}");
     }
 
     #[test]

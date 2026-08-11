@@ -149,9 +149,6 @@ slow_window = 20
 # metrics = true
 
 # Corporate actions (typed rows; applied on the ex-date during replay).
-# KNOWN GAP: the TOML form below currently fails to parse ("unknown field `type`",
-# a serde deny_unknown_fields+flatten conflict — see ENGINE_FLAWS.md); configure
-# corp actions through the Rust `BacktestConfig::corp_actions` API until it is fixed.
 # [[corp_actions]]
 # id = "div-2024-03"
 # instrument = "test:EXAMPLE"

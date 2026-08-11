@@ -45,6 +45,13 @@ pub fn build_sweep_jobs(
             let mut table = base.clone();
             for (key, value) in &row.overrides {
                 table.insert(key.clone(), value.clone());
+                // A scalar override must WIN over a `[backtest]`-scoped copy of the same
+                // key; leaving both would trip the engine's dual-scope conflict error.
+                if !value.is_table() {
+                    if let Some(toml::Value::Table(backtest)) = table.get_mut("backtest") {
+                        backtest.remove(key);
+                    }
+                }
             }
             if let Some(data_path) = locked_data_path {
                 // Locked training slice overrides any data path from base/sweep.
@@ -84,4 +91,27 @@ fn ensure_backtest_data(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scalar_override_wins_over_backtest_scoped_key() {
+        let base: toml::Table = toml::from_str(
+            r#"
+            [backtest]
+            data = "ignored.csv"
+            fee_bps = "10"
+            "#,
+        )
+        .unwrap();
+        let rows = vec![SweepRow {
+            name: "fast".into(),
+            overrides: toml::from_str(r#"fee_bps = "5""#).unwrap(),
+        }];
+        let jobs = build_sweep_jobs(&base, None, &rows, None).expect("no dual-scope conflict");
+        assert_eq!(jobs[0].config.fee_bps, rust_decimal::Decimal::from(5));
+    }
 }
