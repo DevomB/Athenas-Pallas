@@ -130,6 +130,21 @@ fn value_option_row(
     inputs: &ResolvedInputs,
     ts: OffsetDateTime,
 ) -> Result<crate::analytics::OptionValuation, String> {
+    value_option_row_shifted(state, meta, config, inputs, ts, 1.0, 0.0)
+}
+
+/// [`value_option_row`] with a shifted underlying mark (`x spot_mult`) and volatility
+/// (`+ vol_shift`) — the stress-scenario entry point, sharing one valuation path so the
+/// report and the stress numbers can never disagree on the model.
+pub(crate) fn value_option_row_shifted(
+    state: &GlobalState,
+    meta: &InstrumentMeta,
+    config: &AnalyticsConfig,
+    inputs: &ResolvedInputs,
+    ts: OffsetDateTime,
+    spot_mult: f64,
+    vol_shift: f64,
+) -> Result<crate::analytics::OptionValuation, String> {
     let kind = meta.option_kind.ok_or("missing option_kind")?;
     let exercise_style = meta
         .option_exercise_style
@@ -162,12 +177,12 @@ fn value_option_row(
             underlying_meta.asset_class,
             AssetClass::Future | AssetClass::Perpetual
         ),
-        underlying_mark,
+        underlying_mark: underlying_mark * spot_mult,
         strike,
         t_years,
         rate: inputs.market.rate.value,
         div_yield: inputs.market.div_yield.value,
-        vol: inputs.vol.value,
+        vol: inputs.vol.value + vol_shift,
         crr_steps: config.crr_steps,
     })
     .map_err(|error| error.to_string())

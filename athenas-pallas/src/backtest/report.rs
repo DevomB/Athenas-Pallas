@@ -17,10 +17,12 @@ use crate::events::{ClientOrderId, EquityPoint, OrderId, OrderType, Side, Strate
 use crate::events::{FillRecord, OrderIntent, RejectionRecord};
 use crate::instrument::{InstrumentId, RollLedger};
 use crate::metrics::{
-    per_strategy_pnl, summarize_with_fills_and_rf, OptionAnalyticsFailure, OptionAnalyticsRow,
-    PerformanceSummary, RollingMetrics, StrategyPnlRow,
+    per_strategy_pnl, summarize_with_fills_and_rf, ExposureMetrics, GreeksExposure,
+    OptionAnalyticsFailure, OptionAnalyticsRow, PerformanceSummary, RollingMetrics, StrategyPnlRow,
+    StressScenarioResult,
 };
-use crate::state::{BorrowEvent, CashFlowRecord, GlobalState};
+use crate::state::options::RecognizedStructure;
+use crate::state::{BorrowEvent, CashFlowRecord, GlobalState, LiquidationRecord};
 
 /// Effective run settings serialized with every report.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -86,6 +88,9 @@ pub struct BacktestParameters {
     /// `perp_funding -> constant_1bp_8h`. Emitted only when non-empty.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub economic_models: std::collections::BTreeMap<String, String>,
+    /// Projected gross-exposure cap, recorded when configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_gross_exposure: Option<String>,
 }
 
 impl BacktestParameters {
@@ -155,6 +160,7 @@ impl BacktestParameters {
                 .then(|| cfg.economics.name().to_owned()),
             // Filled by the runner from the models observed during the run.
             economic_models: std::collections::BTreeMap::new(),
+            max_gross_exposure: cfg.risk.max_gross_exposure.map(|value| value.to_string()),
         }
     }
 }
@@ -278,6 +284,31 @@ pub struct ShortSellingReport {
     pub borrow_events: Vec<BorrowEvent>,
 }
 
+/// Portfolio risk section (present when `[risk] report = true` or stress scenarios are
+/// configured). Every cash number is in `currency`; sub-blocks are skip-if-none so the
+/// section keeps a stable shape.
+#[derive(Clone, Debug, Serialize)]
+pub struct RiskReport {
+    /// Declared currency of every number in this section.
+    pub currency: String,
+    /// Latest exposure/margin sample (omitted when the tracker is off or never sampled).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last: Option<ExposureMetrics>,
+    /// Per-metric running maxima across all samples.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak: Option<ExposureMetrics>,
+    /// Per-underlying greek exposure, or the exact reason it is unavailable (present only
+    /// when option rows are registered).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub greeks: Option<GreeksExposure>,
+    /// Covered/secured/vertical structures recognized by the collateral classification.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub defined_risk_structures: Vec<RecognizedStructure>,
+    /// Finish-time stress scenario results (`[[risk.stress]]` order).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stress: Vec<StressScenarioResult>,
+}
+
 pub(crate) struct ReportDetails {
     pub parameters: BacktestParameters,
     pub data: DataMetadata,
@@ -298,6 +329,8 @@ pub(crate) struct ReportDetails {
     pub short_selling: Option<ShortSellingReport>,
     pub options: Option<OptionsReport>,
     pub analytics: Option<AnalyticsReport>,
+    pub risk: Option<RiskReport>,
+    pub liquidations: Vec<LiquidationRecord>,
 }
 
 /// JSON-serializable run output.
@@ -378,6 +411,21 @@ pub struct BacktestReport {
     /// option rows are registered; theoretical values are reporting-only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub analytics: Option<AnalyticsReport>,
+    /// Portfolio risk section (omitted unless `[risk] report = true` or stress scenarios
+    /// are configured — default report shapes stay byte-stable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<RiskReport>,
+    /// Forced liquidations across every path, oldest first (omitted when none occurred).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub liquidations: Vec<LiquidationRecord>,
+    /// Peak-to-trough duration of the max drawdown in days (emitted only when
+    /// `[risk] report = true`; see CHANGELOG for the report-shape rationale).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_drawdown_duration_days: Option<f64>,
+    /// Trough-to-recovery duration of the max drawdown in days (`None` while unrecovered;
+    /// emitted only when `[risk] report = true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_drawdown_recovery_days: Option<f64>,
     /// Per-run reproducibility capsule (config + input/report hashes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reproducibility: Option<ReproducibilityCapsule>,
@@ -422,6 +470,10 @@ pub(crate) fn report_from_summary(
         short_selling: details.short_selling,
         options: details.options,
         analytics: details.analytics,
+        risk: details.risk,
+        liquidations: details.liquidations,
+        max_drawdown_duration_days: None,
+        max_drawdown_recovery_days: None,
         reproducibility: None,
     }
 }
@@ -458,6 +510,13 @@ pub(crate) fn finalize_report(
     let mut report = report_from_summary(summary, started.elapsed().as_millis() as u64, details);
     if report.max_drawdown == 0.0 {
         report.max_drawdown = metrics.max_drawdown();
+    }
+    // Drawdown duration/recovery are gated behind the risk report so default report
+    // shapes (and the golden fixtures hashed into reproducibility capsules) stay
+    // byte-stable; the streaming tracker computes them either way.
+    if cfg.risk.report {
+        report.max_drawdown_duration_days = metrics.max_drawdown_duration_days();
+        report.max_drawdown_recovery_days = metrics.max_drawdown_recovery_days();
     }
     report.reproducibility = Some(ReproducibilityCapsule::from_run(cfg, &report));
     report

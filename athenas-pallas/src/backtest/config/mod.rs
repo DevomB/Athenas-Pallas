@@ -304,6 +304,60 @@ pub fn parse_day_expiry(s: &str) -> Result<DayExpiryMode, String> {
     DayExpiryMode::parse(s)
 }
 
+/// `[risk]` run policies: portfolio risk reporting, the gross-exposure cap, and
+/// finish-time stress scenarios.
+#[derive(Clone, Debug, Default)]
+pub struct RiskSettings {
+    /// Emit the streaming `risk` report section (`[risk] report = true`, CLI
+    /// `--risk-report`). DEFAULT FALSE so default report shapes stay byte-stable.
+    pub report: bool,
+    /// Reject intents whose projected gross exposure — positions plus working orders plus
+    /// the intent — exceeds this (reporting-currency units; multi-quote registries must
+    /// name a `reporting_currency`).
+    pub max_gross_exposure: Option<Decimal>,
+    /// Deterministic finish-time stress scenarios (`[[risk.stress]]`).
+    pub stress: Vec<crate::metrics::StressScenario>,
+}
+
+/// Fail-closed `[risk]` validation: positive cap, named unique scenarios, spot shifts that
+/// cannot produce negative prices, finite vol shifts.
+pub fn validate_risk_settings(config: &BacktestConfig) -> crate::Result<()> {
+    let invalid = |message: String| Err(crate::Error::Invalid(message));
+    if let Some(limit) = config.risk.max_gross_exposure {
+        if limit <= Decimal::ZERO {
+            return invalid("risk.max_gross_exposure must be positive".into());
+        }
+    }
+    let mut names = std::collections::HashSet::new();
+    for scenario in &config.risk.stress {
+        if scenario.name.trim().is_empty() {
+            return invalid("risk.stress: every scenario requires a non-empty name".into());
+        }
+        if !names.insert(scenario.name.as_str()) {
+            return invalid(format!(
+                "risk.stress: duplicate scenario name `{}`",
+                scenario.name
+            ));
+        }
+        if scenario.spot_shift_pct < Decimal::from(-100i64) {
+            return invalid(format!(
+                "risk.stress `{}`: spot_shift_pct must be >= -100 (prices cannot go negative)",
+                scenario.name
+            ));
+        }
+        if scenario
+            .vol_shift_abs
+            .is_some_and(|shift| !shift.is_finite())
+        {
+            return invalid(format!(
+                "risk.stress `{}`: vol_shift_abs must be finite",
+                scenario.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Optional progress callback for CLI/integration consumers (`bar N` messages).
 pub type ProgressHook = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -395,6 +449,9 @@ pub struct BacktestConfig {
     pub futures_variation_margin: Option<VariationMarginModel>,
     /// `[fx.financing]` daily FX financing sources (absent = no financing).
     pub fx_financing: Option<FxFinancingSources>,
+    /// `[risk]` policies: risk report section (default off), gross-exposure cap, stress
+    /// scenarios.
+    pub risk: RiskSettings,
 }
 
 impl std::fmt::Debug for BacktestConfig {
@@ -459,6 +516,7 @@ impl Default for BacktestConfig {
             instrument_economics: InstrumentEconomics::default(),
             futures_variation_margin: None,
             fx_financing: None,
+            risk: RiskSettings::default(),
         }
     }
 }

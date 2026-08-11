@@ -4,6 +4,43 @@
 
 ### Added
 
+- Portfolio accounting and risk reporting. `[risk] report = true` (CLI `--risk-report`;
+  DEFAULT FALSE so default report shapes stay byte-stable) turns on a streaming
+  `ExposureTracker` sampled at every equity-record point (RollingMetrics pattern: running
+  LAST + per-metric MAX, constant memory, zero cost when off) and emits a skip-if-none
+  `risk` report section `{ currency, last, peak }` with gross/net exposure, leverage,
+  concentration, working-order exposure (`|remaining x limit-or-mark x multiplier|` over
+  open orders), initial/maintenance margin, restricted collateral, and collateral
+  utilization — EVERY number in ONE declared currency (multi-quote registries require
+  `reporting_currency` and convert at current FX mids, fail-closed on unbound pairs).
+  Margin numbers reuse the engine's named models (futures/perp `margin_required` /
+  `maintenance_margin`, equity-short `reg_t_simple`, short-option
+  `premium_plus_pct_underlying` via the shared collateral classification — never a
+  re-derivation). When `[analytics]` is enabled and valid, the section adds per-underlying
+  position-weighted delta/gamma/vega sums (`greeks: { status: "ok", per_underlying }`;
+  otherwise `status: "unavailable"` with the exact analytics failure), plus
+  `defined_risk_structures` reported straight from the P3 collateral classification
+  (vertical / covered_call / cash_secured_put with qty, max_loss, and margin relief vs the
+  naked requirement). `[[risk.stress]] { name, spot_shift_pct, vol_shift_abs? }` runs
+  deterministic FINISH-TIME revaluation of the final portfolio: linear rows at the shifted
+  mid, option rows through the P4 models when analytics is enabled+valid (vol shift
+  applies) else at intrinsic under the shifted spot with `intrinsic_only` noted per row —
+  reported as `{ name, pnl, equity_after, model_notes }`. Every forced-liquidation path
+  (derivative `mid_price_liquidation`, equity-short `short_liquidation`, short-option
+  `short_option_liquidation`; futures expiry is scheduled settlement, NOT a liquidation)
+  now appends a unified `LiquidationRecord { ts, instrument, qty, price, shortfall, fee,
+  model }` on `GlobalState` and the report gains a skip-if-empty `liquidations` section.
+  New `MaxGrossExposure` risk check (`[risk] max_gross_exposure`, reporting-currency
+  units): at intent time, projected gross exposure INCLUDING working orders and the intent
+  rejects on breach (engine-sourced closes bypass), sharing the tracker's exposure
+  arithmetic so gate and report always agree. `RollingMetrics` now tracks the max-drawdown
+  episode (peak/trough/recovery timestamps; ties keep the FIRST deepest episode, recovery
+  = first sample at-or-above the episode peak): `max_drawdown_duration_days` and
+  `max_drawdown_recovery_days` are computed on every run but EMITTED only when
+  `[risk] report = true` — golden report stability is worth more than two always-on
+  fields, so default shapes stay byte-identical (`RollingMetrics::record` now takes the
+  sample timestamp). The active risk section records
+  `parameters.economic_models.risk_currency` naming its currency.
 - Strict economics mode plus derivative economics hardening: historical perp funding,
   maintenance tiers, liquidation fees, dated-futures expiry settlement, opt-in daily
   variation margin, and opt-in FX financing. Top-level `economics = "permissive" | "strict"`

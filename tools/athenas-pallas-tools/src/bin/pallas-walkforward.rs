@@ -886,6 +886,10 @@ mod tests {
             short_selling: None,
             options: None,
             analytics: None,
+            risk: None,
+            liquidations: Vec::new(),
+            max_drawdown_duration_days: None,
+            max_drawdown_recovery_days: None,
             reproducibility: None,
         }
     }

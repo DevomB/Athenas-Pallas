@@ -37,6 +37,52 @@ struct FileConfig {
     economics: Option<String>,
     futures: Option<FuturesFileConfig>,
     fx: Option<FxFileConfig>,
+    risk: Option<RiskFileConfig>,
+}
+
+/// `[risk]` table: risk report toggle, gross-exposure cap, stress scenarios.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RiskFileConfig {
+    /// Emit the streaming `risk` report section (default false for shape stability).
+    report: Option<bool>,
+    /// Projected gross-exposure cap in reporting-currency units.
+    max_gross_exposure: Option<DecimalValue>,
+    /// `[[risk.stress]]` scenario rows.
+    stress: Option<Vec<StressScenarioConfig>>,
+}
+
+/// One `[[risk.stress]]` row.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StressScenarioConfig {
+    name: String,
+    spot_shift_pct: DecimalValue,
+    vol_shift_abs: Option<f64>,
+}
+
+impl RiskFileConfig {
+    fn apply(self, config: &mut BacktestConfig) -> crate::Result<()> {
+        if let Some(value) = self.report {
+            config.risk.report = value;
+        }
+        if let Some(value) = self.max_gross_exposure {
+            config.risk.max_gross_exposure = Some(value.positive("risk.max_gross_exposure")?);
+        }
+        if let Some(rows) = self.stress {
+            config.risk.stress = rows
+                .into_iter()
+                .map(|row| {
+                    Ok(crate::metrics::StressScenario {
+                        spot_shift_pct: row.spot_shift_pct.parse("risk.stress.spot_shift_pct")?,
+                        vol_shift_abs: row.vol_shift_abs,
+                        name: row.name,
+                    })
+                })
+                .collect::<crate::Result<_>>()?;
+        }
+        super::validate_risk_settings(config)
+    }
 }
 
 /// `[futures]` table: run-level dated-futures policies.
@@ -907,6 +953,9 @@ impl FileConfig {
             if let Some(financing) = fx.financing {
                 config.fx_financing = Some(financing.parse(base_dir)?);
             }
+        }
+        if let Some(risk) = self.risk {
+            risk.apply(config)?;
         }
         Ok(())
     }

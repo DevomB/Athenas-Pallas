@@ -4,6 +4,7 @@ mod ledger;
 pub mod options_analytics;
 mod performance;
 mod positions;
+pub mod risk;
 
 pub use ledger::{per_strategy_pnl, trade_ledger_from_fills, StrategyPnlRow, TradeLedger};
 pub use options_analytics::{
@@ -12,6 +13,11 @@ pub use options_analytics::{
 };
 pub use performance::{summarize, summarize_with_fills_and_rf, PerformanceSummary, RollingMetrics};
 pub use positions::{strategy_position_report, StrategyPositionRow};
+pub use risk::{
+    defined_risk_structures, greeks_exposure, position_exposures_in, stress_scenarios,
+    working_order_exposure_in, ExposureMetrics, ExposureTracker, GreeksExposure, PositionExposures,
+    StressScenario, StressScenarioResult, UnderlyingGreeks,
+};
 
 #[cfg(test)]
 mod tests {

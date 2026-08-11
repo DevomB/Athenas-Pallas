@@ -107,6 +107,11 @@ struct Args {
     analytics: bool,
     #[arg(
         long,
+        help = "Emit the streaming portfolio risk report section (off by default for report-shape stability); stress scenarios and the gross-exposure cap come from [risk] in --config TOML"
+    )]
+    risk_report: bool,
+    #[arg(
+        long,
         help = "Economics mode: permissive (default; derived defaults allowed and named in the report) or strict (any derived economic default is a config error)"
     )]
     economics: Option<String>,
@@ -298,6 +303,9 @@ fn apply_cli_toggles(args: &Args, cfg: &mut BacktestConfig) {
     }
     if args.analytics {
         cfg.analytics.enabled = true;
+    }
+    if args.risk_report {
+        cfg.risk.report = true;
     }
     if args.verbose {
         cfg.verbose = true;

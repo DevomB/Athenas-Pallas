@@ -26,6 +26,9 @@ pub fn default_perp_funding_rate_8h() -> Decimal {
 /// Simulation model stamped on fill-log rows written by margin liquidation.
 pub const MARGIN_LIQUIDATION_SIMULATION_MODEL: &str = "margin_liquidation";
 
+/// Pricing model for derivative forced liquidation: the position closes at the current mid.
+pub const MID_PRICE_LIQUIDATION_MODEL: &str = "mid_price_liquidation";
+
 /// Simulation model stamped on fill-log rows written by equity-short maintenance liquidation.
 pub const SHORT_LIQUIDATION_SIMULATION_MODEL: &str = "short_liquidation";
 
@@ -76,8 +79,8 @@ pub fn apply_bar_lifecycle_with_economics(
             continue;
         };
         let position = state.positions.get(ix).copied().unwrap_or(Decimal::ZERO);
-        if should_liquidate(state, ix, &meta, mid, position) {
-            liquidate_position(state, ts, ix, &meta, mid);
+        if let Some(shortfall) = liquidation_shortfall(state, ix, &meta, mid, position) {
+            liquidate_position(state, ts, ix, &meta, mid, shortfall);
             continue;
         }
         apply_scheduled_cash_flow(state, ts, ix, &meta, mid, position, economics)?;
@@ -215,10 +218,10 @@ fn liquidate_short_maintenance(
                 worst = Some((ix.0, shortfall));
             }
         }
-        let Some((ix, _)) = worst else {
+        let Some((ix, shortfall)) = worst else {
             break;
         };
-        force_cover_short(state, ts, ix);
+        force_cover_short(state, ts, ix, shortfall);
     }
 }
 
@@ -226,7 +229,7 @@ fn liquidate_short_maintenance(
 /// synthesized Buy fill (`short_liquidation`) plus the matching base/quote balance deltas,
 /// so positions, balances, blotter, and the borrow ledger all update through
 /// [`GlobalState::apply_account`].
-fn force_cover_short(state: &mut GlobalState, ts: OffsetDateTime, ix: usize) {
+fn force_cover_short(state: &mut GlobalState, ts: OffsetDateTime, ix: usize, shortfall: Decimal) {
     let Some(meta) = state
         .registry
         .meta(crate::state::InstrumentIndex(ix))
@@ -242,6 +245,15 @@ fn force_cover_short(state: &mut GlobalState, ts: OffsetDateTime, ix: usize) {
         return;
     }
     let instrument = row_id(state, ix);
+    state.liquidations.push(crate::state::LiquidationRecord {
+        ts,
+        instrument: instrument.clone(),
+        qty: -qty,
+        price: mid,
+        shortfall,
+        fee: Decimal::ZERO,
+        model: SHORT_LIQUIDATION_SIMULATION_MODEL,
+    });
     state.last_event_ts.get_or_insert(ts);
     // Synthetic id derives deterministically from the post-increment fill counter,
     // mirroring `close_settled_row`.
@@ -266,28 +278,28 @@ fn force_cover_short(state: &mut GlobalState, ts: OffsetDateTime, ix: usize) {
     state.apply_balance_delta(&meta.quote, -(mid * qty));
 }
 
-fn should_liquidate(
+/// Maintenance shortfall (`required - equity`) when the row must liquidate, else `None`.
+fn liquidation_shortfall(
     state: &mut GlobalState,
     ix: usize,
     meta: &InstrumentMeta,
     mid: Decimal,
     position: Decimal,
-) -> bool {
+) -> Option<Decimal> {
     if !matches!(meta.asset_class, AssetClass::Future | AssetClass::Perpetual)
         || position.is_zero()
         || meta
             .margin_initial_rate
             .is_none_or(|rate| rate >= Decimal::ONE)
     {
-        return false;
+        return None;
     }
     let maintenance = maintenance_margin(meta, mid, position);
     // Name the maintenance model at its point of use (tiers, explicit rate, or the
     // derived half-initial fallback).
     state.record_economic_model("maintenance_margin", maintenance.model);
-    state
-        .mark_to_market_equity_ix(ix)
-        .is_some_and(|equity| equity < maintenance.required)
+    let equity = state.mark_to_market_equity_ix(ix)?;
+    (equity < maintenance.required).then(|| maintenance.required - equity)
 }
 
 fn apply_scheduled_cash_flow(
@@ -456,6 +468,7 @@ fn liquidate_position(
     ix: usize,
     meta: &InstrumentMeta,
     mid: Decimal,
+    shortfall: Decimal,
 ) {
     let position = state.positions[ix];
     let entry = state.average_entry_price[ix].unwrap_or(mid);
@@ -469,22 +482,33 @@ fn liquidate_position(
             instrument: Some(instrument.clone()),
             asset: meta.quote.clone(),
             amount: realized,
-            model: "mid_price_liquidation",
+            model: MID_PRICE_LIQUIDATION_MODEL,
         });
     }
+    let mut charged_fee = Decimal::ZERO;
     if let Some(fee_bps) = meta.liquidation_fee_bps {
         let fee = mid * position.abs() * mult * fee_bps / Decimal::from(10_000u64);
         if !fee.is_zero() {
+            charged_fee = fee;
             state.apply_cash_flow(CashFlowRecord {
                 ts,
                 kind: CashFlowKind::LiquidationFee,
-                instrument: Some(instrument),
+                instrument: Some(instrument.clone()),
                 asset: meta.quote.clone(),
                 amount: -fee,
                 model: LIQUIDATION_FEE_MODEL,
             });
         }
     }
+    state.liquidations.push(crate::state::LiquidationRecord {
+        ts,
+        instrument,
+        qty: position,
+        price: mid,
+        shortfall,
+        fee: charged_fee,
+        model: MID_PRICE_LIQUIDATION_MODEL,
+    });
     state.close_settled_quantity(
         ts,
         ix,

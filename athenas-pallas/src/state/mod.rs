@@ -24,6 +24,34 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use time::{Date, OffsetDateTime};
 
+/// One forced liquidation, recorded by every forced-liquidation path (derivative
+/// mid-price, equity-short maintenance, short-option maintenance) into
+/// [`GlobalState::liquidations`]. Futures-expiry settlement is scheduled contract
+/// mechanics, not a liquidation, and is deliberately excluded.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct LiquidationRecord {
+    /// Replay time the forced close was applied.
+    #[serde(with = "time::serde::rfc3339")]
+    pub ts: OffsetDateTime,
+    /// Instrument force-closed.
+    pub instrument: InstrumentId,
+    /// Signed position closed (negative = a short was bought back).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    /// Mark the close executed at.
+    #[serde(with = "rust_decimal::serde::str")]
+    pub price: Decimal,
+    /// Margin/collateral shortfall that triggered the liquidation (quote units of the
+    /// instrument, positive).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub shortfall: Decimal,
+    /// Liquidation penalty charged (zero when no fee model is configured).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub fee: Decimal,
+    /// Named model of the path that forced the close.
+    pub model: &'static str,
+}
+
 /// Central view updated serially by the engine.
 #[derive(Clone, Debug)]
 pub struct GlobalState {
@@ -73,6 +101,9 @@ pub struct GlobalState {
     pub fill_log: Vec<FillRecord>,
     /// Rejected order requests retained for strategy feedback and reporting.
     pub rejection_log: Vec<RejectionRecord>,
+    /// Forced liquidations across every path (derivative, equity short, short option),
+    /// oldest first (reported under the skip-if-empty `liquidations` section).
+    pub liquidations: Vec<LiquidationRecord>,
     /// Append-only ledger of non-fill cash movements (funding, coupons, settlements, ...).
     pub cash_flows: CashFlowLedger,
     /// Equity short-borrow side-ledger (inert unless the short-selling policy is active).
@@ -117,6 +148,7 @@ impl GlobalState {
             last_event_ts: None,
             fill_log: Vec::new(),
             rejection_log: Vec::new(),
+            liquidations: Vec::new(),
             cash_flows: CashFlowLedger::default(),
             short: ShortLedger::new(n),
             options: OptionLedger::default(),

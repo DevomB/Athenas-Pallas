@@ -214,12 +214,92 @@ impl RiskCheck for ShortMarginCheck {
     }
 }
 
+/// Cap projected gross exposure — current positions plus working orders plus the intent —
+/// in ONE declared currency.
+///
+/// The exposure arithmetic is shared with the report's exposure tracker
+/// ([`crate::metrics::position_exposures_in`] / [`crate::metrics::working_order_exposure_in`])
+/// so the gate and the `risk` section agree on every number: `|position x mid x
+/// multiplier|` per row and `|remaining x limit-or-mark x multiplier|` per open order,
+/// converted at current FX mids (fail-closed on an unbindable non-zero amount). Rows and
+/// orders without any mark contribute zero (they cannot be valued yet); the INTENT itself
+/// fails closed without a reference price. The projection is conservatively additive: the
+/// intent's own notional always adds, even when its fill would reduce the position —
+/// engine-sourced closes ([`crate::events::OrderIntentSource`] operational bypasses) skip
+/// the gate.
+#[derive(Clone, Debug)]
+pub struct MaxGrossExposure {
+    /// Maximum projected gross exposure in `currency` units.
+    pub limit: Decimal,
+    /// Declared currency every exposure converts into.
+    pub currency: Asset,
+    /// FX conversions bound from registered forex rows.
+    pub fx: crate::state::FxTable,
+}
+
+impl RiskCheck for MaxGrossExposure {
+    fn check(&self, state: &GlobalState, intent: &OrderIntent) -> Result<()> {
+        if intent.source.bypasses_operational_gates() {
+            return Ok(());
+        }
+        let named = |error: crate::Error| {
+            crate::events::Error::RiskRejected(format!("max gross exposure: {error}"))
+        };
+        let positions = crate::metrics::position_exposures_in(state, &self.currency, &self.fx)
+            .map_err(named)?
+            .gross;
+        let working = crate::metrics::working_order_exposure_in(state, &self.currency, &self.fx)
+            .map_err(named)?;
+        let Some(price) = intent
+            .price
+            .or_else(|| state.mid_or_last(&intent.instrument))
+        else {
+            return Err(crate::events::Error::RiskRejected(format!(
+                "max gross exposure: no reference price for {}",
+                intent.instrument
+            )));
+        };
+        let meta = state.registry.meta_by_id(&intent.instrument);
+        let multiplier = meta
+            .and_then(|meta| match meta.asset_class {
+                crate::instrument::AssetClass::Future
+                | crate::instrument::AssetClass::Perpetual
+                | crate::instrument::AssetClass::Option => meta.contract_multiplier,
+                _ => None,
+            })
+            .unwrap_or(Decimal::ONE);
+        let intent_notional = (intent.qty * price * multiplier).abs();
+        let intent_exposure = match meta {
+            Some(meta) if meta.quote != self.currency => self
+                .fx
+                .rate(state, &meta.quote, &self.currency)
+                .map(|rate| intent_notional * rate)
+                .ok_or_else(|| {
+                    crate::events::Error::RiskRejected(format!(
+                        "max gross exposure: no FX rate for {}->{}",
+                        meta.quote, self.currency
+                    ))
+                })?,
+            _ => intent_notional,
+        };
+        let projected = positions + working + intent_exposure;
+        if projected > self.limit {
+            return Err(crate::events::Error::RiskRejected(format!(
+                "projected gross exposure {projected} {} exceeds max {} (positions {positions}, working {working}, intent {intent_exposure})",
+                self.currency, self.limit
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Ordered risk checks shared by replay and backtest execution.
 #[derive(Clone)]
 pub struct RiskEngine {
     checks: std::sync::Arc<Vec<Box<dyn RiskCheck + Send + Sync>>>,
     max_positions: Vec<MaxPositionSize>,
     max_daily_loss: Option<MaxDailyLossQuote>,
+    max_gross_exposure: Option<MaxGrossExposure>,
     multi_leg: crate::execution::MultiLegPolicy,
 }
 
@@ -240,6 +320,7 @@ impl RiskEngine {
             checks: std::sync::Arc::new(checks),
             max_positions: Vec::new(),
             max_daily_loss: None,
+            max_gross_exposure: None,
             multi_leg: crate::execution::MultiLegPolicy::default(),
         }
     }
@@ -253,6 +334,12 @@ impl RiskEngine {
     /// Attach max daily loss in quote units.
     pub fn with_max_daily_loss(mut self, rule: MaxDailyLossQuote) -> Self {
         self.max_daily_loss = Some(rule);
+        self
+    }
+
+    /// Attach the projected gross-exposure cap (reporting-currency units).
+    pub fn with_max_gross_exposure(mut self, rule: MaxGrossExposure) -> Self {
+        self.max_gross_exposure = Some(rule);
         self
     }
 
@@ -314,6 +401,9 @@ impl RiskEngine {
             rule.check(state, intent)?;
         }
         if let Some(rule) = &self.max_daily_loss {
+            rule.check(state, intent)?;
+        }
+        if let Some(rule) = &self.max_gross_exposure {
             rule.check(state, intent)?;
         }
         Ok(())

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use super::config::{
     instrument_meta_from_config, instrument_metas, validate_instruments,
-    validate_reporting_currency, BacktestConfig, DataFormat, DayExpiryMode,
+    validate_reporting_currency, validate_risk_settings, BacktestConfig, DataFormat, DayExpiryMode,
 };
 use super::corp_actions::{CorpActionKind, CorpActionLedger};
 use super::economics::EconomicsRuntime;
@@ -18,12 +18,13 @@ use super::lifecycle::{
 use super::merge::merge_sources_iter;
 use super::report::{
     finalize_report, report_costs, report_data, report_final_positions, report_pending_orders,
-    AnalyticsReport, BacktestParameters, BacktestReport, OptionsReport, ReportDetails,
+    AnalyticsReport, BacktestParameters, BacktestReport, OptionsReport, ReportDetails, RiskReport,
     ShortSellingReport,
 };
 use super::source_loader::{load_all_sources, load_source, resolve_format};
 use crate::engine::risk::{
-    MaxDailyLossQuote, MaxPositionSize, PauseCheck, ReduceOnlyCheck, RiskEngine, ShortMarginCheck,
+    MaxDailyLossQuote, MaxGrossExposure, MaxPositionSize, PauseCheck, ReduceOnlyCheck, RiskEngine,
+    ShortMarginCheck,
 };
 use crate::engine::{
     collect_replay_bar_intents_sync, collect_replay_event_intents_sync, dispatch_replay_sync,
@@ -40,7 +41,9 @@ use crate::instrument::Asset;
 use crate::instrument::{
     apply_due_rolls, DatedFuturesRollPolicy, ExchangeId, InstrumentId, RollLedger, Symbol,
 };
-use crate::metrics::RollingMetrics;
+use crate::metrics::{
+    defined_risk_structures, greeks_exposure, stress_scenarios, ExposureTracker, RollingMetrics,
+};
 use crate::series::bar::{default_tick_size, BarSeries, BarSeriesSource};
 use crate::series::interval::periods_per_year_from_interval_for_class;
 use crate::state::{FxTable, GlobalState, InstrumentRegistry};
@@ -121,7 +124,8 @@ impl BacktestRunner {
         }
         run.finish_strategy(strategy)?;
         let analytics = run.analytics_report()?;
-        Ok(run.finish(strategy.diagnostics(), analytics))
+        let risk = run.risk_report(analytics.as_ref())?;
+        Ok(run.finish(strategy.diagnostics(), analytics, risk))
     }
 }
 
@@ -160,6 +164,13 @@ struct ReplayRun<'a> {
     rolls_applied_through: usize,
     /// `Some` only for multi-quote registries: reporting currency plus the bound FX table.
     reporting_fx: Option<(Asset, FxTable)>,
+    /// Risk-section currency plus FX table, resolved when any `[risk]` feature is active.
+    risk_fx: Option<(Asset, FxTable)>,
+    /// Streaming exposure tracker (`[risk] report = true` only; zero cost when off).
+    exposure: Option<ExposureTracker>,
+    /// True when tracker equity must fold across quotes itself (multi-quote registry whose
+    /// equity samples come from the single-instrument primary-row path).
+    risk_equity_needs_fold: bool,
     /// Loaded economics sources plus the daily settlement clocks.
     economics: EconomicsRuntime,
 }
@@ -187,20 +198,15 @@ impl<'a> ReplayRun<'a> {
         }
         let multi_instrument = cfg.extra_instruments.iter().any(|e| e.data_path.is_some());
         let reporting_fx = resolve_reporting_fx(cfg, &state.registry, multi_instrument)?;
-        let risk = configure_risk(cfg, &meta, &mut state);
+        let risk = configure_risk(cfg, &meta, &mut state)?;
+        let risk_runtime = RiskRuntime::resolve(cfg, &state.registry, reporting_fx.is_some())?;
         let format = resolve_format(&cfg.data_path, cfg.data_format)?;
         let series = load_bar_series(cfg, format)?;
         let periods_per_year = resolve_periods_per_year(cfg, series.as_ref());
         let capacity = series.as_ref().map_or(1, BarSeries::len);
         let mut corp_actions = CorpActionLedger::new();
         corp_actions.schedule(cfg.corp_actions.iter().cloned());
-        validate_order_policies(cfg)?;
-        validate_roll_policy(cfg, &state)?;
-        // Analytics fails closed before replay: a missing sourced input (e.g. no
-        // `analytics.rate`) is a named config error, never a defaulted number.
-        cfg.analytics
-            .validate()
-            .map_err(|error| crate::Error::Invalid(format!("analytics: {error}")))?;
+        validate_run_policies(cfg, &state)?;
         let economics = load_economics(cfg, &mut state)?;
         Ok(Self {
             cfg,
@@ -242,6 +248,9 @@ impl<'a> ReplayRun<'a> {
             roll_ledger: RollLedger::default(),
             rolls_applied_through: 0,
             reporting_fx,
+            risk_fx: risk_runtime.fx,
+            exposure: risk_runtime.tracker,
+            risk_equity_needs_fold: risk_runtime.equity_needs_fold,
             economics,
         })
     }
@@ -634,7 +643,21 @@ impl<'a> ReplayRun<'a> {
         let Some(equity) = equity else {
             return Ok(());
         };
-        self.metrics.record(equity, self.periods_per_year);
+        self.metrics.record(ts, equity, self.periods_per_year);
+        let tracker_equity = match (&self.exposure, self.risk_equity_needs_fold) {
+            (None, _) => None,
+            (Some(_), false) => Some(equity),
+            (Some(_), true) => {
+                let (currency, fx) = self
+                    .risk_fx
+                    .as_ref()
+                    .expect("exposure tracker requires resolved risk currency");
+                Some(self.state.portfolio_equity_in(currency, fx)?)
+            }
+        };
+        if let (Some(tracker), Some(tracker_equity)) = (self.exposure.as_mut(), tracker_equity) {
+            tracker.record(&self.state, tracker_equity)?;
+        }
         if self.cfg.record_equity_curve {
             self.equity.push(EquityPoint {
                 ts,
@@ -660,10 +683,99 @@ impl<'a> ReplayRun<'a> {
         }))
     }
 
+    /// Build the report `risk` section plus its `risk_currency` economic-model entry.
+    ///
+    /// `None` (section omitted) unless `[risk] report = true` or stress scenarios are
+    /// configured. The greeks block appears only when option rows are registered; the
+    /// defined-risk block requires the short-option margin model that classification runs
+    /// under; stress revalues the FINAL portfolio at the last accepted event instant.
+    fn risk_report(
+        &mut self,
+        analytics: Option<&AnalyticsReport>,
+    ) -> crate::Result<Option<RiskReport>> {
+        let stress_configured = !self.cfg.risk.stress.is_empty();
+        if !self.cfg.risk.report && !stress_configured {
+            return Ok(None);
+        }
+        let (currency, fx) = self
+            .risk_fx
+            .clone()
+            .expect("risk_fx is resolved whenever a risk feature is active");
+        self.state
+            .record_economic_model("risk_currency", &currency.to_string());
+        let has_options = self
+            .state
+            .registry
+            .iter()
+            .any(|(_, _, meta)| meta.asset_class == crate::instrument::AssetClass::Option);
+        let greeks = (self.cfg.risk.report && has_options).then(|| {
+            greeks_exposure(
+                &self.state,
+                self.cfg.analytics.enabled,
+                analytics.map(|report| report.rows.as_slice()),
+                analytics.map_or(&[][..], |report| report.failures.as_slice()),
+            )
+        });
+        let structures = if self.cfg.risk.report {
+            self.cfg
+                .options
+                .short_margin
+                .map(|model| defined_risk_structures(&self.state, &model))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let stress = if stress_configured {
+            let base_equity = self.final_equity_in(&currency, &fx)?;
+            stress_scenarios(
+                &self.state,
+                &self.cfg.risk.stress,
+                &self.cfg.analytics,
+                self.last_event_ts,
+                &currency,
+                &fx,
+                base_equity,
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok(Some(RiskReport {
+            currency: currency.to_string(),
+            last: self
+                .exposure
+                .as_ref()
+                .and_then(|tracker| tracker.last_metrics()),
+            peak: self
+                .exposure
+                .as_ref()
+                .and_then(|tracker| tracker.peak_metrics()),
+            greeks,
+            defined_risk_structures: structures,
+            stress,
+        }))
+    }
+
+    /// Final portfolio equity in the risk currency (multi-quote registries fold through
+    /// FX; single-quote registries reuse the equity-sample path).
+    fn final_equity_in(&self, currency: &Asset, fx: &FxTable) -> crate::Result<Decimal> {
+        if registry_quote_count(&self.state.registry) > 1 {
+            self.state.portfolio_equity_in(currency, fx)
+        } else {
+            record_equity(
+                &self.state,
+                self.multi_instrument,
+                self.primary_ix,
+                self.reporting_fx.as_ref(),
+            )
+            .map(|equity| equity.unwrap_or(Decimal::ZERO))
+        }
+    }
+
     fn finish(
         mut self,
         strategy_diagnostics: serde_json::Map<String, serde_json::Value>,
         analytics: Option<AnalyticsReport>,
+        risk: Option<RiskReport>,
     ) -> BacktestReport {
         let fills = self.state.take_fill_log();
         let (total_fees, turnover) = report_costs(&fills, &self.state);
@@ -704,6 +816,8 @@ impl<'a> ReplayRun<'a> {
             short_selling,
             options,
             analytics,
+            risk,
+            liquidations: self.state.liquidations.clone(),
         };
         finalize_report(
             self.cfg,
@@ -833,6 +947,18 @@ fn load_economics(
     Ok(economics)
 }
 
+/// Fail closed on every run-policy misconfiguration before replay: order lifecycle, roll
+/// policy legs, `[analytics]` sourced inputs (a missing input is a named config error,
+/// never a defaulted number), and `[risk]` settings.
+fn validate_run_policies(cfg: &BacktestConfig, state: &GlobalState) -> crate::Result<()> {
+    validate_order_policies(cfg)?;
+    validate_roll_policy(cfg, state)?;
+    cfg.analytics
+        .validate()
+        .map_err(|error| crate::Error::Invalid(format!("analytics: {error}")))?;
+    validate_risk_settings(cfg)
+}
+
 /// Reject order-lifecycle policies whose prerequisites are missing.
 fn validate_order_policies(cfg: &BacktestConfig) -> crate::Result<()> {
     if cfg.day_expiry == DayExpiryMode::DaySession && cfg.session_filter.is_none() {
@@ -918,11 +1044,82 @@ fn resolve_reporting_fx(
     }))
 }
 
+/// Resolved `[risk]` runtime pieces: section currency + FX, the optional tracker, and
+/// whether tracker equity must fold across quotes itself.
+struct RiskRuntime {
+    fx: Option<(Asset, FxTable)>,
+    tracker: Option<ExposureTracker>,
+    equity_needs_fold: bool,
+}
+
+impl RiskRuntime {
+    /// Resolve the risk currency/FX when any `[risk]` feature is active and build the
+    /// exposure tracker when the report is enabled (zero cost otherwise).
+    fn resolve(
+        cfg: &BacktestConfig,
+        registry: &InstrumentRegistry,
+        has_reporting_fx: bool,
+    ) -> crate::Result<Self> {
+        let risk_active = cfg.risk.report || !cfg.risk.stress.is_empty();
+        let fx = if risk_active {
+            Some(resolve_risk_currency(cfg, registry)?)
+        } else {
+            None
+        };
+        let tracker = cfg.risk.report.then(|| {
+            let (currency, table) = fx
+                .clone()
+                .expect("risk_fx is resolved whenever a risk feature is active");
+            ExposureTracker::new(currency, table, cfg.options.short_margin)
+        });
+        let equity_needs_fold =
+            fx.is_some() && !has_reporting_fx && registry_quote_count(registry) > 1;
+        Ok(Self {
+            fx,
+            tracker,
+            equity_needs_fold,
+        })
+    }
+}
+
+/// Distinct quote assets across the registry.
+fn registry_quote_count(registry: &InstrumentRegistry) -> usize {
+    registry
+        .iter()
+        .map(|(_, _, meta)| &meta.quote)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+/// Risk-feature currency plus bound FX table: multi-quote registries require a configured
+/// `reporting_currency` with bindable pairs (fail-closed); single-quote registries use
+/// their one quote asset and need no FX.
+fn resolve_risk_currency(
+    cfg: &BacktestConfig,
+    registry: &InstrumentRegistry,
+) -> crate::Result<(Asset, FxTable)> {
+    let fx = validate_reporting_currency(cfg, registry)?;
+    let quotes: std::collections::BTreeSet<&Asset> =
+        registry.iter().map(|(_, _, meta)| &meta.quote).collect();
+    let currency = if quotes.len() > 1 {
+        cfg.reporting_currency
+            .clone()
+            .expect("multi-quote registries were validated to name a reporting currency")
+    } else {
+        quotes
+            .into_iter()
+            .next()
+            .cloned()
+            .expect("registry always holds the primary instrument")
+    };
+    Ok((currency, fx))
+}
+
 fn configure_risk(
     cfg: &BacktestConfig,
     meta: &crate::instrument::InstrumentMeta,
     state: &mut GlobalState,
-) -> RiskEngine {
+) -> crate::Result<RiskEngine> {
     // With the short-selling policy enabled, the blanket `RejectShort` is swapped for the
     // named `reg_t_simple` initial-margin gate; disabled runs keep the default engine (and
     // its rejection message) untouched.
@@ -948,7 +1145,15 @@ fn configure_risk(
         state.daily_risk_quote = Some(quote.clone());
         risk = risk.with_max_daily_loss(MaxDailyLossQuote { quote, max_loss });
     }
-    risk.with_multi_leg(cfg.options.multi_leg)
+    if let Some(limit) = cfg.risk.max_gross_exposure {
+        let (currency, fx) = resolve_risk_currency(cfg, &state.registry)?;
+        risk = risk.with_max_gross_exposure(MaxGrossExposure {
+            limit,
+            currency,
+            fx,
+        });
+    }
+    Ok(risk.with_multi_leg(cfg.options.multi_leg))
 }
 
 fn load_bar_series(cfg: &BacktestConfig, format: DataFormat) -> crate::Result<Option<BarSeries>> {
