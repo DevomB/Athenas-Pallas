@@ -11,18 +11,13 @@ use athenas_pallas::types::Asset;
 use common::write_temp_script;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
-use std::path::PathBuf;
-
-fn sample_csv() -> PathBuf {
-    common::fixture("BTCUSDT_1d.csv")
-}
 
 fn cfg() -> BacktestConfig {
     let instrument = common::crypto_fixture_instrument();
     let mut balances = HashMap::new();
     balances.insert(Asset("USDT".into()), Decimal::new(10_000, 0));
     BacktestConfig {
-        data_path: sample_csv(),
+        data_path: common::fixture("BTCUSDT_1d.csv"),
         data_format: DataFormat::Ohlcv,
         instrument,
         asset_class: AssetClass::Crypto,

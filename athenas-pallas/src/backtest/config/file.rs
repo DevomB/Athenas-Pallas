@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use super::config::{
+use super::{
     parse_asset_class, parse_data_format, parse_option_kind, BacktestConfig, ExtraInstrument,
 };
-use super::corp_actions::{CorpAction, CorpActionKind};
+use crate::backtest::corp_actions::{CorpAction, CorpActionKind};
 use crate::types::{Asset, InstrumentId};
 
 #[derive(Default, Deserialize)]
@@ -300,7 +300,7 @@ fn apply_option_economics(
     }
     if let Some(value) = underlying {
         config.option_underlying =
-            Some(super::config::parse_instrument(&value).map_err(crate::Error::Invalid)?);
+            Some(super::parse_instrument(&value).map_err(crate::Error::Invalid)?);
     }
     Ok(())
 }
@@ -379,7 +379,7 @@ impl RunConfig {
 impl CorpActionConfig {
     fn parse(self) -> crate::Result<CorpAction> {
         let instrument =
-            super::config::parse_instrument(&self.instrument).map_err(crate::Error::Invalid)?;
+            super::parse_instrument(&self.instrument).map_err(crate::Error::Invalid)?;
         let ex_date = parse_ex_date(&self.ex_date)?;
         let kind = match self.kind {
             CorpActionKindConfig::CashDividend { amount_per_share } => {
@@ -445,7 +445,7 @@ impl ExtraInstrumentConfig {
             option_strike: parse_positive(self.option_strike, "instruments.option_strike")?,
             option_underlying: self
                 .option_underlying
-                .map(|value| super::config::parse_instrument(&value).map_err(crate::Error::Invalid))
+                .map(|value| super::parse_instrument(&value).map_err(crate::Error::Invalid))
                 .transpose()?,
             data_path: self.data.map(|path| resolve_path(base_dir, &path)),
             data_format: self

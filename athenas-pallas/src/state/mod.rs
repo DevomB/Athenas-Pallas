@@ -9,7 +9,8 @@ pub use crate::instrument::{InstrumentIndex, InstrumentMeta, InstrumentRegistry}
 use self::oms::OrderStore;
 use crate::book::MboBook;
 use crate::events::{BookL2Snapshot, FillRecord, RejectionRecord};
-use crate::types::{Asset, InstrumentId, StrategyId};
+use crate::instrument::{Asset, InstrumentId};
+use crate::types::StrategyId;
 use rust_decimal::Decimal;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;

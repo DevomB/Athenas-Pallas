@@ -1,0 +1,44 @@
+//! Strategy order requests before risk/execution.
+
+use crate::types::{ClientOrderId, InstrumentId, OrderType, Side, StrategyId};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+/// Origin of an [`OrderIntent`] (risk / pause semantics).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrderIntentSource {
+    /// Strategy or operator-initiated.
+    #[default]
+    User,
+    /// Emergency flatten path after [`crate::events::ControlEvent::Flatten`] (may bypass pause).
+    Flatten,
+}
+
+/// Strategy order request (before risk/execution).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OrderIntent {
+    /// Target instrument.
+    pub instrument: InstrumentId,
+    /// Side.
+    pub side: Side,
+    /// Limit or market.
+    pub order_type: OrderType,
+    /// Limit price (required for limit / stop-limit).
+    pub price: Option<Decimal>,
+    /// Stop trigger (required for stop market / stop limit).
+    #[serde(default)]
+    pub stop_price: Option<Decimal>,
+    /// Base quantity.
+    pub qty: Decimal,
+    /// Optional client id.
+    pub client_order_id: Option<ClientOrderId>,
+    /// One-cancels-other group shared by sibling orders.
+    #[serde(default)]
+    pub oco_group: Option<String>,
+    /// Source for risk rules (e.g. flatten bypasses [`crate::engine::risk::PauseCheck`]).
+    #[serde(default)]
+    pub source: OrderIntentSource,
+    /// Optional sub-strategy label for attributed position tracking (see [`crate::state::GlobalState::strategy_position_qty`] and [`crate::metrics::strategy_position_report`]).
+    #[serde(default)]
+    pub strategy_id: Option<StrategyId>,
+}

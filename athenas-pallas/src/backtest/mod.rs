@@ -2,7 +2,6 @@
 
 pub mod capsule;
 pub mod config;
-mod config_file;
 pub mod corp_actions;
 pub mod cpp_build;
 pub mod lifecycle;
@@ -14,7 +13,8 @@ pub mod runner;
 pub mod session;
 pub mod source_loader;
 pub mod sources;
-pub mod strategy_resolver;
+
+pub use config::resolver as strategy_resolver;
 
 pub(crate) use crate::series::bar::{parse_ts, parse_ts_required_err};
 pub use crate::series::interval::{

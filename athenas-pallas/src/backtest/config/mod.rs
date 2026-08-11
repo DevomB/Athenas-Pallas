@@ -1,6 +1,9 @@
 //! Backtest run configuration.
 #![allow(missing_docs)]
 
+mod file;
+pub mod resolver;
+
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -8,9 +11,9 @@ use std::sync::Arc;
 
 use super::corp_actions::CorpAction;
 use crate::instrument::{
-    AssetClass, InstrumentMeta, OptionContractMeta, OptionExerciseStyle, OptionKind,
+    Asset, AssetClass, InstrumentId, InstrumentMeta, OptionContractMeta, OptionExerciseStyle,
+    OptionKind,
 };
-use crate::types::{Asset, InstrumentId};
 
 /// Extra instrument registered alongside the primary backtest symbol.
 #[derive(Clone, Debug)]

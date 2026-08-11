@@ -26,13 +26,15 @@ use crate::engine::{
 use crate::events::{Event, MarketEvent, OrderIntent};
 use crate::execution::{FeeSchedule, PaperConfig, PaperExecution, ParticipationModel};
 use crate::instrument::calendar::{is_session_open, SessionFilter};
-use crate::instrument::{apply_due_rolls, DatedFuturesRollPolicy, RollLedger};
+use crate::instrument::{
+    apply_due_rolls, DatedFuturesRollPolicy, ExchangeId, InstrumentId, RollLedger, Symbol,
+};
 use crate::metrics::RollingMetrics;
 use crate::series::bar::{default_tick_size, BarSeries, BarSeriesSource};
 use crate::series::interval::periods_per_year_from_interval_for_class;
 use crate::state::{GlobalState, InstrumentRegistry};
 use crate::strategy::{BuyAndHold, Strategy};
-use crate::types::{EquityPoint, ExchangeId, InstrumentId, Symbol};
+use crate::types::EquityPoint;
 
 /// Orchestrates one replay run.
 pub struct BacktestRunner;
