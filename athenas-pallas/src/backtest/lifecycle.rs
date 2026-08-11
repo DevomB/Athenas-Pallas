@@ -267,7 +267,9 @@ fn close_settled_row(
     state.fill_count += 1;
     state.fill_log.push(FillRecord {
         ts,
-        order_id: OrderId::new_v4(),
+        // Settlement rows execute outside the fill engine's placement sequence; the
+        // synthetic id derives deterministically from the post-increment fill counter.
+        order_id: OrderId::from_synthetic_u64(state.fill_count),
         instrument: row.instrument,
         side,
         qty: row.position.abs().to_string(),

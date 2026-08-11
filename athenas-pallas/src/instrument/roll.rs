@@ -515,7 +515,9 @@ fn push_roll_fill(state: &mut GlobalState, leg: &RollFillLeg, ts: OffsetDateTime
     state.fill_count += 1;
     state.fill_log.push(FillRecord {
         ts,
-        order_id: OrderId::new_v4(),
+        // Rolls execute outside the fill engine's placement sequence; the synthetic id
+        // derives deterministically from the post-increment fill counter.
+        order_id: OrderId::from_synthetic_u64(state.fill_count),
         instrument: leg.instrument.clone(),
         side: leg.side,
         qty: leg.qty.to_string(),

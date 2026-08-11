@@ -63,6 +63,15 @@ impl OrderId {
     pub fn from_venue_u64(id: u64) -> Self {
         Self(Uuid::from_u128(u128::from(id)))
     }
+
+    /// Deterministic id for engine-synthesized blotter rows (dated-futures rolls, option
+    /// expiry settlement, margin liquidation).
+    ///
+    /// Bit 64 tags the synthetic id space so these ids can never collide with the
+    /// [`Self::from_venue_u64`] sequence used by simulated order placement.
+    pub fn from_synthetic_u64(id: u64) -> Self {
+        Self(Uuid::from_u128((1u128 << 64) | u128::from(id)))
+    }
 }
 
 /// Logical sub-strategy / sleeve id for **per-strategy position attribution** (optional on each order).

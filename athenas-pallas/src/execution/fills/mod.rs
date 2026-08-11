@@ -67,10 +67,28 @@ impl Default for PaperConfig {
 }
 
 /// Sync fill engine for backtest and simulation gateways.
-#[derive(Clone)]
 pub struct FillEngine {
     cfg: PaperConfig,
     fee_schedule: FeeSchedule,
+    /// 1-based deterministic order-id sequence shared by every placement path.
+    ///
+    /// Replay is single-threaded by design; the atomic only satisfies the
+    /// [`SyncExecutionGateway`](super::SyncExecutionGateway) `Sync` bound through `&self`
+    /// placement methods, so `Relaxed` ordering is sufficient.
+    next_order_seq: std::sync::atomic::AtomicU64,
+}
+
+impl Clone for FillEngine {
+    fn clone(&self) -> Self {
+        Self {
+            cfg: self.cfg.clone(),
+            fee_schedule: self.fee_schedule.clone(),
+            next_order_seq: std::sync::atomic::AtomicU64::new(
+                self.next_order_seq
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+        }
+    }
 }
 
 impl FillEngine {
@@ -80,7 +98,19 @@ impl FillEngine {
             .fee_schedule
             .clone()
             .unwrap_or_else(|| FeeSchedule::flat_bps(cfg.fee_bps));
-        Self { cfg, fee_schedule }
+        Self {
+            cfg,
+            fee_schedule,
+            next_order_seq: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    /// Next deterministic order id from the placement sequence.
+    fn next_order_id(&self) -> OrderId {
+        OrderId::from_venue_u64(
+            self.next_order_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     fn meta<'a>(
@@ -128,7 +158,7 @@ impl FillEngine {
         let (qty, price, _) =
             Self::normalize_order(meta, intent.qty, intent.price, intent.stop_price)?;
         let price = price.ok_or_else(|| Error::Invalid("limit needs price".into()))?;
-        let id = OrderId::new_v4();
+        let id = self.next_order_id();
         let o = Self::build_open(id, intent, qty, Some(price), None, OrderType::Limit);
 
         if let Some((bid, ask)) = Self::l1_bid_ask(state, &intent.instrument) {
@@ -170,7 +200,7 @@ impl FillEngine {
             )
         };
         let px = apply_slippage(intent.side, reference, self.cfg.market_slippage_bps);
-        let id = OrderId::new_v4();
+        let id = self.next_order_id();
         let o = Self::build_open(id, intent, qty, None, None, OrderType::Market);
         self.emit_fill_events_with_model(
             state,
@@ -230,7 +260,7 @@ impl FillEngine {
         let (qty, _, stop_price) =
             Self::normalize_order(meta, intent.qty, intent.price, Some(stop))?;
         let stop_price = stop_price.unwrap();
-        let id = OrderId::new_v4();
+        let id = self.next_order_id();
         let o = Self::build_open(
             id,
             intent,
@@ -272,7 +302,7 @@ impl FillEngine {
             Self::normalize_order(meta, intent.qty, Some(limit), Some(stop))?;
         let price = price.unwrap();
         let stop_price = stop_price.unwrap();
-        let id = OrderId::new_v4();
+        let id = self.next_order_id();
         let o = Self::build_open(
             id,
             intent,
