@@ -350,6 +350,102 @@ fn bench_deferred_release(c: &mut Criterion) {
     group.finish();
 }
 
+/// Per-bar strategy for the runner-wheel bench: `n_intents` tiny market buys for the
+/// bar's own instrument on every bar event.
+struct EmitPerBarStrategy {
+    n_intents: usize,
+}
+
+impl athenas_pallas::strategy::Strategy for EmitPerBarStrategy {
+    fn on_event(
+        &mut self,
+        _ctx: &athenas_pallas::strategy::StrategyContext<'_>,
+        event: &Event,
+        out: &mut Vec<OrderIntent>,
+    ) {
+        if let Event::Market(MarketEvent::Bar { instrument, .. }) = event {
+            for _ in 0..self.n_intents {
+                out.push(intent(
+                    instrument.clone(),
+                    Side::Buy,
+                    OrderType::Market,
+                    Decimal::new(1, 3),
+                ));
+            }
+        }
+    }
+}
+
+/// End-to-end `BacktestRunner` multi-instrument replay driving the runner's PRIVATE
+/// latency wheel (submission, per-bar release, rotation): `n_inst` daily OHLCV sources x
+/// 50 days, 25 market intents per bar, at latency 0 (single slot) and latency 1
+/// (rotation + cross-instrument leftovers). Complements `deferred_release`, which drives
+/// the public caller-vec path (`dispatch_replay_sync`) that does not use the wheel.
+fn bench_wheel_runner(c: &mut Criterion) {
+    use athenas_pallas::backtest::{BacktestConfig, BacktestRunner, DataFormat, ExtraInstrument};
+    let mut group = c.benchmark_group("deferred_wheel");
+    group.sample_size(10);
+    let days = 50u32;
+    let dir = std::env::temp_dir().join("pallas_bench_deferred_wheel");
+    std::fs::create_dir_all(&dir).expect("bench temp dir");
+    for &n_inst in &[10usize, 40] {
+        let mut paths = Vec::with_capacity(n_inst);
+        for index in 0..n_inst {
+            let path = dir.join(format!("W{index:03}.csv"));
+            let mut body = String::from("ts,open,high,low,close,volume\n");
+            for day in 0..days {
+                body.push_str(&format!(
+                    "2024-{:02}-{:02} 00:00:00,100,101,99,100,1000000\n",
+                    1 + day / 28,
+                    1 + day % 28
+                ));
+            }
+            std::fs::write(&path, body).expect("write bench csv");
+            paths.push(path);
+        }
+        let extras: Vec<ExtraInstrument> = (1..n_inst)
+            .map(|index| ExtraInstrument {
+                instrument: InstrumentId::new("bench", format!("W{index:03}")),
+                asset_class: AssetClass::Equity,
+                lot_size: None,
+                tick_size: None,
+                contract_multiplier: None,
+                expiry: None,
+                margin_initial_rate: None,
+                option: Default::default(),
+                economics: Default::default(),
+                data_path: Some(paths[index].clone()),
+                data_format: Some(DataFormat::Ohlcv),
+            })
+            .collect();
+        for latency in [0u32, 1] {
+            let cfg = BacktestConfig {
+                data_path: paths[0].clone(),
+                data_format: DataFormat::Ohlcv,
+                instrument: InstrumentId::new("bench", "W000"),
+                asset_class: AssetClass::Equity,
+                base_asset: Some("W000".into()),
+                quote_asset: Some("USD".into()),
+                balances: HashMap::from([(usd(), dec(1_000_000_000))]),
+                extra_instruments: extras.clone(),
+                record_equity_curve: false,
+                latency_bars: latency,
+                ..BacktestConfig::default()
+            };
+            let name = format!("run_i{n_inst}_lat{latency}");
+            group.bench_function(BenchmarkId::new("runner", name), |b| {
+                b.iter(|| {
+                    let mut strategy = EmitPerBarStrategy { n_intents: 25 };
+                    let report = BacktestRunner::run_with_strategy(black_box(&cfg), &mut strategy)
+                        .expect("run");
+                    black_box(report.fill_count);
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
 /// 1000-row registry spread across `n_quotes` quote currencies (FX conversion row per
 /// non-USD quote) with `n_options` option rows mixed in.
 fn multi_quote_state(n_quotes: usize, n_options: usize) -> (GlobalState, FxTable) {
@@ -859,6 +955,7 @@ criterion_group!(
     bench_tracker_sample,
     bench_collateral_sell_gate,
     bench_deferred_release,
+    bench_wheel_runner,
     bench_nav_sample,
     bench_lifecycle_bar,
     bench_short_lifecycle,
