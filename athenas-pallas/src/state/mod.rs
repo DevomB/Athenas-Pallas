@@ -131,6 +131,10 @@ pub struct GlobalState {
     /// per run on the first NAV sample; a cloned state keeps the cache because the
     /// registry it derives from is cloned identically).
     pub(crate) valuation_plan: std::cell::OnceCell<ValuationPlan>,
+    /// Lazily-built list of option-row registry indices (ascending registry order) for
+    /// analytics passes, derived solely from the immutable registry (built once per run on
+    /// first use; shared by the finish-time report and the per-event protocol snapshot).
+    pub(crate) analytics_option_rows: std::cell::OnceCell<Vec<usize>>,
 }
 
 /// Registry-derived per-run valuation plan: the quote-currency buckets NAV sampling folds
@@ -244,6 +248,7 @@ impl GlobalState {
             option_topology: std::cell::OnceCell::new(),
             lifecycle_plan: std::cell::OnceCell::new(),
             valuation_plan: std::cell::OnceCell::new(),
+            analytics_option_rows: std::cell::OnceCell::new(),
         }
     }
 
@@ -253,6 +258,19 @@ impl GlobalState {
     pub(crate) fn valuation_plan(&self) -> &ValuationPlan {
         self.valuation_plan
             .get_or_init(|| ValuationPlan::build(&self.registry))
+    }
+
+    /// Registry indices of option rows in ascending registry order (the exact rows — and
+    /// order — the per-pass `registry.iter()` filter used to re-derive), built once per
+    /// run from the immutable registry for analytics passes.
+    pub(crate) fn analytics_option_rows(&self) -> &[usize] {
+        self.analytics_option_rows.get_or_init(|| {
+            self.registry
+                .iter()
+                .filter(|(_, _, meta)| meta.asset_class == crate::instrument::AssetClass::Option)
+                .map(|(ix, _, _)| ix.0)
+                .collect()
+        })
     }
 
     /// The run's lifecycle plan, built on first use from the immutable registry. Returns a

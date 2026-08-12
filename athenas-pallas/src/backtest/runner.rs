@@ -827,10 +827,14 @@ impl<'a> ReplayRun<'a> {
         Ok(())
     }
 
-    /// Option analytics evaluated ONCE at replay finish (v1 contract: the last accepted
-    /// event instant; per-sample greeks are a later phase). `None` when disabled, when no
-    /// events were accepted, or when no option rows are registered. REPORTING ONLY —
-    /// theoretical values never feed execution, which has already completed by this point.
+    /// Option analytics for the run report, evaluated at replay finish at the last
+    /// accepted event instant. Analytics has two consumers sharing one valuation path:
+    /// this finish-time report section, and — when an external strategy runs with
+    /// analytics enabled — the per-event `analytics_greeks` protocol snapshot the
+    /// strategy adapter attaches to every event and finish message. `None` when disabled,
+    /// when no events were accepted, or when no option rows are registered. REPORTING
+    /// ONLY — theoretical values never feed execution, which has already completed by
+    /// this point.
     fn analytics_report(&self) -> crate::Result<Option<AnalyticsReport>> {
         let (Some(ts), true) = (self.last_event_ts, self.cfg.analytics.enabled) else {
             return Ok(None);

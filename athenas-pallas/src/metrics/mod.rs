@@ -9,8 +9,8 @@ pub mod risk;
 
 pub use ledger::{per_strategy_pnl, trade_ledger_from_fills, StrategyPnlRow, TradeLedger};
 pub use options_analytics::{
-    analytics_greeks_snapshot, option_analytics, OptionAnalytics, OptionAnalyticsFailure,
-    OptionAnalyticsRow,
+    analytics_greeks_snapshot, analytics_greeks_snapshot_planned, option_analytics,
+    AnalyticsSnapshotPlan, OptionAnalytics, OptionAnalyticsFailure, OptionAnalyticsRow,
 };
 pub use performance::{summarize, summarize_with_fills_and_rf, PerformanceSummary, RollingMetrics};
 pub use positions::{strategy_position_report, StrategyPositionRow};

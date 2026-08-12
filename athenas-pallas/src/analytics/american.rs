@@ -71,11 +71,34 @@ fn exercise_value(kind: OptionKind, spot: f64, strike: f64) -> f64 {
     }
 }
 
+/// Reusable CRR valuation buffers: the rollback value lattice and the `up^k` power table.
+/// One scratch serves every valuation in a bump-and-revalue pass (capacity is retained
+/// across valuations; contents are rebuilt from scratch each time).
+#[derive(Debug, Default)]
+struct CrrScratch {
+    /// Rollback lattice, `steps + 1` slots.
+    values: Vec<f64>,
+    /// `up.powi(k)` for `k in -steps..=steps`, indexed `k + steps`.
+    powers: Vec<f64>,
+}
+
 /// American option price on a Cox-Ross-Rubinstein binomial tree (deterministic).
 ///
 /// `u = exp(vol sqrt(dt))`, `d = 1/u`, risk-neutral probability
 /// `p = (exp((r - q) dt) - d) / (u - d)`; early exercise checked at every node.
 pub fn crr_price(kind: OptionKind, inputs: &CrrInputs) -> Result<f64, DomainError> {
+    crr_price_with_scratch(kind, inputs, &mut CrrScratch::default())
+}
+
+/// [`crr_price`] over caller-owned buffers so repeated valuations (the greeks bump set)
+/// reuse allocations. Every node spot is `S * up^(2j - step)` looked up from a table
+/// filled with `up.powi(k)` itself — one `powi` per distinct exponent (`2*steps + 1`
+/// calls instead of one per node) and BIT-IDENTICAL to calling `powi` at each node.
+fn crr_price_with_scratch(
+    kind: OptionKind,
+    inputs: &CrrInputs,
+    scratch: &mut CrrScratch,
+) -> Result<f64, DomainError> {
     inputs.validate()?;
     let steps = inputs.steps as usize;
     let dt = inputs.t_years / steps as f64;
@@ -86,17 +109,21 @@ pub fn crr_price(kind: OptionKind, inputs: &CrrInputs) -> Result<f64, DomainErro
         return Err(DomainError::UnstableTree);
     }
     let discount = (-inputs.rate * dt).exp();
-    // Terminal payoffs at node j: S * u^(2j - steps).
-    let mut values: Vec<f64> = (0..=steps)
-        .map(|j| {
-            let spot = inputs.spot * up.powi(2 * j as i32 - steps as i32);
-            exercise_value(kind, spot, inputs.strike)
-        })
-        .collect();
+    let CrrScratch { values, powers } = scratch;
+    powers.clear();
+    powers.extend((-(steps as i32)..=steps as i32).map(|k| up.powi(k)));
+    // Terminal payoffs at node j: S * u^(2j - steps), table index (2j - steps) + steps.
+    values.clear();
+    values.extend((0..=steps).map(|j| {
+        let spot = inputs.spot * powers[2 * j];
+        exercise_value(kind, spot, inputs.strike)
+    }));
     for step in (0..steps).rev() {
+        // Node exponent at this step is 2j - step; table index 2j + (steps - step).
+        let offset = steps - step;
         for j in 0..=step {
             let continuation = discount * (p_up * values[j + 1] + (1.0 - p_up) * values[j]);
-            let spot = inputs.spot * up.powi(2 * j as i32 - step as i32);
+            let spot = inputs.spot * powers[2 * j + offset];
             values[j] = continuation.max(exercise_value(kind, spot, inputs.strike));
         }
     }
@@ -106,8 +133,11 @@ pub fn crr_price(kind: OptionKind, inputs: &CrrInputs) -> Result<f64, DomainErro
 /// CRR price plus greeks via central finite differences (bump-and-revalue on the same tree
 /// parameters; deterministic). Conventions match [`super::bsm::bsm_greeks`].
 pub fn crr_greeks(kind: OptionKind, inputs: &CrrInputs) -> Result<OptionValue, DomainError> {
-    let price = crr_price(kind, inputs)?;
-    let reprice = |inputs: CrrInputs| crr_price(kind, &inputs);
+    // One scratch across the base valuation and all eight bumps: the lattice and power
+    // table are allocated once instead of nine times per greeks call.
+    let mut scratch = CrrScratch::default();
+    let price = crr_price_with_scratch(kind, inputs, &mut scratch)?;
+    let mut reprice = |inputs: CrrInputs| crr_price_with_scratch(kind, &inputs, &mut scratch);
     let h_spot = inputs.spot * 1e-3;
     let spot_up = reprice(CrrInputs {
         spot: inputs.spot + h_spot,
@@ -260,5 +290,80 @@ mod tests {
         let a = crr_price(OptionKind::Put, &inputs(200)).unwrap();
         let b = crr_price(OptionKind::Put, &inputs(200)).unwrap();
         assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    /// Reference copy of the pre-power-table `crr_price` (direct `up.powi` at every node,
+    /// fresh `Vec` per valuation) kept as the bit-identity oracle for the table-based path.
+    fn reference_crr_price(kind: OptionKind, inputs: &CrrInputs) -> Result<f64, DomainError> {
+        inputs.validate()?;
+        let steps = inputs.steps as usize;
+        let dt = inputs.t_years / steps as f64;
+        let up = (inputs.vol * dt.sqrt()).exp();
+        let down = 1.0 / up;
+        let p_up = (((inputs.rate - inputs.div_yield) * dt).exp() - down) / (up - down);
+        if !(0.0..=1.0).contains(&p_up) || !p_up.is_finite() {
+            return Err(DomainError::UnstableTree);
+        }
+        let discount = (-inputs.rate * dt).exp();
+        let mut values: Vec<f64> = (0..=steps)
+            .map(|j| {
+                let spot = inputs.spot * up.powi(2 * j as i32 - steps as i32);
+                exercise_value(kind, spot, inputs.strike)
+            })
+            .collect();
+        for step in (0..steps).rev() {
+            for j in 0..=step {
+                let continuation = discount * (p_up * values[j + 1] + (1.0 - p_up) * values[j]);
+                let spot = inputs.spot * up.powi(2 * j as i32 - step as i32);
+                values[j] = continuation.max(exercise_value(kind, spot, inputs.strike));
+            }
+        }
+        Ok(values[0])
+    }
+
+    /// The power-table lattice must reproduce the direct-`powi` formulation EXACTLY
+    /// (`f64::to_bits` equality) across step counts, moneyness, vols, tenors, and rates —
+    /// the table is filled with `up.powi(k)` itself, so every node spot is the same value.
+    #[test]
+    fn power_table_price_bit_identical_to_direct_powi() {
+        for steps in [1u32, 2, 3, 7, 50, 200] {
+            for kind in [OptionKind::Call, OptionKind::Put] {
+                for spot in [80.0, 100.0, 123.45] {
+                    for vol in [0.05, 0.2, 0.8] {
+                        for t_years in [0.05, 0.25, 2.0] {
+                            for (rate, div_yield) in [(0.0, 0.0), (0.05, 0.0), (0.03, 0.06)] {
+                                let case = CrrInputs {
+                                    spot,
+                                    strike: 100.0,
+                                    t_years,
+                                    rate,
+                                    div_yield,
+                                    vol,
+                                    steps,
+                                };
+                                let table = crr_price(kind, &case);
+                                let direct = reference_crr_price(kind, &case);
+                                match (table, direct) {
+                                    (Ok(a), Ok(b)) => assert_eq!(
+                                        a.to_bits(),
+                                        b.to_bits(),
+                                        "{kind:?} {case:?}: {a} != {b}"
+                                    ),
+                                    (a, b) => assert_eq!(a, b, "{kind:?} {case:?}"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // One spot check at the maximum step count (kept out of the grid for test runtime).
+        let case = inputs(CRR_MAX_STEPS);
+        assert_eq!(
+            crr_price(OptionKind::Put, &case).unwrap().to_bits(),
+            reference_crr_price(OptionKind::Put, &case)
+                .unwrap()
+                .to_bits()
+        );
     }
 }

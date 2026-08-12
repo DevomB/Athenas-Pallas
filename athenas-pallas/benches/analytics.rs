@@ -11,7 +11,9 @@ use athenas_pallas::instrument::{
     Asset, InstrumentId, InstrumentMeta, InstrumentRegistry, OptionContractMeta,
     OptionExerciseStyle, OptionKind, OptionSettlement,
 };
-use athenas_pallas::metrics::analytics_greeks_snapshot;
+use athenas_pallas::metrics::{
+    analytics_greeks_snapshot, analytics_greeks_snapshot_planned, AnalyticsSnapshotPlan,
+};
 use athenas_pallas::state::GlobalState;
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use rust_decimal::Decimal;
@@ -190,6 +192,19 @@ fn bench_analytics_event(c: &mut Criterion) {
             b.iter(|| {
                 let rows = analytics_greeks_snapshot(black_box(&state), &config, now)
                     .expect("valued rows");
+                black_box(rows.len());
+            });
+        });
+        // The run-scoped adapter path when nothing changed between events (same instant,
+        // same mids): every row comes from the valuation memo instead of the model.
+        group.bench_function(BenchmarkId::new("memo_hit_rows", n_options), |b| {
+            let mut plan = AnalyticsSnapshotPlan::default();
+            analytics_greeks_snapshot_planned(&state, &config, now, &mut plan)
+                .expect("valued rows");
+            b.iter(|| {
+                let rows =
+                    analytics_greeks_snapshot_planned(black_box(&state), &config, now, &mut plan)
+                        .expect("valued rows");
                 black_box(rows.len());
             });
         });
