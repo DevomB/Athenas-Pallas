@@ -127,6 +127,53 @@ pub struct GlobalState {
     /// per run on the first post-bar lifecycle sweep; shared via `Arc` so the sweep can
     /// hold the plan's row metadata while mutating state).
     pub(crate) lifecycle_plan: std::cell::OnceCell<std::sync::Arc<LifecyclePlan>>,
+    /// Lazily-built valuation plan derived solely from the immutable registry (built once
+    /// per run on the first NAV sample; a cloned state keeps the cache because the
+    /// registry it derives from is cloned identically).
+    pub(crate) valuation_plan: std::cell::OnceCell<ValuationPlan>,
+}
+
+/// Registry-derived per-run valuation plan: the quote-currency buckets NAV sampling folds
+/// into, in ascending asset order (the same `BTreeSet` order the per-sample bucket scan
+/// used to derive, so FX conversion — and therefore fail-closed error naming — visits
+/// buckets in an IDENTICAL order), plus per-row routing so one registry pass fills every
+/// bucket instead of one full pass per quote currency.
+#[derive(Clone, Debug)]
+pub(crate) struct ValuationPlan {
+    /// Distinct quote assets, ascending (bucket identity and conversion order).
+    pub(crate) bucket_assets: Vec<Asset>,
+    /// Dense row -> index into [`Self::bucket_assets`] for the row's quote currency.
+    pub(crate) row_bucket: Vec<u32>,
+    /// Rows [`GlobalState::portfolio_equity_in`] must skip: cash-regime rows (asset classes
+    /// outside Future/Perpetual) whose base is itself a bucket currency — that inventory is
+    /// shared cash, already counted in its own bucket (e.g. the base of an FX conversion
+    /// row).
+    pub(crate) row_skipped_as_shared_cash: Vec<bool>,
+}
+
+impl ValuationPlan {
+    fn build(registry: &InstrumentRegistry) -> Self {
+        let quotes: std::collections::BTreeSet<&Asset> =
+            registry.iter().map(|(_, _, meta)| &meta.quote).collect();
+        let bucket_assets: Vec<Asset> = quotes.into_iter().cloned().collect();
+        let bucket_of = |asset: &Asset| bucket_assets.binary_search(asset);
+        let mut row_bucket = Vec::with_capacity(registry.len());
+        let mut row_skipped_as_shared_cash = Vec::with_capacity(registry.len());
+        for (_, _, meta) in registry.iter() {
+            let bucket = bucket_of(&meta.quote).expect("every quote asset is a bucket");
+            row_bucket.push(u32::try_from(bucket).expect("bucket count fits u32"));
+            let cash_regime = !matches!(
+                meta.asset_class,
+                crate::instrument::AssetClass::Future | crate::instrument::AssetClass::Perpetual
+            );
+            row_skipped_as_shared_cash.push(cash_regime && bucket_of(&meta.base).is_ok());
+        }
+        Self {
+            bucket_assets,
+            row_bucket,
+            row_skipped_as_shared_cash,
+        }
+    }
 }
 
 /// Registry-derived per-run lifecycle plan: the rows the post-bar lifecycle sweep must
@@ -196,7 +243,16 @@ impl GlobalState {
             economic_models: std::collections::BTreeMap::new(),
             option_topology: std::cell::OnceCell::new(),
             lifecycle_plan: std::cell::OnceCell::new(),
+            valuation_plan: std::cell::OnceCell::new(),
         }
+    }
+
+    /// The run's valuation plan, built on first use from the immutable registry. Returns a
+    /// plain borrow (unlike [`Self::lifecycle_plan`]'s `Arc`) because every consumer reads
+    /// through `&self` without mutating state while holding the plan.
+    pub(crate) fn valuation_plan(&self) -> &ValuationPlan {
+        self.valuation_plan
+            .get_or_init(|| ValuationPlan::build(&self.registry))
     }
 
     /// The run's lifecycle plan, built on first use from the immutable registry. Returns a
@@ -297,18 +353,14 @@ impl GlobalState {
     /// quotes: multi-quote runs use [`Self::portfolio_equity_in`] with an explicit reporting
     /// currency instead. Debug builds assert the registry has at most one quote asset.
     pub fn portfolio_equity(&self) -> Decimal {
-        let quotes = self
-            .registry
-            .iter()
-            .map(|(_, _, meta)| &meta.quote)
-            .collect::<FxHashSet<_>>();
+        let plan = self.valuation_plan();
         debug_assert!(
-            quotes.len() <= 1,
+            plan.bucket_assets.len() <= 1,
             "portfolio_equity sums unlike quote units; multi-quote registries must use portfolio_equity_in"
         );
-        quotes
-            .into_iter()
-            .map(|q| self.portfolio_equity_for_quote(q))
+        plan.bucket_assets
+            .iter()
+            .map(|quote| self.portfolio_equity_for_quote(quote))
             .fold(Decimal::ZERO, |a, b| a + b)
     }
 
@@ -320,29 +372,26 @@ impl GlobalState {
     /// currency (already counted as cash — e.g. the base of an FX conversion row), and margin
     /// rows via unrealized PnL.
     pub fn portfolio_equity_in(&self, reporting: &Asset, fx: &FxTable) -> crate::Result<Decimal> {
-        let quotes: std::collections::BTreeSet<&Asset> = self
-            .registry
+        // One registry pass routes every row to its quote bucket through the run's
+        // valuation plan (buckets seeded with their cash first, rows added in registry
+        // order — the same per-bucket addition order as the former one-pass-per-quote
+        // scan), then buckets convert in ascending asset order so a missing rate names
+        // the same first pair it always did.
+        let plan = self.valuation_plan();
+        let mut buckets: Vec<Decimal> = plan
+            .bucket_assets
             .iter()
-            .map(|(_, _, meta)| &meta.quote)
+            .map(|asset| self.balances.get(asset).copied().unwrap_or(Decimal::ZERO))
             .collect();
-        let mut total = Decimal::ZERO;
-        for quote in &quotes {
-            let mut bucket = self.balances.get(*quote).copied().unwrap_or(Decimal::ZERO);
-            for (ix, _, meta) in self.registry.iter() {
-                if &meta.quote != *quote {
-                    continue;
-                }
-                let cash_regime = !matches!(
-                    meta.asset_class,
-                    crate::instrument::AssetClass::Future
-                        | crate::instrument::AssetClass::Perpetual
-                );
-                if cash_regime && quotes.contains(&meta.base) {
-                    continue;
-                }
-                let mid = self.mid_or_last_ix(ix.0).unwrap_or(Decimal::ZERO);
-                bucket += self.position_value(ix.0, meta, mid);
+        for (ix, _, meta) in self.registry.iter() {
+            if plan.row_skipped_as_shared_cash[ix.0] {
+                continue;
             }
+            let mid = self.mid_or_last_ix(ix.0).unwrap_or(Decimal::ZERO);
+            buckets[plan.row_bucket[ix.0] as usize] += self.position_value(ix.0, meta, mid);
+        }
+        let mut total = Decimal::ZERO;
+        for (bucket, quote) in buckets.iter().zip(&plan.bucket_assets) {
             if bucket.is_zero() {
                 continue;
             }
@@ -351,7 +400,7 @@ impl GlobalState {
                     "portfolio equity in {reporting}: no FX rate for {quote}->{reporting}"
                 ))
             })?;
-            total += bucket * rate;
+            total += *bucket * rate;
         }
         Ok(total)
     }
@@ -616,5 +665,142 @@ mod tests {
         assert_eq!(st.position_qty(&i), Decimal::new(5, 2));
         assert_eq!(st.strategy_position_qty(&i, &sid_a), Decimal::new(1, 1));
         assert_eq!(st.strategy_position_qty(&i, &sid_b), -Decimal::new(5, 2));
+    }
+
+    fn forex_meta(base: &str, quote: &str) -> InstrumentMeta {
+        let mut meta = InstrumentMeta::spot(base, quote);
+        meta.asset_class = crate::instrument::AssetClass::Forex;
+        meta
+    }
+
+    fn mark(state: &mut GlobalState, ix: usize, mid: Decimal) {
+        state.l1[ix] = Some((time::OffsetDateTime::UNIX_EPOCH, mid, mid));
+    }
+
+    /// Buckets fold cash + cash-regime rows + margin-row PnL, skip rows whose base is a
+    /// bucket currency (shared cash), and convert in ascending bucket order.
+    #[test]
+    fn multi_quote_equity_in_hand_computed_buckets() {
+        let mut perp = InstrumentMeta::perpetual("P", "USD", Some(Decimal::from(2u64)), None);
+        perp.margin_maintenance_rate = Some(Decimal::new(5, 2));
+        let instruments = HashMap::from([
+            (
+                crate::instrument::InstrumentId::new("test", "AAAUSD"),
+                InstrumentMeta::spot("AAA", "USD"),
+            ),
+            (
+                crate::instrument::InstrumentId::new("test", "BBBEUR"),
+                InstrumentMeta::spot("BBB", "EUR"),
+            ),
+            (
+                crate::instrument::InstrumentId::new("fx", "EURUSD"),
+                forex_meta("EUR", "USD"),
+            ),
+            (crate::instrument::InstrumentId::new("test", "PERP"), perp),
+        ]);
+        let balances = HashMap::from([
+            (Asset("USD".into()), Decimal::from(1000u64)),
+            (Asset("EUR".into()), Decimal::from(200u64)),
+            (Asset("AAA".into()), Decimal::from(10u64)),
+            (Asset("BBB".into()), Decimal::from(5u64)),
+        ]);
+        let registry = InstrumentRegistry::from_instruments(instruments);
+        let mut state = GlobalState::new(registry, balances);
+        let ix_of = |exchange: &str, symbol: &str| {
+            state
+                .registry
+                .index_of(&crate::instrument::InstrumentId::new(exchange, symbol))
+                .unwrap()
+                .0
+        };
+        let (aaa, bbb, eurusd, perp_ix) = (
+            ix_of("test", "AAAUSD"),
+            ix_of("test", "BBBEUR"),
+            ix_of("fx", "EURUSD"),
+            ix_of("test", "PERP"),
+        );
+        mark(&mut state, aaa, Decimal::from(100u64));
+        mark(&mut state, bbb, Decimal::from(20u64));
+        mark(&mut state, eurusd, Decimal::new(125, 2));
+        mark(&mut state, perp_ix, Decimal::from(100u64));
+        state.positions[perp_ix] = Decimal::from(3u64);
+        state.average_entry_price[perp_ix] = Some(Decimal::from(90u64));
+        let fx = FxTable::from_registry(&state.registry).unwrap();
+        // EUR bucket: 200 cash + 5 x 20 BBB = 300 -> x1.25 = 375 USD. USD bucket: 1000
+        // cash + 10 x 100 AAA + (100-90) x 3 x 2 perp PnL = 2060; the EURUSD row itself
+        // is skipped (base EUR is a bucket currency — already counted as cash).
+        assert_eq!(
+            state
+                .portfolio_equity_in(&Asset("USD".into()), &fx)
+                .unwrap(),
+            Decimal::from(2435u64)
+        );
+        let plan = state.valuation_plan();
+        assert_eq!(
+            plan.bucket_assets,
+            vec![Asset("EUR".into()), Asset("USD".into())],
+            "buckets ascend by asset code"
+        );
+        assert!(plan.row_skipped_as_shared_cash[eurusd]);
+        assert!(!plan.row_skipped_as_shared_cash[aaa]);
+        assert!(!plan.row_skipped_as_shared_cash[perp_ix]);
+    }
+
+    /// Fail-closed error naming visits buckets in ascending order: with two unbindable
+    /// non-zero buckets the LOWER asset code is named; zeroing it shifts to the next.
+    #[test]
+    fn missing_fx_error_names_first_nonzero_bucket_ascending() {
+        let instruments = HashMap::from([
+            (
+                crate::instrument::InstrumentId::new("test", "BBBEUR"),
+                InstrumentMeta::spot("BBB", "EUR"),
+            ),
+            (
+                crate::instrument::InstrumentId::new("test", "CCCGBP"),
+                InstrumentMeta::spot("CCC", "GBP"),
+            ),
+        ]);
+        let balances = HashMap::from([
+            (Asset("EUR".into()), Decimal::from(100u64)),
+            (Asset("GBP".into()), Decimal::from(50u64)),
+        ]);
+        let registry = InstrumentRegistry::from_instruments(instruments);
+        let mut state = GlobalState::new(registry, balances);
+        let fx = FxTable::default();
+        let usd = Asset("USD".into());
+        let error = state
+            .portfolio_equity_in(&usd, &fx)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no FX rate for EUR->USD"), "{error}");
+        state.balances.insert(Asset("EUR".into()), Decimal::ZERO);
+        let error = state
+            .portfolio_equity_in(&usd, &fx)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no FX rate for GBP->USD"), "{error}");
+    }
+
+    /// Single-quote fast path: the plan's lone bucket routes straight to
+    /// `portfolio_equity_for_quote` with no per-call quote-set allocation.
+    #[test]
+    fn single_quote_portfolio_equity_matches_for_quote() {
+        let i = crate::instrument::InstrumentId::new("test", "BTCUSDT");
+        let instruments = HashMap::from([(
+            i.clone(),
+            InstrumentMeta::spot(Asset("BTC".into()), Asset("USDT".into())),
+        )]);
+        let balances = HashMap::from([
+            (Asset("USDT".into()), Decimal::from(1000u64)),
+            (Asset("BTC".into()), Decimal::new(5, 1)),
+        ]);
+        let registry = InstrumentRegistry::from_instruments(instruments);
+        let mut state = GlobalState::new(registry, balances);
+        mark(&mut state, 0, Decimal::from(200u64));
+        assert_eq!(
+            state.portfolio_equity(),
+            state.portfolio_equity_for_quote(&Asset("USDT".into()))
+        );
+        assert_eq!(state.portfolio_equity(), Decimal::from(1100u64));
     }
 }
