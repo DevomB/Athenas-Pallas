@@ -119,6 +119,10 @@ pub struct GlobalState {
     /// Named economic models observed during the run (`key -> model`), collected at the
     /// point of use and reported under `parameters.economic_models` when non-empty.
     pub economic_models: std::collections::BTreeMap<String, String>,
+    /// Lazily-built option topology derived solely from the immutable registry (built once
+    /// per run on first collateral computation; a cloned state keeps the cache because the
+    /// registry it derives from is cloned identically).
+    pub(crate) option_topology: std::cell::OnceCell<options::OptionTopology>,
 }
 
 impl GlobalState {
@@ -156,6 +160,7 @@ impl GlobalState {
             execution_rejection_count: 0,
             synthetic_half_spread_bps: Decimal::from(5u64),
             economic_models: std::collections::BTreeMap::new(),
+            option_topology: std::cell::OnceCell::new(),
         }
     }
 

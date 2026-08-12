@@ -310,18 +310,17 @@ impl ExposureTracker {
         }
         if let Some(model) = &self.short_option_margin {
             let collateral = compute_option_collateral(state, model, None);
-            for (ix, _, meta) in state.registry.iter() {
-                if let Some(Some(margin)) = collateral.margin_by_row.get(ix.0) {
+            for facts in &state.option_topology().rows {
+                if let Some(Some(margin)) = collateral.margin_by_row.get(&facts.ix) {
                     // Short-option maintenance IS the initial requirement recomputed at
                     // current marks, which a live sample already reflects.
-                    let converted = convert(*margin, &meta.quote)?;
+                    let converted = convert(*margin, &facts.quote)?;
                     initial += converted;
                     maintenance += converted;
                 }
             }
-            let mut reserved: Vec<(&Asset, &Decimal)> = collateral.reserved_cash.iter().collect();
-            reserved.sort_by_key(|(asset, _)| *asset);
-            for (asset, amount) in reserved {
+            // `reserved_cash` is a BTreeMap: already in ascending asset order.
+            for (asset, amount) in &collateral.reserved_cash {
                 restricted += convert(*amount, asset)?;
             }
         }
