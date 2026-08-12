@@ -16,6 +16,7 @@
 
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
+use rustc_hash::FxHashMap;
 use serde::Serialize;
 use time::OffsetDateTime;
 
@@ -608,6 +609,29 @@ pub fn stress_scenarios(
         (true, Some(ts)) => analytics.resolve_at(ts).ok(),
         _ => None,
     };
+    // Scenario-invariant base valuations, hoisted out of the scenario loop: each positioned
+    // option row's unshifted model value (`spot_mult = 1, vol_shift = 0`) is identical for
+    // every scenario, so compute it once here instead of once per option per scenario
+    // (American rows re-price a full CRR tree per valuation). A row whose base valuation
+    // fails keeps its failure reason so every scenario still records the exact same
+    // `intrinsic_only (reason)` note the per-scenario computation produced.
+    let base_values: FxHashMap<usize, Result<f64, String>> = match (inputs.as_ref(), ts) {
+        (Some(inputs), Some(ts)) => state
+            .registry
+            .iter()
+            .filter(|(ix, _, meta)| {
+                meta.asset_class == AssetClass::Option && !state.positions[ix.0].is_zero()
+            })
+            .map(|(ix, _, meta)| {
+                (
+                    ix.0,
+                    value_option_row_shifted(state, meta, analytics, inputs, ts, 1.0, 0.0)
+                        .map(|valued| valued.value.price),
+                )
+            })
+            .collect(),
+        _ => FxHashMap::default(),
+    };
     scenarios
         .iter()
         .map(|scenario| {
@@ -616,6 +640,7 @@ pub fn stress_scenarios(
                 scenario,
                 analytics,
                 inputs.as_ref(),
+                &base_values,
                 ts,
                 currency,
                 fx,
@@ -632,6 +657,7 @@ fn run_scenario(
     scenario: &StressScenario,
     analytics: &AnalyticsConfig,
     inputs: Option<&ResolvedInputs>,
+    base_values: &FxHashMap<usize, Result<f64, String>>,
     ts: Option<OffsetDateTime>,
     currency: &Asset,
     fx: &FxTable,
@@ -649,7 +675,15 @@ fn run_scenario(
         }
         let row_pnl = if meta.asset_class == AssetClass::Option {
             match option_row_pnl(
-                state, analytics, inputs, ts, meta, position, factor, vol_shift,
+                state,
+                analytics,
+                inputs,
+                base_values.get(&ix.0),
+                ts,
+                meta,
+                position,
+                factor,
+                vol_shift,
             ) {
                 Some((amount, note, intrinsic)) => {
                     intrinsic_used |= intrinsic;
@@ -688,6 +722,7 @@ fn option_row_pnl(
     state: &GlobalState,
     analytics: &AnalyticsConfig,
     inputs: Option<&ResolvedInputs>,
+    base_value: Option<&Result<f64, String>>,
     ts: Option<OffsetDateTime>,
     meta: &InstrumentMeta,
     position: Decimal,
@@ -698,7 +733,13 @@ fn option_row_pnl(
     let underlying_mid = state.mid_or_last(underlying)?;
     let contracts = position * class_multiplier(meta);
     if let (Some(inputs), Some(ts)) = (inputs, ts) {
-        match model_pnl_per_unit(state, analytics, inputs, ts, meta, factor, vol_shift) {
+        // The model path is only reachable when the base map was built (same inputs/ts
+        // gate) and this row was positioned (the caller skips zero positions), so its
+        // hoisted base valuation is always present.
+        let base_value = base_value.expect("base valuation precomputed for positioned option row");
+        match model_pnl_per_unit(
+            state, analytics, inputs, ts, meta, base_value, factor, vol_shift,
+        ) {
             Ok((per_unit, model)) => return Some((per_unit * contracts, model, false)),
             Err(reason) => {
                 return intrinsic_pnl(meta, underlying_mid, factor, contracts)
@@ -710,25 +751,29 @@ fn option_row_pnl(
         .map(|amount| (amount, "intrinsic_only".to_owned(), true))
 }
 
-/// Model-path per-unit value change: shifted spot (and shifted vol) minus base, both under
-/// the same named P4 model.
+/// Model-path per-unit value change: shifted spot (and shifted vol) minus the hoisted
+/// scenario-invariant base, both under the same named P4 model.
+#[allow(clippy::too_many_arguments)]
 fn model_pnl_per_unit(
     state: &GlobalState,
     analytics: &AnalyticsConfig,
     inputs: &ResolvedInputs,
     ts: OffsetDateTime,
     meta: &InstrumentMeta,
+    base_value: &Result<f64, String>,
     factor: Decimal,
     vol_shift: f64,
 ) -> Result<(Decimal, String), String> {
-    let base = value_option_row_shifted(state, meta, analytics, inputs, ts, 1.0, 0.0)?;
+    // Base failure first (the pre-hoist evaluation order), so the per-scenario fallback
+    // reason is byte-identical to computing the base inline.
+    let base_price = *base_value.as_ref().map_err(Clone::clone)?;
     let spot_mult = factor
         .to_f64()
         .filter(|mult| mult.is_finite() && *mult >= 0.0)
         .ok_or_else(|| "non-finite spot shift".to_owned())?;
     let shifted =
         value_option_row_shifted(state, meta, analytics, inputs, ts, spot_mult, vol_shift)?;
-    let per_unit = Decimal::from_f64(shifted.value.price - base.value.price)
+    let per_unit = Decimal::from_f64(shifted.value.price - base_price)
         .ok_or_else(|| "non-finite model value".to_owned())?;
     Ok((per_unit, shifted.model))
 }
@@ -1186,5 +1231,345 @@ mod tests {
             );
             assert_eq!(fused_working.to_string(), shared_working.to_string());
         }
+    }
+
+    // ------------------------------------------------------------------------------
+    // Stress base-hoist oracle: the pre-hoist implementation (base revalued inside
+    // EVERY scenario), kept verbatim as the executable contract the hoisted path must
+    // reproduce byte-for-byte — pnl strings, model notes, and skips alike.
+    // ------------------------------------------------------------------------------
+
+    fn oracle_model_pnl_per_unit(
+        state: &GlobalState,
+        analytics: &AnalyticsConfig,
+        inputs: &ResolvedInputs,
+        ts: OffsetDateTime,
+        meta: &InstrumentMeta,
+        factor: Decimal,
+        vol_shift: f64,
+    ) -> Result<(Decimal, String), String> {
+        let base = value_option_row_shifted(state, meta, analytics, inputs, ts, 1.0, 0.0)?;
+        let spot_mult = factor
+            .to_f64()
+            .filter(|mult| mult.is_finite() && *mult >= 0.0)
+            .ok_or_else(|| "non-finite spot shift".to_owned())?;
+        let shifted =
+            value_option_row_shifted(state, meta, analytics, inputs, ts, spot_mult, vol_shift)?;
+        let per_unit = Decimal::from_f64(shifted.value.price - base.value.price)
+            .ok_or_else(|| "non-finite model value".to_owned())?;
+        Ok((per_unit, shifted.model))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn oracle_option_row_pnl(
+        state: &GlobalState,
+        analytics: &AnalyticsConfig,
+        inputs: Option<&ResolvedInputs>,
+        ts: Option<OffsetDateTime>,
+        meta: &InstrumentMeta,
+        position: Decimal,
+        factor: Decimal,
+        vol_shift: f64,
+    ) -> Option<(Decimal, String, bool)> {
+        let underlying = meta.option_underlying.as_ref()?;
+        let underlying_mid = state.mid_or_last(underlying)?;
+        let contracts = position * class_multiplier(meta);
+        if let (Some(inputs), Some(ts)) = (inputs, ts) {
+            match oracle_model_pnl_per_unit(state, analytics, inputs, ts, meta, factor, vol_shift) {
+                Ok((per_unit, model)) => return Some((per_unit * contracts, model, false)),
+                Err(reason) => {
+                    return intrinsic_pnl(meta, underlying_mid, factor, contracts)
+                        .map(|amount| (amount, format!("intrinsic_only ({reason})"), true))
+                }
+            }
+        }
+        intrinsic_pnl(meta, underlying_mid, factor, contracts)
+            .map(|amount| (amount, "intrinsic_only".to_owned(), true))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn oracle_run_scenario(
+        state: &GlobalState,
+        scenario: &StressScenario,
+        analytics: &AnalyticsConfig,
+        inputs: Option<&ResolvedInputs>,
+        ts: Option<OffsetDateTime>,
+        currency: &Asset,
+        fx: &FxTable,
+        base_equity: Decimal,
+    ) -> crate::Result<StressScenarioResult> {
+        let factor = Decimal::ONE + scenario.spot_shift_pct / Decimal::from(100u64);
+        let vol_shift = scenario.vol_shift_abs.unwrap_or(0.0);
+        let mut pnl = Decimal::ZERO;
+        let mut notes: Vec<String> = Vec::new();
+        let mut intrinsic_used = false;
+        for (ix, id, meta) in state.registry.iter() {
+            let position = state.positions[ix.0];
+            if position.is_zero() {
+                continue;
+            }
+            let row_pnl = if meta.asset_class == AssetClass::Option {
+                match oracle_option_row_pnl(
+                    state, analytics, inputs, ts, meta, position, factor, vol_shift,
+                ) {
+                    Some((amount, note, intrinsic)) => {
+                        intrinsic_used |= intrinsic;
+                        notes.push(format!("{id}: {note}"));
+                        amount
+                    }
+                    None => {
+                        notes.push(format!("{id}: no_mark_skipped"));
+                        continue;
+                    }
+                }
+            } else {
+                let Some(mid) = state.mid_or_last_ix(ix.0) else {
+                    notes.push(format!("{id}: no_mark_skipped"));
+                    continue;
+                };
+                position * mid * (factor - Decimal::ONE) * class_multiplier(meta)
+            };
+            pnl += convert_in(state, fx, row_pnl, &meta.quote, currency)?;
+        }
+        if scenario.vol_shift_abs.is_some() && intrinsic_used {
+            notes.push("vol_shift_abs ignored on intrinsic_only rows".into());
+        }
+        Ok(StressScenarioResult {
+            name: scenario.name.clone(),
+            pnl: pnl.to_string(),
+            equity_after: (base_equity + pnl).to_string(),
+            model_notes: notes,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn oracle_stress(
+        state: &GlobalState,
+        scenarios: &[StressScenario],
+        analytics: &AnalyticsConfig,
+        ts: Option<OffsetDateTime>,
+        currency: &Asset,
+        fx: &FxTable,
+        base_equity: Decimal,
+    ) -> crate::Result<Vec<StressScenarioResult>> {
+        let inputs = match (analytics.enabled, ts) {
+            (true, Some(ts)) => analytics.resolve_at(ts).ok(),
+            _ => None,
+        };
+        scenarios
+            .iter()
+            .map(|scenario| {
+                oracle_run_scenario(
+                    state,
+                    scenario,
+                    analytics,
+                    inputs.as_ref(),
+                    ts,
+                    currency,
+                    fx,
+                    base_equity,
+                )
+            })
+            .collect()
+    }
+
+    /// SPY-underlying cash option contract for the stress fixture.
+    fn stress_contract(
+        kind: OptionKind,
+        style: OptionExerciseStyle,
+        strike: i64,
+        expiry_ts: OffsetDateTime,
+    ) -> OptionContractMeta {
+        OptionContractMeta {
+            contract_multiplier: dec(100),
+            tick_size: Decimal::new(1, 2),
+            margin_initial_rate: None,
+            expiry: "2026-09-18".into(),
+            expiry_ts,
+            exercise_style: style,
+            settlement: OptionSettlement::Cash,
+            deliverable_qty: None,
+            premium_currency: Asset::new("USD"),
+            auto_exercise_threshold: Decimal::new(1, 2),
+            kind,
+            strike: dec(strike),
+            underlying: iid("SPY"),
+            effective_ts: OffsetDateTime::UNIX_EPOCH,
+            provenance: "test".into(),
+        }
+    }
+
+    /// Enabled analytics with constant sourced inputs for the stress fixture.
+    fn stress_analytics() -> AnalyticsConfig {
+        let constant = |field: &str, value: f64| {
+            Some(crate::analytics::InputSource::constant(field, value, "manual:test").unwrap())
+        };
+        AnalyticsConfig {
+            enabled: true,
+            rate: constant("analytics.rate", 0.03),
+            div_yield: constant("analytics.div_yield", 0.01),
+            vol: constant("analytics.vol", 0.25),
+            ..AnalyticsConfig::default()
+        }
+    }
+
+    /// Mixed stress fixture: SPY-marked BSM European call (long), CRR American put
+    /// (short), a base-failure row (already expired at NOW), and a row whose underlying
+    /// has no mark.
+    fn stress_fixture() -> (GlobalState, AnalyticsConfig, FxTable) {
+        use OptionExerciseStyle::{American, European};
+        use OptionKind::{Call, Put};
+        let mut nomark = stress_contract(Call, European, 50, EXPIRY);
+        nomark.underlying = iid("GHOST");
+        let option = |symbol, contract| InstrumentMeta::option_meta(symbol, "USD", contract);
+        let expired = datetime!(2026-05-01 20:00:00 UTC);
+        let instruments = HashMap::from([
+            (iid("SPY"), InstrumentMeta::spot("SPY", "USD")),
+            (
+                iid("CALLE"),
+                option("CALLE", stress_contract(Call, European, 100, EXPIRY)),
+            ),
+            (
+                iid("PUTA"),
+                option("PUTA", stress_contract(Put, American, 110, EXPIRY)),
+            ),
+            (
+                iid("EXPC"),
+                option("EXPC", stress_contract(Call, European, 90, expired)),
+            ),
+            (iid("NOMARK"), option("NOMARK", nomark)),
+        ]);
+        let balances = HashMap::from([(Asset::new("USD"), dec(100_000))]);
+        let mut state =
+            GlobalState::new(InstrumentRegistry::from_instruments(instruments), balances);
+        let spy = state.registry.index_of(&iid("SPY")).unwrap().0;
+        state.l1[spy] = Some((NOW, dec(100), dec(100)));
+        for (symbol, qty) in [("CALLE", 2), ("PUTA", -1), ("EXPC", 1), ("NOMARK", 3)] {
+            let ix = state.registry.index_of(&iid(symbol)).unwrap().0;
+            state.positions[ix] = dec(qty);
+        }
+        let fx = FxTable::from_registry(&state.registry).unwrap();
+        (state, stress_analytics(), fx)
+    }
+
+    fn stress_fixture_scenarios() -> Vec<StressScenario> {
+        vec![
+            StressScenario {
+                name: "down20".into(),
+                spot_shift_pct: dec(-20),
+                vol_shift_abs: Some(0.10),
+            },
+            StressScenario {
+                name: "up10".into(),
+                spot_shift_pct: dec(10),
+                vol_shift_abs: None,
+            },
+            StressScenario {
+                name: "flat".into(),
+                spot_shift_pct: Decimal::ZERO,
+                vol_shift_abs: None,
+            },
+        ]
+    }
+
+    /// The hoisted-base stress path reproduces the pre-hoist per-scenario oracle exactly
+    /// on a multi-scenario multi-option book, and stays byte-identical across runs.
+    #[test]
+    fn stress_hoisted_bases_match_per_scenario_oracle() {
+        let (state, analytics, fx) = stress_fixture();
+        let scenarios = stress_fixture_scenarios();
+        let usd = Asset::new("USD");
+        let equity = dec(100_000);
+        let hoisted =
+            stress_scenarios(&state, &scenarios, &analytics, Some(NOW), &usd, &fx, equity).unwrap();
+        let oracle =
+            oracle_stress(&state, &scenarios, &analytics, Some(NOW), &usd, &fx, equity).unwrap();
+        assert_eq!(
+            serde_json::to_string(&hoisted).unwrap(),
+            serde_json::to_string(&oracle).unwrap(),
+            "hoisted bases must reproduce the per-scenario computation exactly"
+        );
+        // The model path genuinely ran: BSM on the European row, CRR on the American row.
+        assert!(
+            hoisted[0]
+                .model_notes
+                .iter()
+                .any(|note| note == "test:CALLE: black_scholes_merton"),
+            "{:?}",
+            hoisted[0].model_notes
+        );
+        assert!(
+            hoisted[0]
+                .model_notes
+                .iter()
+                .any(|note| note.starts_with("test:PUTA: crr_binomial")),
+            "{:?}",
+            hoisted[0].model_notes
+        );
+        let rerun =
+            stress_scenarios(&state, &scenarios, &analytics, Some(NOW), &usd, &fx, equity).unwrap();
+        assert_eq!(
+            serde_json::to_string(&hoisted).unwrap(),
+            serde_json::to_string(&rerun).unwrap(),
+            "stress output must be byte-identical across runs"
+        );
+    }
+
+    /// A row whose (hoisted) base valuation fails still records the identical
+    /// `intrinsic_only (reason)` note in EVERY scenario, and rows without an underlying
+    /// mark keep their per-scenario `no_mark_skipped` note.
+    #[test]
+    fn stress_base_failure_note_recorded_per_scenario() {
+        let (state, analytics, fx) = stress_fixture();
+        let scenarios = stress_fixture_scenarios();
+        let usd = Asset::new("USD");
+        let results = stress_scenarios(
+            &state,
+            &scenarios,
+            &analytics,
+            Some(NOW),
+            &usd,
+            &fx,
+            dec(100_000),
+        )
+        .unwrap();
+        assert_eq!(results.len(), scenarios.len());
+        let expc_note_of = |result: &StressScenarioResult| {
+            result
+                .model_notes
+                .iter()
+                .find(|note| note.starts_with("test:EXPC: "))
+                .cloned()
+                .unwrap_or_else(|| panic!("missing EXPC note in {:?}", result.model_notes))
+        };
+        let first_note = expc_note_of(&results[0]);
+        assert!(
+            first_note.starts_with("test:EXPC: intrinsic_only (expired at evaluation ts"),
+            "{first_note}"
+        );
+        for result in &results {
+            assert_eq!(
+                expc_note_of(result),
+                first_note,
+                "base-failure note must be identical in every scenario"
+            );
+            assert!(
+                result
+                    .model_notes
+                    .iter()
+                    .any(|note| note == "test:NOMARK: no_mark_skipped"),
+                "{:?}",
+                result.model_notes
+            );
+        }
+        // Scenarios with a configured vol shift also call out the intrinsic-only rows.
+        assert!(
+            results[0]
+                .model_notes
+                .iter()
+                .any(|note| note == "vol_shift_abs ignored on intrinsic_only rows"),
+            "{:?}",
+            results[0].model_notes
+        );
     }
 }

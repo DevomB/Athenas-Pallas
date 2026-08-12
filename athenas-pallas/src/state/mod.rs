@@ -20,7 +20,7 @@ use crate::events::StrategyId;
 use crate::events::{BookL2Snapshot, FillRecord, RejectionRecord};
 use crate::instrument::{Asset, InstrumentId};
 use rust_decimal::Decimal;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 use time::{Date, OffsetDateTime};
 
@@ -153,29 +153,55 @@ pub(crate) struct ValuationPlan {
     /// shared cash, already counted in its own bucket (e.g. the base of an FX conversion
     /// row).
     pub(crate) row_skipped_as_shared_cash: Vec<bool>,
+    /// Rows [`GlobalState::debug_assert_reconciled`] checks balances-vs-positions on
+    /// (ascending): cash-regime rows whose base asset no other cash-regime row shares and
+    /// is not itself a registry quote currency (that balance is shared cash, not the row's
+    /// position authority).
+    pub(crate) reconciled_base_rows: Vec<usize>,
+    /// Equity-class rows (ascending): the short-ledger reconciliation sweep's domain.
+    pub(crate) equity_rows: Vec<usize>,
 }
 
 impl ValuationPlan {
     fn build(registry: &InstrumentRegistry) -> Self {
+        let cash_regime = |meta: &InstrumentMeta| {
+            !matches!(
+                meta.asset_class,
+                crate::instrument::AssetClass::Future | crate::instrument::AssetClass::Perpetual
+            )
+        };
         let quotes: std::collections::BTreeSet<&Asset> =
             registry.iter().map(|(_, _, meta)| &meta.quote).collect();
         let bucket_assets: Vec<Asset> = quotes.into_iter().cloned().collect();
         let bucket_of = |asset: &Asset| bucket_assets.binary_search(asset);
+        let mut base_row_counts: FxHashMap<&Asset, usize> = FxHashMap::default();
+        for (_, _, meta) in registry.iter() {
+            if cash_regime(meta) {
+                *base_row_counts.entry(&meta.base).or_insert(0) += 1;
+            }
+        }
         let mut row_bucket = Vec::with_capacity(registry.len());
         let mut row_skipped_as_shared_cash = Vec::with_capacity(registry.len());
-        for (_, _, meta) in registry.iter() {
+        let mut reconciled_base_rows = Vec::new();
+        let mut equity_rows = Vec::new();
+        for (ix, _, meta) in registry.iter() {
             let bucket = bucket_of(&meta.quote).expect("every quote asset is a bucket");
             row_bucket.push(u32::try_from(bucket).expect("bucket count fits u32"));
-            let cash_regime = !matches!(
-                meta.asset_class,
-                crate::instrument::AssetClass::Future | crate::instrument::AssetClass::Perpetual
-            );
-            row_skipped_as_shared_cash.push(cash_regime && bucket_of(&meta.base).is_ok());
+            let base_is_bucket = bucket_of(&meta.base).is_ok();
+            row_skipped_as_shared_cash.push(cash_regime(meta) && base_is_bucket);
+            if cash_regime(meta) && base_row_counts.get(&meta.base) == Some(&1) && !base_is_bucket {
+                reconciled_base_rows.push(ix.0);
+            }
+            if meta.asset_class == crate::instrument::AssetClass::Equity {
+                equity_rows.push(ix.0);
+            }
         }
         Self {
             bucket_assets,
             row_bucket,
             row_skipped_as_shared_cash,
+            reconciled_base_rows,
+            equity_rows,
         }
     }
 }
@@ -434,52 +460,35 @@ impl GlobalState {
         if !cfg!(debug_assertions) {
             return;
         }
-        let cash_regime = |meta: &InstrumentMeta| {
-            !matches!(
-                meta.asset_class,
-                crate::instrument::AssetClass::Future | crate::instrument::AssetClass::Perpetual
-            )
-        };
-        let quotes: FxHashSet<&Asset> = self
-            .registry
-            .iter()
-            .map(|(_, _, meta)| &meta.quote)
-            .collect();
-        let mut base_rows: FxHashMap<&Asset, usize> = FxHashMap::default();
-        for (_, _, meta) in self.registry.iter() {
-            if cash_regime(meta) {
-                *base_rows.entry(&meta.base).or_insert(0) += 1;
-            }
-        }
-        for (ix, id, meta) in self.registry.iter() {
-            if !cash_regime(meta)
-                || base_rows.get(&meta.base) != Some(&1)
-                || quotes.contains(&meta.base)
-            {
-                continue;
-            }
+        // WHICH rows to check is pure registry topology, precomputed once per run on the
+        // valuation plan (instead of rebuilding a quote set and base-uniqueness map on
+        // every call); the assertions themselves still read live balances/positions.
+        let plan = self.valuation_plan();
+        for &row in &plan.reconciled_base_rows {
+            let ix = crate::instrument::InstrumentIndex(row);
+            let id = self.registry.id(ix).expect("planned row is registered");
+            let meta = self.registry.meta(ix).expect("planned row has metadata");
             let balance = self
                 .balances
                 .get(&meta.base)
                 .copied()
                 .unwrap_or(Decimal::ZERO);
             assert_eq!(
-                balance, self.positions[ix.0],
+                balance, self.positions[row],
                 "unreconciled {id}: balances[{}] != positions[{}]",
-                meta.base, ix.0
+                meta.base, row
             );
         }
         if self.short.is_active() {
-            for (ix, id, meta) in self.registry.iter() {
-                if meta.asset_class != crate::instrument::AssetClass::Equity {
-                    continue;
-                }
-                let expected = (-self.positions[ix.0]).max(Decimal::ZERO);
+            for &row in &plan.equity_rows {
+                let ix = crate::instrument::InstrumentIndex(row);
+                let id = self.registry.id(ix).expect("planned row is registered");
+                let expected = (-self.positions[row]).max(Decimal::ZERO);
                 assert_eq!(
-                    self.short.borrowed_qty(ix.0),
+                    self.short.borrowed_qty(row),
                     expected,
                     "unreconciled short ledger {id}: borrowed_qty != max(-positions[{}], 0)",
-                    ix.0
+                    row
                 );
             }
         }
@@ -762,6 +771,140 @@ mod tests {
         assert!(plan.row_skipped_as_shared_cash[eurusd]);
         assert!(!plan.row_skipped_as_shared_cash[aaa]);
         assert!(!plan.row_skipped_as_shared_cash[perp_ix]);
+    }
+
+    /// From-scratch recomputation of the reconciliation topology with the original
+    /// per-call predicates: (checkable unique-base cash-regime rows, equity rows).
+    fn recomputed_reconciliation_facts(state: &GlobalState) -> (Vec<usize>, Vec<usize>) {
+        let cash_regime = |meta: &InstrumentMeta| {
+            !matches!(
+                meta.asset_class,
+                crate::instrument::AssetClass::Future | crate::instrument::AssetClass::Perpetual
+            )
+        };
+        let quotes: std::collections::BTreeSet<&Asset> = state
+            .registry
+            .iter()
+            .map(|(_, _, meta)| &meta.quote)
+            .collect();
+        let mut base_rows: HashMap<&Asset, usize> = HashMap::new();
+        for (_, _, meta) in state.registry.iter() {
+            if cash_regime(meta) {
+                *base_rows.entry(&meta.base).or_insert(0) += 1;
+            }
+        }
+        let reconciled = state
+            .registry
+            .iter()
+            .filter(|(_, _, meta)| {
+                cash_regime(meta)
+                    && base_rows.get(&meta.base) == Some(&1)
+                    && !quotes.contains(&meta.base)
+            })
+            .map(|(ix, _, _)| ix.0)
+            .collect();
+        let equity = state
+            .registry
+            .iter()
+            .filter(|(_, _, meta)| meta.asset_class == crate::instrument::AssetClass::Equity)
+            .map(|(ix, _, _)| ix.0)
+            .collect();
+        (reconciled, equity)
+    }
+
+    /// The plan's precomputed reconciliation topology matches a from-scratch recomputation
+    /// of the original per-call predicates on a mixed registry (forex + equities sharing a
+    /// base + unique-base rows + perp).
+    #[test]
+    fn valuation_plan_reconciliation_facts_match_recomputation() {
+        let mut perp = InstrumentMeta::perpetual("P", "USD", Some(Decimal::from(2u64)), None);
+        perp.margin_maintenance_rate = Some(Decimal::new(5, 2));
+        let equity = |base: &str, quote: &str| {
+            let mut meta = InstrumentMeta::spot(base, quote);
+            meta.asset_class = crate::instrument::AssetClass::Equity;
+            meta
+        };
+        let instruments = HashMap::from([
+            // AAA is a unique cash-regime base; the two BBB rows share theirs.
+            (
+                crate::instrument::InstrumentId::new("test", "AAAUSD"),
+                equity("AAA", "USD"),
+            ),
+            (
+                crate::instrument::InstrumentId::new("test", "BBBUSD"),
+                equity("BBB", "USD"),
+            ),
+            (
+                crate::instrument::InstrumentId::new("test", "BBBEUR"),
+                equity("BBB", "EUR"),
+            ),
+            (
+                crate::instrument::InstrumentId::new("fx", "EURUSD"),
+                forex_meta("EUR", "USD"),
+            ),
+            (crate::instrument::InstrumentId::new("test", "PERP"), perp),
+        ]);
+        let registry = InstrumentRegistry::from_instruments(instruments);
+        let state = GlobalState::new(registry, HashMap::new());
+        let plan = state.valuation_plan();
+        let (expected_reconciled, expected_equity) = recomputed_reconciliation_facts(&state);
+        assert_eq!(plan.reconciled_base_rows, expected_reconciled);
+        assert_eq!(plan.equity_rows, expected_equity);
+        // Sanity on the fixture: AAA (unique base, not a quote) is checked; the shared-base
+        // BBB rows, the EURUSD row (base EUR is a quote), and the perp are not.
+        let ix_of = |exchange: &str, symbol: &str| {
+            state
+                .registry
+                .index_of(&crate::instrument::InstrumentId::new(exchange, symbol))
+                .unwrap()
+                .0
+        };
+        assert_eq!(plan.reconciled_base_rows, vec![ix_of("test", "AAAUSD")]);
+        assert_eq!(plan.equity_rows.len(), 3);
+    }
+
+    /// The precomputed-topology reconciliation still panics in debug builds on an injected
+    /// balance-vs-position violation (never weakened by the plan reuse).
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "unreconciled")]
+    fn debug_assert_reconciled_panics_on_injected_violation() {
+        let mut equity = InstrumentMeta::spot("AAA", "USD");
+        equity.asset_class = crate::instrument::AssetClass::Equity;
+        let instruments = HashMap::from([(
+            crate::instrument::InstrumentId::new("test", "AAAUSD"),
+            equity,
+        )]);
+        let registry = InstrumentRegistry::from_instruments(instruments);
+        let mut state = GlobalState::new(registry, HashMap::new());
+        // Position without the matching AAA balance: unreconciled by construction.
+        state.positions[0] = Decimal::ONE;
+        state.debug_assert_reconciled();
+    }
+
+    /// The short-ledger arm of the precomputed reconciliation also still panics on an
+    /// injected borrowed-vs-position violation.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "unreconciled short ledger")]
+    fn debug_assert_reconciled_panics_on_short_ledger_violation() {
+        let mut equity = InstrumentMeta::spot("AAA", "USD");
+        equity.asset_class = crate::instrument::AssetClass::Equity;
+        let instruments = HashMap::from([(
+            crate::instrument::InstrumentId::new("test", "AAAUSD"),
+            equity,
+        )]);
+        let registry = InstrumentRegistry::from_instruments(instruments);
+        let mut state = GlobalState::new(
+            registry,
+            HashMap::from([(Asset("AAA".into()), Decimal::NEGATIVE_ONE)]),
+        );
+        state
+            .short
+            .activate("reg_t_simple", Decimal::new(5, 1), Decimal::new(3, 1));
+        // Short position with no borrow recorded in the ledger.
+        state.positions[0] = Decimal::NEGATIVE_ONE;
+        state.debug_assert_reconciled();
     }
 
     /// Fail-closed error naming visits buckets in ascending order: with two unbindable

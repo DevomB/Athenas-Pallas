@@ -462,7 +462,20 @@ impl MboBook {
             existing.price
         };
         let size = event.size;
-        let prior_index = self.queue_index(existing.side, existing.price, event.order_id);
+        // O(1) fast path: a same-side/same-price modify to a positive size <= existing keeps
+        // queue priority at the SAME index (the venue priority rule), so the former
+        // queue_index + remove_order + insert-at-index round trip provably reproduced the
+        // original queue — mutate the resting size in place and leave the queue untouched.
+        if side == existing.side
+            && price == existing.price
+            && size > Decimal::ZERO
+            && size <= existing.size
+        {
+            if let Some(order) = self.orders.get_mut(&event.order_id) {
+                order.size = size;
+            }
+            return Ok(());
+        }
         self.remove_order(event.order_id);
         if size <= Decimal::ZERO {
             return Ok(());
@@ -474,28 +487,14 @@ impl MboBook {
             side,
         };
         self.orders.insert(event.order_id, order);
-        // Size increase or price/side change loses queue priority; size decrease keeps place.
-        let keep_priority =
-            price == existing.price && side == existing.side && size <= existing.size;
+        // Reaching here means a size increase or price/side change (priority-keeping
+        // modifies took the in-place fast path above), which loses queue priority.
         let queue = match side {
             BookSide::Bid => self.bids.entry(price).or_default(),
             BookSide::Ask => self.asks.entry(price).or_default(),
         };
-        if keep_priority {
-            let idx = prior_index.unwrap_or(queue.len()).min(queue.len());
-            queue.insert(idx, event.order_id);
-        } else {
-            queue.push_back(event.order_id);
-        }
+        queue.push_back(event.order_id);
         Ok(())
-    }
-
-    fn queue_index(&self, side: BookSide, price: Decimal, order_id: u64) -> Option<usize> {
-        let queue = match side {
-            BookSide::Bid => self.bids.get(&price)?,
-            BookSide::Ask => self.asks.get(&price)?,
-        };
-        queue.iter().position(|id| *id == order_id)
     }
 
     fn cancel_order(&mut self, event: &MboEvent) -> Result<()> {
@@ -579,6 +578,123 @@ mod tests {
             flags: MboFlags::default(),
         })
         .unwrap();
+    }
+
+    fn modify(id: u64, side: BookSide, price: i64, size: i64, seq: u64) -> MboEvent {
+        MboEvent {
+            instrument: instrument(),
+            ts: ts(seq as i64),
+            order_id: id,
+            price: Decimal::from(price),
+            size: Decimal::from(size),
+            action: MboAction::Modify,
+            side: Some(side),
+            sequence: Some(seq),
+            flags: MboFlags::default(),
+        }
+    }
+
+    /// FIFO order ids at one price level (empty when the level does not exist).
+    fn queue_ids(book: &MboBook, side: BookSide, price: i64) -> Vec<u64> {
+        let levels = match side {
+            BookSide::Bid => &book.bids,
+            BookSide::Ask => &book.asks,
+        };
+        levels
+            .get(&Decimal::from(price))
+            .map(|q| q.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn modify_size_decrease_keeps_queue_position_in_place() {
+        let mut book = MboBook::new();
+        seed_valid(&mut book, 1);
+        book.apply(&add(1, BookSide::Bid, 100, 5, 2)).unwrap();
+        book.apply(&add(2, BookSide::Bid, 100, 7, 3)).unwrap();
+        book.apply(&add(3, BookSide::Bid, 100, 9, 4)).unwrap();
+        assert_eq!(queue_ids(&book, BookSide::Bid, 100), vec![1, 2, 3]);
+
+        // Middle order decreases size: queue position preserved, size updated.
+        book.apply(&modify(2, BookSide::Bid, 100, 4, 5)).unwrap();
+        assert_eq!(queue_ids(&book, BookSide::Bid, 100), vec![1, 2, 3]);
+        assert_eq!(book.orders.get(&2).unwrap().size, Decimal::from(4));
+        assert_eq!(book.orders.get(&2).unwrap().price, Decimal::from(100));
+        assert_eq!(book.orders.get(&2).unwrap().side, BookSide::Bid);
+
+        // Aggregate depth reflects the in-place decrease: 5 + 4 + 9 = 18.
+        assert_eq!(
+            book.depth(BookSide::Bid),
+            vec![(Decimal::from(100), Decimal::from(18))]
+        );
+        assert_eq!(book.order_count(), 3);
+    }
+
+    #[test]
+    fn modify_equal_size_keeps_queue_position() {
+        let mut book = MboBook::new();
+        seed_valid(&mut book, 1);
+        book.apply(&add(1, BookSide::Ask, 101, 5, 2)).unwrap();
+        book.apply(&add(2, BookSide::Ask, 101, 7, 3)).unwrap();
+        book.apply(&add(3, BookSide::Ask, 101, 9, 4)).unwrap();
+
+        book.apply(&modify(2, BookSide::Ask, 101, 7, 5)).unwrap();
+        assert_eq!(queue_ids(&book, BookSide::Ask, 101), vec![1, 2, 3]);
+        assert_eq!(book.orders.get(&2).unwrap().size, Decimal::from(7));
+        assert_eq!(
+            book.depth(BookSide::Ask),
+            vec![(Decimal::from(101), Decimal::from(21))]
+        );
+    }
+
+    #[test]
+    fn modify_size_increase_loses_queue_priority() {
+        let mut book = MboBook::new();
+        seed_valid(&mut book, 1);
+        book.apply(&add(1, BookSide::Bid, 100, 5, 2)).unwrap();
+        book.apply(&add(2, BookSide::Bid, 100, 7, 3)).unwrap();
+        book.apply(&add(3, BookSide::Bid, 100, 9, 4)).unwrap();
+
+        book.apply(&modify(2, BookSide::Bid, 100, 8, 5)).unwrap();
+        assert_eq!(queue_ids(&book, BookSide::Bid, 100), vec![1, 3, 2]);
+        assert_eq!(book.orders.get(&2).unwrap().size, Decimal::from(8));
+        assert_eq!(
+            book.depth(BookSide::Bid),
+            vec![(Decimal::from(100), Decimal::from(22))]
+        );
+    }
+
+    #[test]
+    fn modify_price_change_moves_level_and_loses_priority() {
+        let mut book = MboBook::new();
+        seed_valid(&mut book, 1);
+        book.apply(&add(1, BookSide::Bid, 100, 5, 2)).unwrap();
+        book.apply(&add(2, BookSide::Bid, 100, 7, 3)).unwrap();
+        book.apply(&add(3, BookSide::Bid, 99, 9, 4)).unwrap();
+
+        // Order 2 reprices to 99 (even with a smaller size): joins the back of 99.
+        book.apply(&modify(2, BookSide::Bid, 99, 3, 5)).unwrap();
+        assert_eq!(queue_ids(&book, BookSide::Bid, 100), vec![1]);
+        assert_eq!(queue_ids(&book, BookSide::Bid, 99), vec![3, 2]);
+        assert_eq!(book.orders.get(&2).unwrap().price, Decimal::from(99));
+        assert_eq!(
+            book.depth(BookSide::Bid),
+            vec![
+                (Decimal::from(100), Decimal::from(5)),
+                (Decimal::from(99), Decimal::from(12)),
+            ]
+        );
+    }
+
+    #[test]
+    fn modify_to_zero_size_removes_order_and_prunes_level() {
+        let mut book = MboBook::new();
+        seed_valid(&mut book, 1);
+        book.apply(&add(1, BookSide::Ask, 101, 5, 2)).unwrap();
+        book.apply(&modify(1, BookSide::Ask, 101, 0, 3)).unwrap();
+        assert_eq!(book.order_count(), 0);
+        assert!(queue_ids(&book, BookSide::Ask, 101).is_empty());
+        assert!(book.asks.is_empty());
     }
 
     #[test]
