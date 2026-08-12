@@ -598,9 +598,11 @@ fn roll_universe(first_roll: OffsetDateTime) -> (GlobalState, DatedFuturesRollPo
     (state, policy)
 }
 
-/// `apply_due_rolls` with a 24-leg/23-transition policy: the idle point (no transition
-/// due) measures the per-call policy validation and allocation cost paid on every bar;
-/// the due points measure one-roll and three-roll catch-up execution.
+/// Due-roll handling with a 24-leg/23-transition policy: the idle point (no transition
+/// due) measures the per-bar cost the runner now pays — the cheap next-transition
+/// due-check that guards `apply_due_rolls`, mirroring `ReplayRun::apply_due_rolls` —
+/// while the due points measure one-roll and three-roll catch-up execution through the
+/// public (validating) entry point.
 fn bench_roll_idle(c: &mut Criterion) {
     let mut group = c.benchmark_group("roll_idle");
     let far_future = datetime!(2030-01-01 00:00:00 UTC);
@@ -609,15 +611,23 @@ fn bench_roll_idle(c: &mut Criterion) {
     let mut applied = 0usize;
     group.bench_function("idle_call_24legs", |b| {
         b.iter(|| {
-            let rolled = apply_due_rolls(
-                black_box(&mut idle_state),
-                &mut ledger,
-                &idle_policy,
-                &mut applied,
-                NOW,
-                |_| Some(dec(100)),
-            )
-            .expect("idle");
+            let due = idle_policy
+                .transitions
+                .get(applied)
+                .is_some_and(|transition| NOW >= transition.roll_at);
+            let rolled = if due {
+                apply_due_rolls(
+                    black_box(&mut idle_state),
+                    &mut ledger,
+                    &idle_policy,
+                    &mut applied,
+                    NOW,
+                    |_| Some(dec(100)),
+                )
+                .expect("idle")
+            } else {
+                0
+            };
             black_box(rolled);
         });
     });
@@ -683,8 +693,10 @@ fn flatten_universe(n_pos: usize, n_fills: usize) -> GlobalState {
 }
 
 /// `dispatch_event_sync(ControlEvent::Flatten)`: cancel-all plus one market close per
-/// nonzero position, each taking a full `GlobalState::snapshot()` clone — so the cost
-/// scales with positions x accumulated fill-log size.
+/// nonzero position, borrowing live state (no per-position `GlobalState::snapshot()`
+/// clone) — so the cost scales with positions, independent of accumulated fill-log size.
+/// The `snapshot_clone_grown_10k_fills` point keeps tracking the cost of the owned
+/// `snapshot()` copy the control path no longer takes.
 fn bench_flatten(c: &mut Criterion) {
     let mut group = c.benchmark_group("flatten");
     group.sample_size(10);

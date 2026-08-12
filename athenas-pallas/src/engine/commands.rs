@@ -163,8 +163,7 @@ fn close_position_with_flatten_source_sync(
     risk: &RiskEngine,
     instrument: InstrumentId,
 ) {
-    let snapshot = state.snapshot();
-    let position = snapshot.position_qty(&instrument);
+    let position = state.position_qty(&instrument);
     if position.is_zero() {
         return;
     }
@@ -188,12 +187,12 @@ fn close_position_with_flatten_source_sync(
         leg_group: None,
         net_limit: None,
     };
-    if let Err(error) = risk.validate(&snapshot, &intent) {
+    if let Err(error) = risk.validate(state, &intent) {
         warn!(target: "athenas_pallas::engine", "flatten risk: {error}");
         record_rejection(state, RejectionKind::Risk, &intent, error.to_string());
         return;
     }
-    match dispatch_intent_sync(exec, &snapshot, &intent) {
+    match dispatch_intent_sync(exec, state, &intent) {
         Ok(events) => apply_account_events(state, events),
         Err(error) => {
             error!(target: "athenas_pallas::engine", "flatten execution: {error}");
@@ -257,7 +256,7 @@ fn replace_order_sync(
 }
 
 fn cancel_all_sync(state: &mut GlobalState, exec: &impl SyncExecutionGateway) -> Result<()> {
-    let events = exec.cancel_all(&state.snapshot())?;
+    let events = exec.cancel_all(state)?;
     apply_account_events(state, events);
     Ok(())
 }

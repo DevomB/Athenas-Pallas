@@ -323,9 +323,23 @@ pub fn apply_due_rolls(
     policy: &DatedFuturesRollPolicy,
     applied_through: &mut usize,
     ts: OffsetDateTime,
-    mut price_for: impl FnMut(&InstrumentId) -> Option<Decimal>,
+    price_for: impl FnMut(&InstrumentId) -> Option<Decimal>,
 ) -> Result<usize> {
     policy.validate()?;
+    apply_due_rolls_validated(state, ledger, policy, applied_through, ts, price_for)
+}
+
+/// [`apply_due_rolls`] for a policy already checked by [`DatedFuturesRollPolicy::validate`]
+/// (e.g. validated once at replay startup).
+#[inline]
+pub(crate) fn apply_due_rolls_validated(
+    state: &mut GlobalState,
+    ledger: &mut RollLedger,
+    policy: &DatedFuturesRollPolicy,
+    applied_through: &mut usize,
+    ts: OffsetDateTime,
+    mut price_for: impl FnMut(&InstrumentId) -> Option<Decimal>,
+) -> Result<usize> {
     let mut recorded = 0usize;
     while *applied_through < policy.transitions.len() {
         let transition = &policy.transitions[*applied_through];
@@ -750,5 +764,200 @@ mod tests {
         policy.transitions[0].to = InstrumentId::new("cme", "ESM5");
         let err = policy.validate().unwrap_err().to_string();
         assert!(err.contains("unknown leg"));
+    }
+
+    fn es_three_leg_policy() -> DatedFuturesRollPolicy {
+        DatedFuturesRollPolicy {
+            root: "ES".into(),
+            legs: vec![
+                leg("ESZ4", "2024-12-20"),
+                leg("ESH5", "2025-03-21"),
+                leg("ESM5", "2025-06-20"),
+            ],
+            transitions: vec![
+                RollTransition {
+                    roll_at: datetime!(2024-12-13 0:00 UTC),
+                    from: InstrumentId::new("cme", "ESZ4"),
+                    to: InstrumentId::new("cme", "ESH5"),
+                },
+                RollTransition {
+                    roll_at: datetime!(2025-03-14 0:00 UTC),
+                    from: InstrumentId::new("cme", "ESH5"),
+                    to: InstrumentId::new("cme", "ESM5"),
+                },
+            ],
+        }
+    }
+
+    /// Registry for the three-leg chain; `front_qty` seeds the ESZ4 position (zero = flat).
+    fn es_three_leg_state(front_qty: Decimal) -> GlobalState {
+        let mut map = HashMap::new();
+        map.insert(InstrumentId::new("cme", "ESZ4"), es_leg_meta("2024-12-20"));
+        map.insert(InstrumentId::new("cme", "ESH5"), es_leg_meta("2025-03-21"));
+        map.insert(InstrumentId::new("cme", "ESM5"), es_leg_meta("2025-06-20"));
+        let registry = InstrumentRegistry::from_instruments(map);
+        let mut balances = HashMap::new();
+        balances.insert(Asset::new("USD"), Decimal::from(100_000u64));
+        let mut state = GlobalState::new(registry, balances);
+        if !front_qty.is_zero() {
+            let front_ix = state
+                .registry
+                .index_of(&InstrumentId::new("cme", "ESZ4"))
+                .unwrap()
+                .0;
+            state.positions[front_ix] = front_qty;
+            state.average_entry_price[front_ix] = Some(Decimal::from(5000u64));
+        }
+        state
+    }
+
+    fn three_leg_marks(id: &InstrumentId) -> Option<Decimal> {
+        if id.symbol == "ESZ4" {
+            Some(Decimal::from(5100u64))
+        } else if id.symbol == "ESH5" {
+            Some(Decimal::from(5110u64))
+        } else if id.symbol == "ESM5" {
+            Some(Decimal::from(5120u64))
+        } else {
+            None
+        }
+    }
+
+    /// The crate-internal `_validated` entry must produce byte-identical results to the
+    /// public validating one on idle, single-due, catch-up, and flat-skip fixtures.
+    #[test]
+    fn validated_path_matches_public_across_fixtures() {
+        for (label, ts, front_qty, expect_recorded, expect_applied) in [
+            ("idle", datetime!(2024-12-01 0:00 UTC), Decimal::ONE, 0, 0),
+            (
+                "due_single",
+                datetime!(2024-12-13 0:00 UTC),
+                Decimal::ONE,
+                1,
+                1,
+            ),
+            (
+                "catch_up_both",
+                datetime!(2025-03-14 0:00 UTC),
+                Decimal::ONE,
+                2,
+                2,
+            ),
+            (
+                "flat_skip",
+                datetime!(2025-03-14 0:00 UTC),
+                Decimal::ZERO,
+                0,
+                2,
+            ),
+        ] {
+            let policy = es_three_leg_policy();
+
+            let mut public_state = es_three_leg_state(front_qty);
+            let mut public_ledger = RollLedger::default();
+            let mut public_applied = 0usize;
+            let public_recorded = apply_due_rolls(
+                &mut public_state,
+                &mut public_ledger,
+                &policy,
+                &mut public_applied,
+                ts,
+                three_leg_marks,
+            )
+            .unwrap();
+
+            let mut validated_state = es_three_leg_state(front_qty);
+            let mut validated_ledger = RollLedger::default();
+            let mut validated_applied = 0usize;
+            let validated_recorded = apply_due_rolls_validated(
+                &mut validated_state,
+                &mut validated_ledger,
+                &policy,
+                &mut validated_applied,
+                ts,
+                three_leg_marks,
+            )
+            .unwrap();
+
+            assert_eq!(public_recorded, expect_recorded, "{label}");
+            assert_eq!(public_applied, expect_applied, "{label}");
+            assert_eq!(validated_recorded, public_recorded, "{label}");
+            assert_eq!(validated_applied, public_applied, "{label}");
+            assert_eq!(validated_ledger, public_ledger, "{label}");
+            assert_eq!(validated_state.positions, public_state.positions, "{label}");
+            assert_eq!(validated_state.balances, public_state.balances, "{label}");
+            assert_eq!(
+                serde_json::to_string(&validated_state.fill_log).unwrap(),
+                serde_json::to_string(&public_state.fill_log).unwrap(),
+                "{label}"
+            );
+        }
+    }
+
+    /// The chained catch-up walks the position front-to-back across both transitions.
+    #[test]
+    fn catch_up_rolls_chain_position_to_last_leg() {
+        let policy = es_three_leg_policy();
+        let mut state = es_three_leg_state(Decimal::ONE);
+        let mut ledger = RollLedger::default();
+        let mut applied = 0usize;
+        let recorded = apply_due_rolls(
+            &mut state,
+            &mut ledger,
+            &policy,
+            &mut applied,
+            datetime!(2025-03-14 0:00 UTC),
+            three_leg_marks,
+        )
+        .unwrap();
+        assert_eq!(recorded, 2);
+        assert_close_open(&ledger.entries[0], "ESZ4", "ESH5");
+        assert_close_open(&ledger.entries[1], "ESH5", "ESM5");
+        let last_ix = state
+            .registry
+            .index_of(&InstrumentId::new("cme", "ESM5"))
+            .unwrap()
+            .0;
+        assert_eq!(state.positions[last_ix], Decimal::ONE);
+    }
+
+    /// Missing marks must fail with the exact same message on both entry points.
+    #[test]
+    fn missing_mark_error_text_matches_public() {
+        let policy = es_policy();
+        let front = InstrumentId::new("cme", "ESZ4");
+        let back = InstrumentId::new("cme", "ESH5");
+        let ts = datetime!(2024-12-13 0:00 UTC);
+
+        let mut public_state = two_leg_state(&front, &back);
+        let mut public_ledger = RollLedger::default();
+        let mut public_applied = 0usize;
+        let public_err = apply_due_rolls(
+            &mut public_state,
+            &mut public_ledger,
+            &policy,
+            &mut public_applied,
+            ts,
+            |_| None,
+        )
+        .unwrap_err()
+        .to_string();
+
+        let mut validated_state = two_leg_state(&front, &back);
+        let mut validated_ledger = RollLedger::default();
+        let mut validated_applied = 0usize;
+        let validated_err = apply_due_rolls_validated(
+            &mut validated_state,
+            &mut validated_ledger,
+            &policy,
+            &mut validated_applied,
+            ts,
+            |_| None,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(validated_err, public_err);
+        assert!(public_err.contains("no mark for"), "{public_err}");
     }
 }

@@ -244,6 +244,112 @@ fn lifecycle_settles_once_and_writes_blotter_rows() {
     assert_eq!(state.cash_flows.len(), 1);
 }
 
+fn write_daily_fixture(path: &std::path::Path, price: i64) {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path).unwrap();
+    writeln!(f, "ts,open,high,low,close,volume").unwrap();
+    for day in 2..=10 {
+        writeln!(f, "2024-01-{day:02},{price},{price},{price},{price},100000").unwrap();
+    }
+}
+
+/// Two dated legs with per-leg daily CSVs and one roll scheduled mid-series; the
+/// surrounding idle bars exercise the runner's cheap due-check path on every event.
+fn front_back_roll_config(front: &InstrumentId, back: &InstrumentId) -> BacktestConfig {
+    let dir = std::env::temp_dir().join("pallas_roll_idle_replay");
+    let _ = std::fs::create_dir_all(&dir);
+    let front_csv = dir.join("front.csv");
+    let back_csv = dir.join("back.csv");
+    write_daily_fixture(&front_csv, 5000);
+    write_daily_fixture(&back_csv, 5010);
+
+    let leg = |instrument: &InstrumentId| DatedContractLeg {
+        instrument: instrument.clone(),
+        contract_multiplier: Decimal::from(50u64),
+        expiry: None,
+    };
+    let policy = DatedFuturesRollPolicy {
+        root: "FUT".into(),
+        legs: vec![leg(front), leg(back)],
+        transitions: vec![RollTransition {
+            roll_at: datetime!(2024-01-08 0:00 UTC),
+            from: front.clone(),
+            to: back.clone(),
+        }],
+    };
+    BacktestConfig {
+        data_path: front_csv,
+        data_format: DataFormat::Ohlcv,
+        instrument: front.clone(),
+        asset_class: AssetClass::Future,
+        contract_multiplier: Some(Decimal::from(50u64)),
+        tick_size: Some(Decimal::new(25, 2)),
+        balances: HashMap::from([(Asset::new("USD"), Decimal::from(1_000_000u64))]),
+        buy_and_hold_qty: Some(Decimal::ONE),
+        extra_instruments: vec![athenas_pallas::backtest::ExtraInstrument {
+            instrument: back.clone(),
+            asset_class: AssetClass::Future,
+            lot_size: None,
+            tick_size: Some(Decimal::new(25, 2)),
+            contract_multiplier: Some(Decimal::from(50u64)),
+            expiry: None,
+            margin_initial_rate: None,
+            option: Default::default(),
+            economics: Default::default(),
+            data_path: Some(back_csv),
+            data_format: Some(DataFormat::Ohlcv),
+        }],
+        roll_policy: Some(policy),
+        ..BacktestConfig::default()
+    }
+}
+
+/// Full-replay roll: many idle bars before and after the scheduled transition (the
+/// runner's cheap due-check path) must not change the ledger a due bar records — one
+/// close/open pair moving the buy-and-hold position from the front leg to the back leg.
+#[test]
+fn idle_heavy_replay_records_scheduled_roll_ledger() {
+    use athenas_pallas::events::Side;
+    use athenas_pallas::instrument::FUTURES_ROLL_SIMULATION_MODEL;
+
+    let front = InstrumentId::new("cme", "FRONT");
+    let back = InstrumentId::new("cme", "BACK");
+    let cfg = front_back_roll_config(&front, &back);
+    let report = BacktestRunner::run_buy_and_hold(&cfg).expect("run");
+
+    // Exactly one close/open roll, front sold and back bought one-for-one.
+    assert_eq!(report.roll_ledger.entries.len(), 1);
+    let entry = &report.roll_ledger.entries[0];
+    assert_eq!(entry.root, "FUT");
+    assert_eq!(entry.roll_at, datetime!(2024-01-08 0:00 UTC));
+    assert_eq!(entry.close.instrument, front);
+    assert_eq!(entry.close.side, Side::Sell);
+    assert_eq!(entry.close.qty, Decimal::ONE);
+    assert_eq!(entry.open.instrument, back);
+    assert_eq!(entry.open.side, Side::Buy);
+    assert_eq!(entry.open.qty, Decimal::ONE);
+
+    // The blotter carries the two synthetic roll fill rows.
+    let roll_fills: Vec<_> = report
+        .fills
+        .iter()
+        .filter(|f| f.simulation_model.as_deref() == Some(FUTURES_ROLL_SIMULATION_MODEL))
+        .collect();
+    assert_eq!(roll_fills.len(), 2);
+
+    // Position ends on the back leg; the front leg is flat.
+    let qty_of = |instrument: &InstrumentId| -> Decimal {
+        report
+            .final_positions
+            .iter()
+            .find(|p| &p.instrument == instrument)
+            .map(|p| p.qty.parse().unwrap())
+            .unwrap_or(Decimal::ZERO)
+    };
+    assert_eq!(qty_of(&front), Decimal::ZERO);
+    assert_eq!(qty_of(&back), Decimal::ONE);
+}
+
 #[test]
 fn shared_base_asset_registry_rejected() {
     let cfg = BacktestConfig {

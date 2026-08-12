@@ -458,7 +458,10 @@ impl GlobalState {
         self.mark_to_market_equity_ix(ix)
     }
 
-    /// Snapshot for risk checks (cheap clone).
+    /// Owned deep clone of the full account state, including the accumulated fill,
+    /// rejection, and cash-flow logs — cost grows with the blotter, so this is intended
+    /// for external callers that need an owned copy, not for engine hot paths (those
+    /// borrow `&GlobalState` directly).
     pub fn snapshot(&self) -> GlobalState {
         self.clone()
     }

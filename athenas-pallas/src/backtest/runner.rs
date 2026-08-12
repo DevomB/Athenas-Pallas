@@ -37,10 +37,9 @@ use crate::execution::{
     FeeSchedule, PaperConfig, PaperExecution, ParticipationModel, SyncExecutionGateway,
 };
 use crate::instrument::calendar::{is_session_open, SessionFilter};
+use crate::instrument::roll::apply_due_rolls_validated;
 use crate::instrument::Asset;
-use crate::instrument::{
-    apply_due_rolls, DatedFuturesRollPolicy, ExchangeId, InstrumentId, RollLedger, Symbol,
-};
+use crate::instrument::{DatedFuturesRollPolicy, ExchangeId, InstrumentId, RollLedger, Symbol};
 use crate::metrics::{
     defined_risk_structures, greeks_exposure, stress_scenarios, ExposureTracker, RollingMetrics,
 };
@@ -557,20 +556,33 @@ impl<'a> ReplayRun<'a> {
     }
 
     fn apply_due_rolls(&mut self, ts: time::OffsetDateTime) -> crate::Result<()> {
-        let Some(policy) = self.roll_policy.clone() else {
+        // Cheap early-out before any clone/alloc: on the vast majority of events no
+        // transition is due (the cursor also counts flat skips, so it always points at
+        // the next unconsidered transition).
+        let Some(policy) = self.roll_policy.as_ref() else {
             return Ok(());
         };
-        let marks: HashMap<_, _> = policy
-            .legs
+        let Some(transition) = policy.transitions.get(self.rolls_applied_through) else {
+            return Ok(());
+        };
+        if ts < transition.roll_at {
+            return Ok(());
+        }
+        // Rare path: at least one roll is due. Mark only the legs of the due transitions.
+        let policy = policy.clone();
+        let mut marks: HashMap<InstrumentId, Option<Decimal>> = HashMap::new();
+        for transition in policy.transitions[self.rolls_applied_through..]
             .iter()
-            .map(|leg| {
-                (
-                    leg.instrument.clone(),
-                    self.state.mid_or_last(&leg.instrument),
-                )
-            })
-            .collect();
-        apply_due_rolls(
+            .take_while(|transition| ts >= transition.roll_at)
+        {
+            for leg in [&transition.from, &transition.to] {
+                if !marks.contains_key(leg) {
+                    marks.insert(leg.clone(), self.state.mid_or_last(leg));
+                }
+            }
+        }
+        // The policy was validated by `validate_roll_policy` at construction.
+        apply_due_rolls_validated(
             &mut self.state,
             &mut self.roll_ledger,
             &policy,
