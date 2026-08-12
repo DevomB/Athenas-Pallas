@@ -104,9 +104,14 @@ pub struct EconomicsRuntime {
 
 impl EconomicsRuntime {
     /// Runtime with nothing configured: every hook is a no-op (legacy behavior).
-    pub fn disabled(rows: usize) -> Self {
+    ///
+    /// Allocation-free regardless of `_rows`: [`Self::funding_series`] treats rows beyond
+    /// the funding table as unconfigured, so the empty table serves any registry size and
+    /// per-call construction (e.g. [`crate::backtest::lifecycle::apply_bar_lifecycle`])
+    /// costs nothing.
+    pub fn disabled(_rows: usize) -> Self {
         Self {
-            funding: vec![None; rows],
+            funding: Vec::new(),
             variation_margin: None,
             variation_last_date: None,
             fx_financing: None,

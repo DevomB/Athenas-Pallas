@@ -123,6 +123,40 @@ pub struct GlobalState {
     /// per run on first collateral computation; a cloned state keeps the cache because the
     /// registry it derives from is cloned identically).
     pub(crate) option_topology: std::cell::OnceCell<options::OptionTopology>,
+    /// Lazily-built lifecycle plan derived solely from the immutable registry (built once
+    /// per run on the first post-bar lifecycle sweep; shared via `Arc` so the sweep can
+    /// hold the plan's row metadata while mutating state).
+    pub(crate) lifecycle_plan: std::cell::OnceCell<std::sync::Arc<LifecyclePlan>>,
+}
+
+/// Registry-derived per-run lifecycle plan: the rows the post-bar lifecycle sweep must
+/// visit — Future / Perpetual (margin liquidation, funding, expiry), Bond (coupons), and
+/// Option (expiry) — in ascending registry order, with each row's metadata cloned once per
+/// run instead of once per row per bar. Rows of every other asset class are provably
+/// no-ops for the sweep (no liquidation check, no scheduled cash flow) and are excluded.
+#[derive(Clone, Debug)]
+pub(crate) struct LifecyclePlan {
+    /// `(registry index, row metadata)` pairs, ascending by index (the sweep's scan order).
+    pub(crate) rows: Vec<(usize, InstrumentMeta)>,
+}
+
+impl LifecyclePlan {
+    fn build(registry: &InstrumentRegistry) -> Self {
+        let rows = registry
+            .iter()
+            .filter(|(_, _, meta)| {
+                matches!(
+                    meta.asset_class,
+                    crate::instrument::AssetClass::Future
+                        | crate::instrument::AssetClass::Perpetual
+                        | crate::instrument::AssetClass::Bond
+                        | crate::instrument::AssetClass::Option
+                )
+            })
+            .map(|(ix, _, meta)| (ix.0, meta.clone()))
+            .collect();
+        Self { rows }
+    }
 }
 
 impl GlobalState {
@@ -161,7 +195,16 @@ impl GlobalState {
             synthetic_half_spread_bps: Decimal::from(5u64),
             economic_models: std::collections::BTreeMap::new(),
             option_topology: std::cell::OnceCell::new(),
+            lifecycle_plan: std::cell::OnceCell::new(),
         }
+    }
+
+    /// The run's lifecycle plan, built on first use from the immutable registry. Returns a
+    /// shared handle so callers can iterate the plan while mutating this state.
+    pub(crate) fn lifecycle_plan(&self) -> std::sync::Arc<LifecyclePlan> {
+        self.lifecycle_plan
+            .get_or_init(|| std::sync::Arc::new(LifecyclePlan::build(&self.registry)))
+            .clone()
     }
 
     /// Record that `model` produced values for `key` during this run.
