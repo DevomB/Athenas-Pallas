@@ -81,6 +81,28 @@ pub struct ShortLedger {
     /// Auditable borrow movements, oldest first (reported under `short_selling`).
     pub events: Vec<BorrowEvent>,
     last_recall_sweep: Option<Date>,
+    /// Incrementally maintained `sum(restricted_proceeds)` over all rows. Every write to a
+    /// row's `restricted_proceeds` goes through [`Self::write_restricted`], which adjusts
+    /// this total alongside the row, so [`Self::restricted_total`] is an O(1) read.
+    restricted_total: Decimal,
+    /// Registry indices with `borrowed_qty > 0`, ascending — the rows the accrual /
+    /// maintenance / margin-reservation scans must visit. Maintained on every
+    /// zero <-> nonzero borrow transition in [`Self::apply_fill_delta`].
+    active_rows: Vec<usize>,
+    /// Date of the most recent borrow-accrual sweep run (complete or not). A borrow
+    /// re-opened on a previously-flat row inherits this date as its accrual clock,
+    /// standing in for the per-sweep clock refresh the full-registry scan used to apply
+    /// to flat rows (so a re-short never back-charges flat days).
+    last_accrual_sweep: Option<Date>,
+    /// Most recent accrual sweep that left EVERY active row's clock armed to its date.
+    /// Only such a sweep may be skipped by the same-day fast path; a sweep that could not
+    /// arm a row (no mark or no borrow terms yet) clears this so the next call re-scans.
+    accrual_sweep_complete: Option<Date>,
+    /// A borrow row with an unarmed (`None`) accrual clock may exist: set when an open
+    /// leaves a row unarmed, cleared by the next accrual sweep. Blocks the same-day fast
+    /// path so an intraday open is always armed by the first sweep at-or-after it —
+    /// preserving the exact first-charge timing of the per-row clock arithmetic.
+    accrual_needs_arming: bool,
 }
 
 impl ShortLedger {
@@ -146,13 +168,50 @@ impl ShortLedger {
             .map_or(Decimal::ZERO, |row| row.restricted_proceeds)
     }
 
-    /// Sum of restricted short-sale proceeds across all rows.
+    /// Sum of restricted short-sale proceeds across all rows (O(1): incrementally
+    /// maintained by [`Self::write_restricted`]; debug builds re-verify against the rows).
     pub fn restricted_total(&self) -> Decimal {
-        self.rows
-            .iter()
-            .flatten()
-            .map(|row| row.restricted_proceeds)
-            .sum()
+        debug_assert_eq!(
+            self.restricted_total,
+            self.rows
+                .iter()
+                .flatten()
+                .map(|row| row.restricted_proceeds)
+                .sum::<Decimal>(),
+            "incremental restricted_total diverged from the row sum"
+        );
+        self.restricted_total
+    }
+
+    /// Registry indices with an open borrow (`borrowed_qty > 0`), ascending — the same
+    /// visit order as a full ascending registry scan restricted to borrow rows.
+    pub(crate) fn active_rows(&self) -> &[usize] {
+        &self.active_rows
+    }
+
+    /// Whether today's borrow-accrual sweep can be skipped: the last complete sweep
+    /// already ran today and no borrow has been opened since (no clock needs arming).
+    pub(crate) fn accrual_swept(&self, today: Date) -> bool {
+        self.accrual_sweep_complete == Some(today) && !self.accrual_needs_arming
+    }
+
+    /// Record the outcome of a borrow-accrual sweep: `complete` means every active row's
+    /// clock now reads `today`, making the same-day fast path safe until the next open.
+    pub(crate) fn finish_accrual_sweep(&mut self, today: Date, complete: bool) {
+        self.last_accrual_sweep = Some(today);
+        self.accrual_sweep_complete = complete.then_some(today);
+        self.accrual_needs_arming = false;
+    }
+
+    /// The single choke point for `restricted_proceeds` writes: adjusts the row value and
+    /// the incrementally-maintained [`Self::restricted_total`] together, so the two can
+    /// never drift. The row must exist.
+    fn write_restricted(&mut self, ix: usize, value: Decimal) {
+        let row = self.rows[ix]
+            .as_mut()
+            .expect("restricted-proceeds writes target an existing borrow row");
+        self.restricted_total += value - row.restricted_proceeds;
+        row.restricted_proceeds = value;
     }
 
     /// Total borrow cost accrued across all rows (quote units, positive).
@@ -214,44 +273,104 @@ impl ShortLedger {
         let short_before = (-position_before).max(Decimal::ZERO);
         let short_after = (-(position_before + delta)).max(Decimal::ZERO);
         if short_after > short_before {
-            let opened = short_after - short_before;
-            if self.rows.len() <= ix {
-                self.rows.resize(ix + 1, None);
-            }
+            self.open_borrow(ts, instrument, ix, short_before, short_after, price);
+        } else if short_after < short_before {
+            self.cover_borrow(ts, instrument, ix, short_before, short_after);
+        }
+    }
+
+    /// Open or grow a borrow to `short_after`, restricting the opened portion's proceeds.
+    fn open_borrow(
+        &mut self,
+        ts: OffsetDateTime,
+        instrument: &InstrumentId,
+        ix: usize,
+        short_before: Decimal,
+        short_after: Decimal,
+        price: Decimal,
+    ) {
+        let opened = short_after - short_before;
+        if self.rows.len() <= ix {
+            self.rows.resize(ix + 1, None);
+        }
+        let preexisting = self.rows[ix].is_some();
+        let new_restricted = {
             let row = self.rows[ix].get_or_insert_with(ShortRowState::default);
             row.borrowed_qty = short_after;
-            row.restricted_proceeds += opened * price;
-            self.record(
-                ts,
-                instrument.clone(),
-                BorrowEventKind::Open,
-                opened,
-                CASH_REGIME_SHORT_MODEL,
-            );
-        } else if short_after < short_before {
-            let covered = short_before - short_after;
-            let Some(row) = self.rows.get_mut(ix).and_then(Option::as_mut) else {
-                return;
-            };
-            if short_after.is_zero() {
-                row.restricted_proceeds = Decimal::ZERO;
-            } else {
-                row.restricted_proceeds -= row.restricted_proceeds * covered / short_before;
+            if short_before.is_zero() && preexisting {
+                // Re-opened flat row: inherit the last sweep date as the accrual clock,
+                // exactly what the per-sweep flat-row clock refresh of the old registry
+                // scan would have left here. A fresh row keeps `None` and is armed by
+                // the first sweep at-or-after the open.
+                row.last_accrual_date = row.last_accrual_date.max(self.last_accrual_sweep);
             }
-            row.borrowed_qty = short_after;
-            let kind = if short_after.is_zero() {
-                BorrowEventKind::Return
-            } else {
-                BorrowEventKind::Cover
-            };
-            self.record(
-                ts,
-                instrument.clone(),
-                kind,
-                covered,
-                CASH_REGIME_SHORT_MODEL,
-            );
+            row.restricted_proceeds + opened * price
+        };
+        self.write_restricted(ix, new_restricted);
+        if short_before.is_zero() {
+            if let Err(pos) = self.active_rows.binary_search(&ix) {
+                self.active_rows.insert(pos, ix);
+            }
         }
+        if self.rows[ix]
+            .as_ref()
+            .is_some_and(|row| row.last_accrual_date.is_none())
+        {
+            self.accrual_needs_arming = true;
+        }
+        self.record(
+            ts,
+            instrument.clone(),
+            BorrowEventKind::Open,
+            opened,
+            CASH_REGIME_SHORT_MODEL,
+        );
+    }
+
+    /// Cover a borrow down to `short_after`, releasing restricted proceeds pro-rata (fully
+    /// when the borrow returns to zero).
+    fn cover_borrow(
+        &mut self,
+        ts: OffsetDateTime,
+        instrument: &InstrumentId,
+        ix: usize,
+        short_before: Decimal,
+        short_after: Decimal,
+    ) {
+        let covered = short_before - short_after;
+        let Some(restricted) = self
+            .rows
+            .get(ix)
+            .and_then(Option::as_ref)
+            .map(|row| row.restricted_proceeds)
+        else {
+            return;
+        };
+        let new_restricted = if short_after.is_zero() {
+            Decimal::ZERO
+        } else {
+            restricted - restricted * covered / short_before
+        };
+        self.write_restricted(ix, new_restricted);
+        let row = self.rows[ix].as_mut().expect("borrow row checked above");
+        row.borrowed_qty = short_after;
+        if short_after.is_zero() {
+            if let Ok(pos) = self.active_rows.binary_search(&ix) {
+                self.active_rows.remove(pos);
+            }
+        }
+        let kind = if short_after.is_zero() {
+            BorrowEventKind::Return
+        } else {
+            BorrowEventKind::Cover
+        };
+        self.record(
+            ts,
+            instrument.clone(),
+            kind,
+            covered,
+            CASH_REGIME_SHORT_MODEL,
+        );
     }
 }
 
@@ -259,22 +378,24 @@ impl crate::state::GlobalState {
     /// Initial margin currently reserved by open equity borrows, excluding `exclude_ix`.
     ///
     /// `reg_t_simple`: `initial_pct x borrowed_qty x mid` summed over borrow rows. Rows
-    /// without a price mark contribute zero (they cannot be valued yet).
+    /// without a price mark contribute zero (they cannot be valued yet). Iterates only the
+    /// ledger's active borrow rows (ascending — the same order, and therefore the same
+    /// sum, as the full ascending registry scan it replaces).
     pub fn short_margin_reserved(
         &self,
         initial_pct: Decimal,
         exclude_ix: Option<usize>,
     ) -> Decimal {
         let mut total = Decimal::ZERO;
-        for (ix, _, _) in self.registry.iter() {
-            if Some(ix.0) == exclude_ix {
+        for &ix in self.short.active_rows() {
+            if Some(ix) == exclude_ix {
                 continue;
             }
-            let borrowed = self.short.borrowed_qty(ix.0);
+            let borrowed = self.short.borrowed_qty(ix);
             if borrowed.is_zero() {
                 continue;
             }
-            let mid = self.mid_or_last_ix(ix.0).unwrap_or(Decimal::ZERO);
+            let mid = self.mid_or_last_ix(ix).unwrap_or(Decimal::ZERO);
             total += initial_pct * borrowed * mid;
         }
         total
@@ -340,6 +461,8 @@ mod tests {
         );
         assert_eq!(ledger.borrowed_qty(0), Decimal::from(10u64));
         assert_eq!(ledger.restricted_proceeds(0), Decimal::from(1000u64));
+        assert_eq!(ledger.restricted_total(), Decimal::from(1000u64));
+        assert_eq!(ledger.active_rows(), &[0]);
         assert_eq!(ledger.events.last().unwrap().kind, BorrowEventKind::Open);
 
         // Cover 4 of 10: pro-rata release of 400.
@@ -353,6 +476,8 @@ mod tests {
         );
         assert_eq!(ledger.borrowed_qty(0), Decimal::from(6u64));
         assert_eq!(ledger.restricted_proceeds(0), Decimal::from(600u64));
+        assert_eq!(ledger.restricted_total(), Decimal::from(600u64));
+        assert_eq!(ledger.active_rows(), &[0]);
         assert_eq!(ledger.events.last().unwrap().kind, BorrowEventKind::Cover);
 
         // Buy 8: covers the remaining 6 (Return) and goes long 2; restriction fully released.
@@ -366,6 +491,59 @@ mod tests {
         );
         assert_eq!(ledger.borrowed_qty(0), Decimal::ZERO);
         assert_eq!(ledger.restricted_proceeds(0), Decimal::ZERO);
+        assert_eq!(ledger.restricted_total(), Decimal::ZERO);
+        assert!(ledger.active_rows().is_empty());
+        assert_eq!(ledger.events.last().unwrap().kind, BorrowEventKind::Return);
+    }
+
+    #[test]
+    fn active_rows_and_restricted_total_track_multiple_rows() {
+        let ids = [
+            InstrumentId::new("test", "AAA"),
+            InstrumentId::new("test", "BBB"),
+            InstrumentId::new("test", "CCC"),
+        ];
+        let mut ledger = ShortLedger::new(3);
+        ledger.activate("reg_t_simple", Decimal::new(5, 1), Decimal::new(3, 1));
+
+        // Open rows 2, 0, 1 out of order: active_rows stays ascending.
+        for (ix, qty) in [(2usize, 5i64), (0, 10), (1, 4)] {
+            ledger.apply_fill_delta(
+                ts(),
+                &ids[ix],
+                ix,
+                Decimal::ZERO,
+                Decimal::from(-qty),
+                Decimal::from(100u64),
+            );
+        }
+        assert_eq!(ledger.active_rows(), &[0, 1, 2]);
+        assert_eq!(ledger.restricted_total(), Decimal::from(1900u64));
+
+        // Full cover of the middle row removes exactly it; the incremental total matches
+        // the recomputed row sum (also enforced by the debug assertion in the accessor).
+        ledger.apply_fill_delta(
+            ts(),
+            &ids[1],
+            1,
+            Decimal::from(-4i64),
+            Decimal::from(4u64),
+            Decimal::from(80u64),
+        );
+        assert_eq!(ledger.active_rows(), &[0, 2]);
+        assert_eq!(ledger.restricted_total(), Decimal::from(1500u64));
+
+        // Reversal on row 0 (short 10 -> long 1): Return plus full release.
+        ledger.apply_fill_delta(
+            ts(),
+            &ids[0],
+            0,
+            Decimal::from(-10i64),
+            Decimal::from(11u64),
+            Decimal::from(120u64),
+        );
+        assert_eq!(ledger.active_rows(), &[2]);
+        assert_eq!(ledger.restricted_total(), Decimal::from(500u64));
         assert_eq!(ledger.events.last().unwrap().kind, BorrowEventKind::Return);
     }
 }

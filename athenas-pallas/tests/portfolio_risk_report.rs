@@ -233,6 +233,66 @@ fn working_orders_count_toward_exposure_and_risk_checks() {
 }
 
 #[test]
+fn gate_and_tracker_agree_on_mixed_currency_numbers() {
+    // AAA long 10 @ 100 USD -> +1000 USD. BBB (EUR-quoted) short 4 @ 50 -> -200 EUR,
+    // converting at the EURUSD mid 1.20 -> -240 USD. A resting buy limit 2 @ 30 on BBB
+    // adds |2 x 30| = 60 EUR -> 72 USD of working-order exposure.
+    let mut bbb = InstrumentMeta::spot("BBB", "EUR");
+    bbb.asset_class = AssetClass::Equity;
+    let instruments = HashMap::from([
+        (id("AAA"), equity_meta("AAA")),
+        (id("BBB"), bbb),
+        (id("EURUSD"), forex_meta("EUR", "USD")),
+    ]);
+    let balances = HashMap::from([(Asset::new("USD"), Decimal::from(10_000u64))]);
+    let mut state = GlobalState::new(InstrumentRegistry::from_instruments(instruments), balances);
+    mark(&mut state, &id("AAA"), Decimal::from(100u64));
+    mark(&mut state, &id("BBB"), Decimal::from(50u64));
+    mark(&mut state, &id("EURUSD"), d("1.20"));
+    set_position(&mut state, &id("AAA"), Decimal::from(10u64));
+    set_position(&mut state, &id("BBB"), Decimal::from(-4i64));
+    state.open_orders.apply_order_update(resting_limit(
+        id("BBB"),
+        Side::Buy,
+        Decimal::from(2u64),
+        Decimal::from(30u64),
+    ));
+
+    let fx = FxTable::from_registry(&state.registry).unwrap();
+    let usd = Asset::new("USD");
+    let mut tracker = ExposureTracker::new(usd.clone(), fx.clone(), None);
+    tracker.record(&state, Decimal::from(10_000u64)).unwrap();
+    let last = tracker.last_metrics().expect("one sample");
+    assert_eq!(d(&last.gross_exposure), Decimal::from(1240u64));
+    assert_eq!(d(&last.net_exposure), Decimal::from(760u64));
+    assert_eq!(d(&last.working_order_exposure), Decimal::from(72u64));
+
+    // The gate's shared functions report the SAME numbers the tracker sampled.
+    let shared = athenas_pallas::metrics::risk::position_exposures_in(&state, &usd, &fx).unwrap();
+    assert_eq!(shared.gross, d(&last.gross_exposure));
+    assert_eq!(shared.net, d(&last.net_exposure));
+    let shared_working =
+        athenas_pallas::metrics::risk::working_order_exposure_in(&state, &usd, &fx).unwrap();
+    assert_eq!(shared_working, d(&last.working_order_exposure));
+
+    // Projected gross for a market buy of 1 AAA @ 100: 1240 + 72 + 100 = 1412.
+    let breach = MaxGrossExposure {
+        limit: d("1411"),
+        currency: usd.clone(),
+        fx: fx.clone(),
+    };
+    let buy_one = intent(id("AAA"), Side::Buy, Decimal::ONE);
+    let error = breach.check(&state, &buy_one).unwrap_err().to_string();
+    assert!(error.contains("exceeds max 1411"), "{error}");
+    let roomy = MaxGrossExposure {
+        limit: d("1412"),
+        currency: usd,
+        fx,
+    };
+    assert!(roomy.check(&state, &buy_one).is_ok());
+}
+
+#[test]
 fn collateral_utilization_includes_restricted() {
     // Equity short: sell 10 AAA @ 100 with the reg_t_simple ledger active -> borrowed 10,
     // restricted proceeds 1000. CSP: short 1 physical PUT100 (100 shares/contract)

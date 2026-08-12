@@ -35,6 +35,10 @@ pub struct ExternalStrategy {
     protocol_error: Option<Error>,
     /// `[analytics]` policy when enabled: activates the `analytics_greeks` ctx block.
     analytics: Option<crate::analytics::AnalyticsConfig>,
+    /// Run-scoped memo behind the `analytics_greeks` block: a pure cache over the
+    /// immutable run config and registry, so every snapshot is byte-identical to full
+    /// recomputation (unchanged inputs reuse the prior valuation instead of re-pricing).
+    analytics_plan: crate::metrics::AnalyticsSnapshotPlan,
     /// Last event instant seen, used to evaluate analytics on the `finish` snapshot.
     last_event_ts: Option<time::OffsetDateTime>,
 }
@@ -92,6 +96,7 @@ impl ExternalStrategy {
             diagnostics: serde_json::Map::new(),
             protocol_error: None,
             analytics: None,
+            analytics_plan: crate::metrics::AnalyticsSnapshotPlan::default(),
             last_event_ts: None,
         })
     }
@@ -282,14 +287,20 @@ impl ExternalStrategy {
     /// Fill the reserved-then-activated `analytics_greeks` ctx block when the analytics
     /// policy is enabled AND its sourced inputs resolve at the latest event instant; the
     /// block is simply omitted otherwise (additive telemetry, never a defaulted number).
+    /// Evaluated through the run-scoped plan, whose output is byte-identical to a full
+    /// per-event recomputation.
     fn attach_analytics(
-        &self,
+        &mut self,
         ctx: &StrategyContext,
         snapshot: &mut crate::strategy::protocol::StrategySnapshot,
     ) {
         if let (Some(config), Some(ts)) = (&self.analytics, self.last_event_ts) {
-            snapshot.analytics_greeks =
-                crate::metrics::analytics_greeks_snapshot(ctx.state, config, ts);
+            snapshot.analytics_greeks = crate::metrics::analytics_greeks_snapshot_planned(
+                ctx.state,
+                config,
+                ts,
+                &mut self.analytics_plan,
+            );
         }
     }
 

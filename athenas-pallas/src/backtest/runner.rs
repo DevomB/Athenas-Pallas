@@ -29,7 +29,7 @@ use crate::engine::risk::{
 use crate::engine::{
     collect_replay_bar_intents_sync, collect_replay_event_intents_sync, dispatch_replay_sync,
     finalize_strategy_sync, poll_replay_market_instrument_sync,
-    process_pending_intents_for_instrument_sync,
+    process_pending_intents_for_instrument_sync, process_ready_intents_sync,
 };
 use crate::events::{EquityPoint, OrderId, OrderIntentSource, OrderType, Side, TimeInForce};
 use crate::events::{Event, MarketEvent, OrderIntent};
@@ -37,10 +37,9 @@ use crate::execution::{
     FeeSchedule, PaperConfig, PaperExecution, ParticipationModel, SyncExecutionGateway,
 };
 use crate::instrument::calendar::{is_session_open, SessionFilter};
+use crate::instrument::roll::apply_due_rolls_validated;
 use crate::instrument::Asset;
-use crate::instrument::{
-    apply_due_rolls, DatedFuturesRollPolicy, ExchangeId, InstrumentId, RollLedger, Symbol,
-};
+use crate::instrument::{DatedFuturesRollPolicy, ExchangeId, InstrumentId, RollLedger, Symbol};
 use crate::metrics::{
     defined_risk_structures, greeks_exposure, stress_scenarios, ExposureTracker, RollingMetrics,
 };
@@ -129,6 +128,105 @@ impl BacktestRunner {
     }
 }
 
+/// One latency-wheel slot: dense per-instrument FIFO queues of `(submission_seq, intent)`
+/// indexed by `InstrumentIndex.0`, plus the row indices whose queues are non-empty.
+///
+/// Runner plumbing only — the public engine paths keep their flat caller vecs. The
+/// `occupied` list is maintained eagerly (an index is present iff its queue is
+/// non-empty), so rotation and clears touch only active rows.
+#[derive(Debug, Default)]
+struct LatencySlot {
+    /// `queues[ix]` holds the deferred intents for registry row `ix`, oldest first.
+    queues: Vec<Vec<(u64, OrderIntent)>>,
+    /// Registry rows with a non-empty queue (unordered; per-row work is independent).
+    occupied: Vec<usize>,
+}
+
+impl LatencySlot {
+    fn new(rows: usize) -> Self {
+        Self {
+            queues: vec![Vec::new(); rows],
+            occupied: Vec::new(),
+        }
+    }
+
+    /// Append one deferred intent to row `ix` (seqs are pushed in ascending order).
+    fn push(&mut self, ix: usize, seq: u64, intent: OrderIntent) {
+        let queue = &mut self.queues[ix];
+        if queue.is_empty() {
+            self.occupied.push(ix);
+        }
+        queue.push((seq, intent));
+    }
+
+    /// Detach row `ix`'s whole queue (empty when nothing is deferred for it). The caller
+    /// drains it and should hand the emptied allocation back via [`Self::restore`].
+    fn take(&mut self, ix: usize) -> Vec<(u64, OrderIntent)> {
+        if self.queues[ix].is_empty() {
+            return Vec::new();
+        }
+        if let Some(pos) = self.occupied.iter().position(|&row| row == ix) {
+            self.occupied.swap_remove(pos);
+        }
+        std::mem::take(&mut self.queues[ix])
+    }
+
+    /// Return a drained queue's allocation to row `ix` for reuse.
+    fn restore(&mut self, ix: usize, emptied: Vec<(u64, OrderIntent)>) {
+        debug_assert!(emptied.is_empty());
+        if self.queues[ix].capacity() < emptied.capacity() {
+            self.queues[ix] = emptied;
+        }
+    }
+
+    /// Merge every remaining queue of `front` (the slot leaving the wheel) into `self`
+    /// (the newly promoted front): within each instrument the leftovers precede the
+    /// promoted intents, preserving oldest-first release order. Emptied allocations stay
+    /// in `front` so it can be recycled as the new back slot.
+    fn merge_leftovers_from(&mut self, front: &mut LatencySlot) {
+        for ix in front.occupied.drain(..) {
+            let mut merged = std::mem::take(&mut front.queues[ix]);
+            if self.queues[ix].is_empty() {
+                self.occupied.push(ix);
+            }
+            merged.append(&mut self.queues[ix]);
+            // `merged` becomes the live queue; the emptied buffer it displaces is
+            // recycled into `front`, the wheel's next back slot.
+            std::mem::swap(&mut merged, &mut self.queues[ix]);
+            front.queues[ix] = merged;
+        }
+    }
+
+    /// Drop every deferred intent (cancel-deferred at finish).
+    fn clear(&mut self) {
+        for ix in self.occupied.drain(..) {
+            self.queues[ix].clear();
+        }
+    }
+}
+
+/// Fresh latency wheel: `latency_bars + 1` slots sized to the (fixed) registry row count.
+fn new_latency_wheel(latency_bars: u32, rows: usize) -> VecDeque<LatencySlot> {
+    (0..=latency_bars).map(|_| LatencySlot::new(rows)).collect()
+}
+
+/// All still-deferred intents across the wheel and the unregistered overflow, in global
+/// submission order (ascending `submission_seq`, which reproduces the wheel's
+/// front-to-back flatten order: older intents always sit closer to the front).
+fn gather_deferred(
+    slots: &VecDeque<LatencySlot>,
+    unregistered: &[(u64, OrderIntent)],
+) -> Vec<OrderIntent> {
+    let mut tagged: Vec<(u64, OrderIntent)> = slots
+        .iter()
+        .flat_map(|slot| slot.occupied.iter().flat_map(|&ix| slot.queues[ix].iter()))
+        .chain(unregistered.iter())
+        .cloned()
+        .collect();
+    tagged.sort_unstable_by_key(|(seq, _)| *seq);
+    tagged.into_iter().map(|(_, intent)| intent).collect()
+}
+
 struct ReplayRun<'a> {
     cfg: &'a BacktestConfig,
     session: SessionFilter,
@@ -144,10 +242,22 @@ struct ReplayRun<'a> {
     equity: Vec<EquityPoint>,
     metrics: RollingMetrics,
     intents: Vec<OrderIntent>,
-    /// Deferred-execution latency queue: slot 0 releases at the next bar open, the back slot
-    /// collects intents emitted on the current bar (`latency_bars + 1` slots; a single slot
-    /// is the classic next-bar-open contract).
-    pending_bar_intents: VecDeque<Vec<OrderIntent>>,
+    /// Deferred-execution latency wheel: the front slot releases at the next bar open, the
+    /// back slot collects intents emitted on the current bar (`latency_bars + 1` slots; a
+    /// single slot is the classic next-bar-open contract). Each slot keys its intents by
+    /// registry row, so a bar open drains exactly its own instrument's queue.
+    pending_bar_intents: VecDeque<LatencySlot>,
+    /// Monotone per-run submission counter stamped on every deferred intent; release keeps
+    /// per-instrument FIFO inherently, and the finish report sorts by it to reproduce the
+    /// global submission order.
+    next_intent_seq: u64,
+    /// Deferred intents whose instrument has no registry row (nothing ever releases them,
+    /// matching the flat wheel: no replay bar carries an unregistered instrument). They
+    /// still reach the finish report in submission order.
+    deferred_unregistered: Vec<(u64, OrderIntent)>,
+    /// Scratch vec the collectors push newly accepted bar intents into before the runner
+    /// distributes them into the back slot (keeps the engine collector signatures flat).
+    deferred_scratch: Vec<OrderIntent>,
     ready_intents: Vec<OrderIntent>,
     /// Last UTC date swept for Day-order expiry.
     day_expiry_swept: Option<time::Date>,
@@ -208,6 +318,7 @@ impl<'a> ReplayRun<'a> {
         corp_actions.schedule(cfg.corp_actions.iter().cloned());
         validate_run_policies(cfg, &state)?;
         let economics = load_economics(cfg, &mut state)?;
+        let latency_wheel = new_latency_wheel(cfg.latency_bars, state.registry.len());
         Ok(Self {
             cfg,
             session: cfg
@@ -231,9 +342,10 @@ impl<'a> ReplayRun<'a> {
             },
             metrics: RollingMetrics::new(),
             intents: Vec::with_capacity(4),
-            pending_bar_intents: (0..=cfg.latency_bars)
-                .map(|_| Vec::with_capacity(4))
-                .collect(),
+            pending_bar_intents: latency_wheel,
+            next_intent_seq: 0,
+            deferred_unregistered: Vec::new(),
+            deferred_scratch: Vec::with_capacity(4),
             ready_intents: Vec::with_capacity(4),
             day_expiry_swept: None,
             primary_ix,
@@ -291,10 +403,9 @@ impl<'a> ReplayRun<'a> {
                 &self.execution,
                 &event,
                 &mut self.intents,
-                self.pending_bar_intents
-                    .back_mut()
-                    .expect("latency queue keeps latency_bars + 1 slots"),
+                &mut self.deferred_scratch,
             )?;
+            self.defer_collected();
             self.settle_bar(ts)?;
         }
         Ok(())
@@ -333,10 +444,9 @@ impl<'a> ReplayRun<'a> {
                     &self.execution,
                     &event,
                     &mut self.intents,
-                    self.pending_bar_intents
-                        .back_mut()
-                        .expect("latency queue keeps latency_bars + 1 slots"),
+                    &mut self.deferred_scratch,
                 )?;
+                self.defer_collected();
                 self.settle_bar(ts)?;
                 continue;
             }
@@ -365,24 +475,62 @@ impl<'a> ReplayRun<'a> {
         Ok(())
     }
 
-    /// Release due prior-bar orders for `instrument` (latency slot 0) against its just-opened
-    /// bar.
+    /// Distribute the intents accepted on this bar into the wheel's back slot, stamping
+    /// each with its global submission sequence. The registry row is resolved once here;
+    /// release then never scans. Intents for unregistered instruments (risk checks pass
+    /// them through untouched) go to the never-releasing overflow, exactly as the flat
+    /// wheel left them unmatched forever.
+    fn defer_collected(&mut self) {
+        if self.deferred_scratch.is_empty() {
+            return;
+        }
+        let back = self
+            .pending_bar_intents
+            .back_mut()
+            .expect("latency queue keeps latency_bars + 1 slots");
+        for intent in self.deferred_scratch.drain(..) {
+            let seq = self.next_intent_seq;
+            self.next_intent_seq += 1;
+            match self.state.registry.index_of(&intent.instrument) {
+                Some(ix) => back.push(ix.0, seq, intent),
+                None => self.deferred_unregistered.push((seq, intent)),
+            }
+        }
+    }
+
+    /// Release due prior-bar orders for `instrument` (the wheel's front slot) against its
+    /// just-opened bar: drain the instrument's own queue — O(released) — oldest first.
     fn open_bar_pending(&mut self, instrument: &InstrumentId) {
-        process_pending_intents_for_instrument_sync(
+        let Some(ix) = self.state.registry.index_of(instrument) else {
+            return;
+        };
+        let front = self
+            .pending_bar_intents
+            .front_mut()
+            .expect("latency queue keeps latency_bars + 1 slots");
+        let mut due = front.take(ix.0);
+        if due.is_empty() {
+            return;
+        }
+        self.ready_intents.clear();
+        self.ready_intents
+            .extend(due.drain(..).map(|(_, intent)| intent));
+        self.pending_bar_intents
+            .front_mut()
+            .expect("latency queue keeps latency_bars + 1 slots")
+            .restore(ix.0, due);
+        process_ready_intents_sync(
             &mut self.state,
             &self.risk,
             &self.execution,
-            instrument,
-            self.pending_bar_intents
-                .front_mut()
-                .expect("latency queue keeps latency_bars + 1 slots"),
             &mut self.ready_intents,
         );
     }
 
-    /// Rotate the latency queue at bar open: the released front slot cycles to the back while
-    /// any unreleased intents (other instruments) stay eligible at the new front. A single
-    /// slot (latency 0) never rotates, preserving the classic next-bar-open contract.
+    /// Rotate the latency wheel at bar open: the released front slot cycles to the back
+    /// while any unreleased intents (other instruments) stay eligible at the new front,
+    /// ahead of the promoted slot's intents per instrument. A single slot (latency 0)
+    /// never rotates, preserving the classic next-bar-open contract.
     fn advance_latency(&mut self) {
         if self.pending_bar_intents.len() <= 1 {
             return;
@@ -391,13 +539,11 @@ impl<'a> ReplayRun<'a> {
             .pending_bar_intents
             .pop_front()
             .expect("latency queue is non-empty");
-        let front = self
-            .pending_bar_intents
+        self.pending_bar_intents
             .front_mut()
-            .expect("latency queue keeps latency_bars + 1 slots");
-        // Oldest first: unreleased leftovers precede the newly promoted slot.
-        leftovers.append(front);
-        std::mem::swap(&mut leftovers, front);
+            .expect("latency queue keeps latency_bars + 1 slots")
+            .merge_leftovers_from(&mut leftovers);
+        // Recycle the emptied slot (and its queue allocations) as the new back slot.
         self.pending_bar_intents.push_back(leftovers);
     }
 
@@ -557,20 +703,33 @@ impl<'a> ReplayRun<'a> {
     }
 
     fn apply_due_rolls(&mut self, ts: time::OffsetDateTime) -> crate::Result<()> {
-        let Some(policy) = self.roll_policy.clone() else {
+        // Cheap early-out before any clone/alloc: on the vast majority of events no
+        // transition is due (the cursor also counts flat skips, so it always points at
+        // the next unconsidered transition).
+        let Some(policy) = self.roll_policy.as_ref() else {
             return Ok(());
         };
-        let marks: HashMap<_, _> = policy
-            .legs
+        let Some(transition) = policy.transitions.get(self.rolls_applied_through) else {
+            return Ok(());
+        };
+        if ts < transition.roll_at {
+            return Ok(());
+        }
+        // Rare path: at least one roll is due. Mark only the legs of the due transitions.
+        let policy = policy.clone();
+        let mut marks: HashMap<InstrumentId, Option<Decimal>> = HashMap::new();
+        for transition in policy.transitions[self.rolls_applied_through..]
             .iter()
-            .map(|leg| {
-                (
-                    leg.instrument.clone(),
-                    self.state.mid_or_last(&leg.instrument),
-                )
-            })
-            .collect();
-        apply_due_rolls(
+            .take_while(|transition| ts >= transition.roll_at)
+        {
+            for leg in [&transition.from, &transition.to] {
+                if !marks.contains_key(leg) {
+                    marks.insert(leg.clone(), self.state.mid_or_last(leg));
+                }
+            }
+        }
+        // The policy was validated by `validate_roll_policy` at construction.
+        apply_due_rolls_validated(
             &mut self.state,
             &mut self.roll_ledger,
             &policy,
@@ -599,6 +758,7 @@ impl<'a> ReplayRun<'a> {
             for slot in &mut self.pending_bar_intents {
                 slot.clear();
             }
+            self.deferred_unregistered.clear();
         }
         if changed {
             if let Some(ts) = self.last_event_ts {
@@ -667,10 +827,14 @@ impl<'a> ReplayRun<'a> {
         Ok(())
     }
 
-    /// Option analytics evaluated ONCE at replay finish (v1 contract: the last accepted
-    /// event instant; per-sample greeks are a later phase). `None` when disabled, when no
-    /// events were accepted, or when no option rows are registered. REPORTING ONLY —
-    /// theoretical values never feed execution, which has already completed by this point.
+    /// Option analytics for the run report, evaluated at replay finish at the last
+    /// accepted event instant. Analytics has two consumers sharing one valuation path:
+    /// this finish-time report section, and — when an external strategy runs with
+    /// analytics enabled — the per-event `analytics_greeks` protocol snapshot the
+    /// strategy adapter attaches to every event and finish message. `None` when disabled,
+    /// when no events were accepted, or when no option rows are registered. REPORTING
+    /// ONLY — theoretical values never feed execution, which has already completed by
+    /// this point.
     fn analytics_report(&self) -> crate::Result<Option<AnalyticsReport>> {
         let (Some(ts), true) = (self.last_event_ts, self.cfg.analytics.enabled) else {
             return Ok(None);
@@ -786,8 +950,7 @@ impl<'a> ReplayRun<'a> {
             self.corp_actions.settlements(),
         );
         let options = options_report(self.cfg, &self.state, &fills);
-        let deferred: Vec<OrderIntent> =
-            self.pending_bar_intents.iter().flatten().cloned().collect();
+        let deferred = gather_deferred(&self.pending_bar_intents, &self.deferred_unregistered);
         let mut parameters = BacktestParameters::from_config(self.cfg);
         parameters.economic_models = self.state.economic_models.clone();
         let details = ReportDetails {
@@ -1205,4 +1368,98 @@ fn record_equity(
 
 fn event_ts(ev: &Event) -> time::OffsetDateTime {
     ev.timestamp_or_now()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn intent(tag: &str) -> OrderIntent {
+        OrderIntent {
+            instrument: InstrumentId::new("test", "X"),
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            price: None,
+            stop_price: None,
+            qty: Decimal::ONE,
+            client_order_id: Some(crate::events::ClientOrderId(tag.to_owned())),
+            oco_group: None,
+            source: OrderIntentSource::User,
+            time_in_force: TimeInForce::Gtc,
+            reduce_only: false,
+            strategy_id: None,
+            leg_group: None,
+            net_limit: None,
+        }
+    }
+
+    fn tags(intents: &[(u64, OrderIntent)]) -> Vec<&str> {
+        intents
+            .iter()
+            .map(|(_, intent)| intent.client_order_id.as_ref().expect("tagged").0.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn slot_push_take_keeps_fifo_and_occupied_invariant() {
+        let mut slot = LatencySlot::new(3);
+        slot.push(1, 0, intent("a"));
+        slot.push(1, 1, intent("b"));
+        slot.push(2, 2, intent("c"));
+        assert_eq!(slot.occupied, vec![1, 2]);
+
+        let taken = slot.take(1);
+        assert_eq!(tags(&taken), vec!["a", "b"], "oldest first");
+        assert_eq!(slot.occupied, vec![2]);
+        assert!(slot.take(1).is_empty(), "row 1 is drained");
+        assert!(slot.take(0).is_empty(), "row 0 was never filled");
+
+        // Re-pushing a drained row re-registers it exactly once.
+        slot.push(1, 3, intent("d"));
+        assert_eq!(slot.occupied, vec![2, 1]);
+    }
+
+    #[test]
+    fn rotation_merges_leftovers_before_promoted_per_instrument() {
+        let mut front = LatencySlot::new(2);
+        front.push(0, 0, intent("left-old"));
+        let mut next = LatencySlot::new(2);
+        next.push(0, 5, intent("promoted"));
+        next.push(1, 6, intent("other-row"));
+
+        next.merge_leftovers_from(&mut front);
+        assert_eq!(
+            tags(&next.queues[0]),
+            vec!["left-old", "promoted"],
+            "leftovers precede the promoted slot's intents for the same instrument"
+        );
+        assert_eq!(tags(&next.queues[1]), vec!["other-row"]);
+        let mut occupied = next.occupied.clone();
+        occupied.sort_unstable();
+        assert_eq!(occupied, vec![0, 1]);
+
+        // The emptied front recycles cleanly as the new back slot.
+        assert!(front.occupied.is_empty());
+        assert!(front.queues.iter().all(Vec::is_empty));
+        front.push(1, 7, intent("new-back"));
+        assert_eq!(tags(&front.queues[1]), vec!["new-back"]);
+    }
+
+    #[test]
+    fn gather_deferred_reports_global_submission_order() {
+        // Seqs deliberately land across slots and the overflow out of iteration order.
+        let mut slots: VecDeque<LatencySlot> = (0..2).map(|_| LatencySlot::new(2)).collect();
+        slots[0].push(1, 0, intent("s0"));
+        slots[0].push(0, 2, intent("s2"));
+        slots[1].push(0, 3, intent("s3"));
+        slots[1].push(1, 5, intent("s5"));
+        let unregistered = vec![(1, intent("s1")), (4, intent("s4"))];
+
+        let gathered = gather_deferred(&slots, &unregistered);
+        let order: Vec<&str> = gathered
+            .iter()
+            .map(|intent| intent.client_order_id.as_ref().expect("tagged").0.as_str())
+            .collect();
+        assert_eq!(order, vec!["s0", "s1", "s2", "s3", "s4", "s5"]);
+    }
 }

@@ -17,21 +17,23 @@ struct FxBinding {
 /// Each forex row binds its pair in both directions (direct mid, inverse `1/mid`). There is no
 /// triangulation: a pair without its own registered row has no rate. Two rows covering the same
 /// pair are rejected at build time as a configuration error.
+///
+/// Bindings nest as `from -> (to -> binding)` so lookups borrow the caller's assets directly;
+/// the flat `(Asset, Asset)` key would force two owned-key clones per lookup (cheap inline
+/// `SmolStr` copies for short codes, but pure overhead on the per-row conversion hot path).
 #[derive(Clone, Debug, Default)]
 pub struct FxTable {
-    bindings: HashMap<(Asset, Asset), FxBinding>,
+    bindings: HashMap<Asset, HashMap<Asset, FxBinding>>,
 }
 
 impl FxTable {
     /// Bind every registered forex row; ambiguous coverage of one pair is a config error.
     pub fn from_registry(registry: &InstrumentRegistry) -> crate::Result<Self> {
-        let mut bindings = HashMap::new();
+        let mut bindings: HashMap<Asset, HashMap<Asset, FxBinding>> = HashMap::new();
         for (ix, id, meta) in registry.iter() {
             if meta.asset_class != AssetClass::Forex {
                 continue;
             }
-            let direct = (meta.base.clone(), meta.quote.clone());
-            let inverse = (meta.quote.clone(), meta.base.clone());
             let row = FxBinding {
                 row: ix.0,
                 inverse: false,
@@ -40,7 +42,17 @@ impl FxTable {
                 row: ix.0,
                 inverse: true,
             };
-            if bindings.insert(direct, row).is_some() || bindings.insert(inverse, inv).is_some() {
+            if bindings
+                .entry(meta.base.clone())
+                .or_default()
+                .insert(meta.quote.clone(), row)
+                .is_some()
+                || bindings
+                    .entry(meta.quote.clone())
+                    .or_default()
+                    .insert(meta.base.clone(), inv)
+                    .is_some()
+            {
                 return Err(crate::Error::Invalid(format!(
                     "ambiguous FX pair {}/{}: more than one registered forex instrument covers it (including {id})",
                     meta.base, meta.quote
@@ -52,7 +64,11 @@ impl FxTable {
 
     /// True when a `from`→`to` conversion is bound (identity pairs always convert).
     pub fn binds(&self, from: &Asset, to: &Asset) -> bool {
-        from == to || self.bindings.contains_key(&(from.clone(), to.clone()))
+        from == to
+            || self
+                .bindings
+                .get(from)
+                .is_some_and(|targets| targets.contains_key(to))
     }
 
     /// Current `from`→`to` conversion rate from the bound row's mid (or last-trade fallback).
@@ -63,7 +79,7 @@ impl FxTable {
         if from == to {
             return Some(Decimal::ONE);
         }
-        let binding = self.bindings.get(&(from.clone(), to.clone()))?;
+        let binding = self.bindings.get(from)?.get(to)?;
         let mid = state.mid_or_last_ix(binding.row)?;
         if binding.inverse {
             if mid.is_zero() {

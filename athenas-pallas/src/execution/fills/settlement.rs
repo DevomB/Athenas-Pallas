@@ -282,7 +282,7 @@ impl FillEngine {
                 let post =
                     crate::state::options::compute_option_collateral(state, model, projection);
                 let ix = ix.expect("option projection carries a registry index");
-                if post.margin_by_row.get(ix).copied().flatten().is_none() {
+                if post.margin_by_row.get(&ix).copied().flatten().is_none() {
                     return Err(Error::ExecutionRejected(format!(
                         "short option {instrument}: no underlying mark for {} margin",
                         model.name()

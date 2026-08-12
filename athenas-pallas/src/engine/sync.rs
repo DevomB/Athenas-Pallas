@@ -257,7 +257,20 @@ fn collect_intents_sync<S: Strategy, E: SyncExecutionGateway>(
     Ok(())
 }
 
-/// Execute prior-bar orders for one instrument against its next observable market state.
+/// Execute already-released intents (drained by the caller, oldest first) through the
+/// standard risk/execution path. Used by the backtest runner's latency wheel, which keeps
+/// per-instrument queues and needs no scan here.
+pub(crate) fn process_ready_intents_sync(
+    state: &mut GlobalState,
+    risk: &RiskEngine,
+    exec: &impl SyncExecutionGateway,
+    ready: &mut Vec<OrderIntent>,
+) {
+    process_intents_sync(state, risk, exec, ready);
+}
+
+/// Execute prior-bar orders for one instrument against its next observable market state,
+/// scanning them out of the caller's flat pending vec (order preserved for the rest).
 pub(crate) fn process_pending_intents_for_instrument_sync(
     state: &mut GlobalState,
     risk: &RiskEngine,

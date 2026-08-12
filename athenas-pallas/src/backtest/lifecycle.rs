@@ -69,21 +69,22 @@ pub fn apply_bar_lifecycle_with_economics(
     economics: &mut EconomicsRuntime,
 ) -> crate::Result<()> {
     apply_scheduled_assignments(state, ts, &options.assignments);
-    let instruments: Vec<_> = state
-        .registry
-        .iter()
-        .map(|(ix, _, meta)| (ix.0, meta.clone()))
-        .collect();
-    for (ix, meta) in instruments {
+    // Only Future/Perpetual/Bond/Option rows can produce lifecycle work (liquidation
+    // checks and scheduled cash flows); every other class was a per-row no-op in the old
+    // full-registry scan. The run-scoped plan lists exactly those rows (ascending, the
+    // same visit order) with metadata cloned once per run instead of once per row per bar.
+    let plan = state.lifecycle_plan();
+    for (ix, meta) in &plan.rows {
+        let ix = *ix;
         let Some(mid) = state.mid_or_last_ix(ix) else {
             continue;
         };
         let position = state.positions.get(ix).copied().unwrap_or(Decimal::ZERO);
-        if let Some(shortfall) = liquidation_shortfall(state, ix, &meta, mid, position) {
-            liquidate_position(state, ts, ix, &meta, mid, shortfall);
+        if let Some(shortfall) = liquidation_shortfall(state, ix, meta, mid, position) {
+            liquidate_position(state, ts, ix, meta, mid, shortfall);
             continue;
         }
-        apply_scheduled_cash_flow(state, ts, ix, &meta, mid, position, economics)?;
+        apply_scheduled_cash_flow(state, ts, ix, meta, mid, position, economics)?;
     }
     if let Some(model) = &options.short_margin {
         liquidate_short_option_maintenance(state, ts, model);
@@ -110,71 +111,104 @@ pub fn apply_short_lifecycle(
 /// `annual_rate_bps / 10_000 / 360 x borrowed_qty x close mark` per day via a
 /// [`CashFlowKind::BorrowFee`] debit. `last_accrual_date` guards single application; a
 /// borrow opened intraday starts accruing at the next day rollover.
+///
+/// Iterates only the ledger's active borrow rows (ascending — the charge order of the old
+/// full-registry equity scan). Flat rows no longer get a per-sweep clock refresh; instead
+/// a re-opened borrow inherits the last sweep date in
+/// [`crate::state::ShortLedger::apply_fill_delta`], which leaves the same clock a flat row
+/// would have carried. Once today's sweep has armed every active row and no borrow has
+/// been opened since, repeat same-day calls return in O(1).
 fn accrue_borrow_costs(state: &mut GlobalState, ts: OffsetDateTime, policy: &ShortSellingPolicy) {
     let today = ts.date();
-    let rows: Vec<(usize, InstrumentId, InstrumentMeta)> = state
-        .registry
-        .iter()
-        .filter(|(_, _, meta)| meta.asset_class == AssetClass::Equity)
-        .map(|(ix, id, meta)| (ix.0, id.clone(), meta.clone()))
-        .collect();
-    for (ix, id, meta) in rows {
+    if state.short.accrual_swept(today) {
+        return;
+    }
+    let active: Vec<usize> = state.short.active_rows().to_vec();
+    // Whether every active row's clock reads `today` after this sweep; rows that cannot be
+    // valued or have no borrow terms keep stale clocks (exactly as before) and disable the
+    // same-day fast path so a later same-day call re-examines them.
+    let mut all_armed = true;
+    for ix in active {
         let borrowed = state.short.borrowed_qty(ix);
         if borrowed.is_zero() {
-            // Keep the accrual clock current so a later re-short never back-charges days
-            // during which nothing was borrowed.
-            if let Some(row) = state.short.row_mut(ix) {
-                row.last_accrual_date = Some(today);
-            }
             continue;
         }
-        let Some(mid) = state.mid_or_last_ix(ix) else {
-            continue;
-        };
-        let Some(terms) = policy.terms_for(&id) else {
-            continue;
-        };
-        let daily = terms.annual_rate_bps / Decimal::from(10_000u64) / Decimal::from(360u64)
-            * borrowed
-            * mid;
-        let Some(row) = state.short.row_mut(ix) else {
-            continue;
-        };
-        let days = match row.last_accrual_date {
-            None => {
-                row.last_accrual_date = Some(today);
-                0
-            }
-            Some(prev) if prev < today => {
-                row.last_accrual_date = Some(today);
-                (today - prev).whole_days()
-            }
-            Some(_) => 0,
-        };
-        if days <= 0 {
-            continue;
-        }
-        let amount = daily * Decimal::from(days);
-        if amount.is_zero() {
-            continue;
-        }
-        row.accrued_borrow_cost += amount;
-        state.short.record(
-            ts,
-            id.clone(),
-            BorrowEventKind::Accrual,
-            amount,
-            BORROW_ACCRUAL_MODEL,
-        );
-        state.apply_cash_flow(CashFlowRecord {
-            ts,
-            kind: CashFlowKind::BorrowFee,
-            instrument: Some(id),
-            asset: meta.quote.clone(),
-            amount: -amount,
-            model: BORROW_ACCRUAL_MODEL,
-        });
+        let armed = accrue_borrow_row(state, ts, today, ix, borrowed, policy);
+        all_armed &= armed;
     }
+    state.short.finish_accrual_sweep(today, all_armed);
+}
+
+/// One row of the borrow-accrual sweep; returns whether the row's clock reads `today`
+/// afterwards (charge applied or freshly armed).
+fn accrue_borrow_row(
+    state: &mut GlobalState,
+    ts: OffsetDateTime,
+    today: time::Date,
+    ix: usize,
+    borrowed: Decimal,
+    policy: &ShortSellingPolicy,
+) -> bool {
+    let Some(mid) = state.mid_or_last_ix(ix) else {
+        return false;
+    };
+    let index = crate::state::InstrumentIndex(ix);
+    let Some(meta) = state.registry.meta(index) else {
+        return false;
+    };
+    if meta.asset_class != AssetClass::Equity {
+        // Ledger rows are only ever created for equity fills; mirror the old scan's
+        // equity filter (such a row would never have been visited or charged).
+        return true;
+    }
+    let quote = meta.quote.clone();
+    let Some(id) = state.registry.id(index) else {
+        return false;
+    };
+    let Some(terms) = policy.terms_for(id) else {
+        return false;
+    };
+    let daily =
+        terms.annual_rate_bps / Decimal::from(10_000u64) / Decimal::from(360u64) * borrowed * mid;
+    let id = id.clone();
+    let Some(row) = state.short.row_mut(ix) else {
+        return false;
+    };
+    let days = match row.last_accrual_date {
+        None => {
+            row.last_accrual_date = Some(today);
+            0
+        }
+        Some(prev) if prev < today => {
+            row.last_accrual_date = Some(today);
+            (today - prev).whole_days()
+        }
+        Some(_) => 0,
+    };
+    if days <= 0 {
+        return true;
+    }
+    let amount = daily * Decimal::from(days);
+    if amount.is_zero() {
+        return true;
+    }
+    row.accrued_borrow_cost += amount;
+    state.short.record(
+        ts,
+        id.clone(),
+        BorrowEventKind::Accrual,
+        amount,
+        BORROW_ACCRUAL_MODEL,
+    );
+    state.apply_cash_flow(CashFlowRecord {
+        ts,
+        kind: CashFlowKind::BorrowFee,
+        instrument: Some(id),
+        asset: quote,
+        amount: -amount,
+        model: BORROW_ACCRUAL_MODEL,
+    });
+    true
 }
 
 /// Maintenance sweep (`reg_t_simple`): a borrow row is deficient when its equity
@@ -192,15 +226,21 @@ fn liquidate_short_maintenance(
     loop {
         let restricted_total = state.short.restricted_total();
         let mut worst: Option<(usize, Decimal)> = None;
-        for (ix, _, meta) in state.registry.iter() {
+        // Only rows with an open borrow can be deficient; the ledger's active list holds
+        // exactly those, ascending, so ties still resolve to the lowest registry index.
+        for &ix in state.short.active_rows() {
+            let index = crate::state::InstrumentIndex(ix);
+            let Some(meta) = state.registry.meta(index) else {
+                continue;
+            };
             if meta.asset_class != AssetClass::Equity {
                 continue;
             }
-            let borrowed = state.short.borrowed_qty(ix.0);
+            let borrowed = state.short.borrowed_qty(ix);
             if borrowed.is_zero() {
                 continue;
             }
-            let Some(mid) = state.mid_or_last_ix(ix.0) else {
+            let Some(mid) = state.mid_or_last_ix(ix) else {
                 continue;
             };
             let short_mv = borrowed * mid;
@@ -210,12 +250,12 @@ fn liquidate_short_maintenance(
                 .copied()
                 .unwrap_or(Decimal::ZERO);
             let row_equity =
-                state.short.restricted_proceeds(ix.0) - short_mv + (quote_free - restricted_total);
+                state.short.restricted_proceeds(ix) - short_mv + (quote_free - restricted_total);
             let shortfall = maintenance_pct * short_mv - row_equity;
             if shortfall > Decimal::ZERO
                 && worst.is_none_or(|(_, worst_shortfall)| shortfall > worst_shortfall)
             {
-                worst = Some((ix.0, shortfall));
+                worst = Some((ix, shortfall));
             }
         }
         let Some((ix, shortfall)) = worst else {
@@ -778,5 +818,321 @@ mod tests {
             &OptionsPolicy::default(),
         );
         assert_eq!(state.positions[ix], Decimal::ONE);
+    }
+
+    /// One instrument of every asset class relevant to (and irrelevant to) the lifecycle
+    /// sweep: SPOT (crypto), EQ (equity), EURUSD (forex), BOND, PERP, FUT, OPT.
+    fn mixed_class_state() -> GlobalState {
+        use crate::instrument::AssetClass;
+        let mut map = HashMap::new();
+        map.insert(
+            crate::instrument::InstrumentId::new("test", "SPOT"),
+            InstrumentMeta::spot("SPOT", "USD"),
+        );
+        let mut equity = InstrumentMeta::spot("EQ", "USD");
+        equity.asset_class = AssetClass::Equity;
+        map.insert(crate::instrument::InstrumentId::new("test", "EQ"), equity);
+        let mut forex = InstrumentMeta::spot("EUR", "USD");
+        forex.asset_class = AssetClass::Forex;
+        map.insert(
+            crate::instrument::InstrumentId::new("test", "EURUSD"),
+            forex,
+        );
+        map.insert(
+            crate::instrument::InstrumentId::new("test", "BOND"),
+            InstrumentMeta::bond(
+                "BOND",
+                "USD",
+                Decimal::from(1000u64),
+                Decimal::new(5, 2),
+                2,
+                None,
+            ),
+        );
+        map.insert(
+            crate::instrument::InstrumentId::new("test", "PERP"),
+            InstrumentMeta::perpetual("PERP", "USD", None, Some(Decimal::new(1, 1))),
+        );
+        map.insert(
+            crate::instrument::InstrumentId::new("test", "FUT"),
+            InstrumentMeta::future("FUT", "USD", Decimal::ONE, Decimal::new(1, 2), None, None),
+        );
+        let underlying = crate::instrument::InstrumentId::new("test", "SPOT");
+        map.insert(
+            crate::instrument::InstrumentId::new("test", "OPT"),
+            InstrumentMeta::option_meta(
+                "OPT",
+                "USD",
+                OptionContractMeta {
+                    contract_multiplier: Decimal::from(100u64),
+                    tick_size: Decimal::new(1, 2),
+                    margin_initial_rate: None,
+                    expiry: "2024-06-03".into(),
+                    expiry_ts: time::macros::datetime!(2024-06-03 20:00:00 UTC),
+                    exercise_style: OptionExerciseStyle::European,
+                    settlement: crate::instrument::OptionSettlement::Cash,
+                    deliverable_qty: None,
+                    premium_currency: Asset::new("USD"),
+                    auto_exercise_threshold: Decimal::new(1, 2),
+                    kind: OptionKind::Call,
+                    strike: Decimal::from(100u64),
+                    underlying,
+                    effective_ts: OffsetDateTime::UNIX_EPOCH,
+                    provenance: "test".into(),
+                },
+            ),
+        );
+        GlobalState::new(InstrumentRegistry::from_instruments(map), HashMap::new())
+    }
+
+    #[test]
+    fn lifecycle_plan_lists_exactly_the_sweepable_classes() {
+        let state = mixed_class_state();
+        let mut expected: Vec<usize> = ["BOND", "PERP", "FUT", "OPT"]
+            .iter()
+            .map(|symbol| {
+                state
+                    .registry
+                    .index_of(&crate::instrument::InstrumentId::new("test", *symbol))
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        expected.sort_unstable();
+        let plan = state.lifecycle_plan();
+        let planned: Vec<usize> = plan.rows.iter().map(|(ix, _)| *ix).collect();
+        assert_eq!(planned, expected);
+        for (ix, meta) in &plan.rows {
+            let registry_meta = state
+                .registry
+                .meta(crate::state::InstrumentIndex(*ix))
+                .unwrap();
+            assert_eq!(registry_meta.asset_class, meta.asset_class);
+            assert_eq!(registry_meta.base, meta.base);
+        }
+    }
+
+    // --- Borrow-accrual clock semantics (arming, fast path, flat intervals) ---
+
+    fn short_state(rate_bps: u64) -> (GlobalState, ShortSellingPolicy, InstrumentId) {
+        let id = InstrumentId::new("test", "AAPL");
+        let mut meta = InstrumentMeta::spot("AAPL", "USD");
+        meta.asset_class = crate::instrument::AssetClass::Equity;
+        let registry = InstrumentRegistry::from_instruments(HashMap::from([(id.clone(), meta)]));
+        let mut state = GlobalState::new(
+            registry,
+            HashMap::from([(Asset::new("USD"), Decimal::from(1_000_000u64))]),
+        );
+        state
+            .short
+            .activate("reg_t_simple", Decimal::new(5, 1), Decimal::new(3, 1));
+        state.l1[0] = Some((
+            time::macros::datetime!(2024-06-03 14:30:00 UTC),
+            Decimal::from(100u64),
+            Decimal::from(100u64),
+        ));
+        let mut policy = ShortSellingPolicy {
+            enabled: true,
+            ..ShortSellingPolicy::default()
+        };
+        policy.borrow.insert(
+            id.clone(),
+            crate::execution::BorrowTerms {
+                available_qty: None,
+                annual_rate_bps: Decimal::from(rate_bps),
+                recalls: Vec::new(),
+            },
+        );
+        (state, policy, id)
+    }
+
+    /// Fill through the account choke point so the borrow ledger updates exactly as in a run.
+    fn short_fill(
+        state: &mut GlobalState,
+        id: &InstrumentId,
+        side: Side,
+        qty: Decimal,
+        ts: OffsetDateTime,
+    ) {
+        state.last_event_ts = Some(ts);
+        state.apply_account(&AccountEvent::Fill {
+            order_id: OrderId::from_venue_u64(1),
+            instrument: id.clone(),
+            side,
+            price: Decimal::from(100u64),
+            qty,
+            fee: Decimal::ZERO,
+            fee_asset: Asset::new("USD"),
+            client_order_id: None,
+            oco_group: None,
+            strategy_id: None,
+            simulation_model: None,
+            fee_schedule: None,
+            participation_model: None,
+            leg_group: None,
+        });
+    }
+
+    /// Borrow-fee amounts recorded so far (3600 bps at qty 10 x mid 100 = 1.00 per day).
+    fn accrual_amounts(state: &GlobalState) -> Vec<Decimal> {
+        state
+            .short
+            .events
+            .iter()
+            .filter(|event| event.kind == crate::state::BorrowEventKind::Accrual)
+            .map(|event| event.qty_or_amount)
+            .collect()
+    }
+
+    #[test]
+    fn borrow_opened_with_same_day_sweep_charges_from_next_day() {
+        let (mut state, policy, id) = short_state(3600);
+        short_fill(
+            &mut state,
+            &id,
+            Side::Sell,
+            Decimal::TEN,
+            time::macros::datetime!(2024-06-03 14:30:00 UTC),
+        );
+        // Same-day sweep arms the clock without charging.
+        apply_short_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-03 21:00:00 UTC),
+            &policy,
+        );
+        assert!(accrual_amounts(&state).is_empty());
+        // Next-day sweep charges exactly one day (0.001 x 10 x 100 = 1.00).
+        apply_short_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-04 21:00:00 UTC),
+            &policy,
+        );
+        assert_eq!(accrual_amounts(&state), vec![Decimal::ONE]);
+    }
+
+    #[test]
+    fn borrow_opened_without_same_day_sweep_arms_at_next_sweep() {
+        // No sweep on the open day: the first sweep (next day) only arms the clock, so the
+        // first charge lands the day after — the pre-existing per-row clock semantics.
+        let (mut state, policy, id) = short_state(3600);
+        short_fill(
+            &mut state,
+            &id,
+            Side::Sell,
+            Decimal::TEN,
+            time::macros::datetime!(2024-06-03 14:30:00 UTC),
+        );
+        apply_short_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-04 21:00:00 UTC),
+            &policy,
+        );
+        assert!(accrual_amounts(&state).is_empty());
+        apply_short_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-05 21:00:00 UTC),
+            &policy,
+        );
+        assert_eq!(accrual_amounts(&state), vec![Decimal::ONE]);
+    }
+
+    #[test]
+    fn same_day_repeat_sweeps_never_double_charge_and_multi_day_gaps_charge_whole_days() {
+        let (mut state, policy, id) = short_state(3600);
+        short_fill(
+            &mut state,
+            &id,
+            Side::Sell,
+            Decimal::TEN,
+            time::macros::datetime!(2024-06-03 14:30:00 UTC),
+        );
+        for _ in 0..3 {
+            apply_short_lifecycle(
+                &mut state,
+                time::macros::datetime!(2024-06-03 21:00:00 UTC),
+                &policy,
+            );
+        }
+        assert!(accrual_amounts(&state).is_empty());
+        // Three elapsed days at once -> one charge of 3 days.
+        apply_short_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-06 21:00:00 UTC),
+            &policy,
+        );
+        for _ in 0..3 {
+            apply_short_lifecycle(
+                &mut state,
+                time::macros::datetime!(2024-06-06 22:00:00 UTC),
+                &policy,
+            );
+        }
+        assert_eq!(accrual_amounts(&state), vec![Decimal::from(3u64)]);
+    }
+
+    #[test]
+    fn reshort_after_flat_interval_does_not_back_charge() {
+        let (mut state, policy, id) = short_state(3600);
+        // Short on day 3 (armed same day), charged 1 day on day 4.
+        short_fill(
+            &mut state,
+            &id,
+            Side::Sell,
+            Decimal::TEN,
+            time::macros::datetime!(2024-06-03 14:30:00 UTC),
+        );
+        apply_short_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-03 21:00:00 UTC),
+            &policy,
+        );
+        apply_short_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-04 21:00:00 UTC),
+            &policy,
+        );
+        // Cover on day 5 before the sweep; stay flat through day 6.
+        short_fill(
+            &mut state,
+            &id,
+            Side::Buy,
+            Decimal::TEN,
+            time::macros::datetime!(2024-06-05 14:30:00 UTC),
+        );
+        apply_short_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-05 21:00:00 UTC),
+            &policy,
+        );
+        apply_short_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-06 21:00:00 UTC),
+            &policy,
+        );
+        // Re-short on day 7 before the sweep: the day-7 sweep may charge at most the one
+        // day since the last flat sweep (day 6) — never the flat days 5-6.
+        short_fill(
+            &mut state,
+            &id,
+            Side::Sell,
+            Decimal::TEN,
+            time::macros::datetime!(2024-06-07 14:30:00 UTC),
+        );
+        apply_short_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-07 21:00:00 UTC),
+            &policy,
+        );
+        assert_eq!(accrual_amounts(&state), vec![Decimal::ONE, Decimal::ONE]);
+        // And the next day charges exactly one more.
+        apply_short_lifecycle(
+            &mut state,
+            time::macros::datetime!(2024-06-08 21:00:00 UTC),
+            &policy,
+        );
+        assert_eq!(
+            accrual_amounts(&state),
+            vec![Decimal::ONE, Decimal::ONE, Decimal::ONE]
+        );
     }
 }

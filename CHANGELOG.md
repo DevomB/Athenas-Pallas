@@ -1,5 +1,37 @@
 # Changelog
 
+## 5.0.1
+
+### Performance
+
+- Short-option collateral classification runs over a run-scoped option topology instead of
+  scanning the whole registry per short row (92–94% faster at 1,000 option rows; economics
+  proven byte-identical against the previous algorithm across randomized registries).
+- Deferred-intent latency slots are per-instrument queues released in O(released) with the
+  finish-report order reconstructed by submission sequence (multi-instrument replays 40–57%
+  faster end to end).
+- Flatten and cancel-all no longer deep-clone `GlobalState` per position; idle roll checks
+  cost a timestamp compare instead of a policy clone and revalidation.
+- Bar lifecycle and equity-short accrual iterate precomputed relevant-row plans instead of
+  cloning every instrument's metadata each bar; `ShortLedger` maintains its restricted total
+  and active-borrow set incrementally with a same-day accrual fast path.
+- Multi-currency NAV folds the registry once into quote buckets regardless of quote count,
+  and exposure sampling fuses its registry passes while preserving exact fail-closed error
+  precedence; `FxTable` lookups no longer build tuple keys.
+- Per-event protocol greeks reuse a run-scoped analytics plan and a per-row valuation memo;
+  CRR pricing fills its up-power table with one `powi` per exponent (bit-identical results,
+  9–11x faster greeks) and reuses lattice buffers.
+- Same-price/same-side order-size decreases in the MBO book mutate in place (O(1)); stress
+  scenarios reuse each option's base valuation; debug reconciliation uses precomputed
+  registry topology.
+- New `dsa_hotpaths` Criterion bench suite covering collateral, deferred release, NAV
+  sampling, lifecycle, rolls, flatten, intent gates, book operations, and snapshots.
+
+### Added
+
+- `metrics::{AnalyticsSnapshotPlan, analytics_greeks_snapshot_planned}` — run-scoped planned
+  entry for the per-event analytics snapshot (existing wrappers unchanged).
+
 ## 5.0.0
 
 ### Breaking
